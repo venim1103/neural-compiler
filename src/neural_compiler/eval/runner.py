@@ -1,0 +1,204 @@
+"""Bounded matched-model evaluation runner and task-cohort exporter."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+import torch
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+)
+
+from neural_compiler.bridge.native import (
+    ALL_LANGUAGES,
+    BridgePolicy,
+    Language,
+    execute_program,
+)
+from neural_compiler.bridge.session import LiveSession
+
+from .families import generate_matched_suite
+from .harness import (
+    Budgets,
+    CaseResult,
+    EvaluationHarness,
+    Executor,
+    Path as EvalPath,
+    Task,
+    inspect_task_overlap,
+    run_matched,
+)
+from .records import dump_tasks
+
+_DTYPE_MAP: dict[str, torch.dtype | str] = {
+    "auto": "auto",
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+    "float32": torch.float32,
+}
+
+
+def make_device_synchronizer(model: PreTrainedModel) -> Callable[[], None]:
+    """Return a device-appropriate synchronization barrier derived from `model`."""
+    device = model.device
+    if device.type == "cuda":
+        return lambda: torch.cuda.synchronize(device)
+    if device.type == "mps" and hasattr(torch, "mps"):
+        return torch.mps.synchronize
+    return lambda: None
+
+
+def load_local_causal_lm(
+    model_path: str | Path,
+    *,
+    device_map: str | None = None,
+    dtype: str = "auto",
+    local_files_only: bool = True,
+) -> tuple[PreTrainedTokenizerBase, PreTrainedModel]:
+    """Load a causal LM and tokenizer with `trust_remote_code=False`.
+
+    Defaults to `local_files_only=True` so offline/CI environments never trigger
+    accidental network downloads unless callers explicitly opt in.
+    """
+    model_ref = str(model_path).strip()
+    if not model_ref:
+        raise ValueError("model_path must not be empty")
+    if dtype not in _DTYPE_MAP:
+        raise ValueError(
+            f"Unsupported dtype {dtype!r}; expected one of {tuple(_DTYPE_MAP)}"
+        )
+    if type(local_files_only) is not bool:
+        raise ValueError("local_files_only must be a boolean")
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_ref,
+        local_files_only=local_files_only,
+        trust_remote_code=False,
+    )
+    load_kwargs: dict[str, object] = {
+        "dtype": _DTYPE_MAP[dtype],
+        "local_files_only": local_files_only,
+        "trust_remote_code": False,
+    }
+    if device_map is not None:
+        load_kwargs["device_map"] = device_map
+    model = AutoModelForCausalLM.from_pretrained(model_ref, **load_kwargs).eval()
+    return tokenizer, model
+
+
+def _policy_executor(language: Language, policy: BridgePolicy) -> Executor:
+    def _run(code: str, timeout: float = 20):
+        return execute_program(language, code, policy, timeout=timeout)
+
+    return _run
+
+
+def run_matched_model(
+    tasks: Sequence[Task],
+    tokenizer: PreTrainedTokenizerBase,
+    model: PreTrainedModel,
+    *,
+    budgets: Budgets = Budgets(),
+    python_policy: BridgePolicy = BridgePolicy(),
+    current_best_language: Language = "python",
+    current_best_policy: BridgePolicy | None = None,
+    current_best_tool_description: str | None = None,
+    python_executor: Executor | None = None,
+    current_best_executor: Executor | None = None,
+    synchronize: Callable[[], None] | None = None,
+) -> tuple[CaseResult, ...]:
+    """Run matched `no_tool`, `python_tool`, and `current_best` paths on `model`.
+
+    The caller owns model loading and execution budgets; every path shares the
+    same eval-mode model, tokenizer, synchronization barrier, and budgets.
+    """
+    if not tasks:
+        raise ValueError("Matched model evaluation requires at least one task")
+    if not all(not module.training for module in model.modules()):
+        raise ValueError("run_matched_model requires a model in eval mode")
+    if not isinstance(budgets, Budgets):
+        raise TypeError("budgets must be a Budgets instance")
+    if not isinstance(python_policy, BridgePolicy):
+        raise TypeError("python_policy must be a BridgePolicy instance")
+    if current_best_language not in ALL_LANGUAGES:
+        raise ValueError(f"Unsupported execution language: {current_best_language!r}")
+    best_policy = (
+        python_policy if current_best_policy is None else current_best_policy
+    )
+    if not isinstance(best_policy, BridgePolicy):
+        raise TypeError("current_best_policy must be a BridgePolicy instance")
+
+    sync = make_device_synchronizer(model) if synchronize is None else synchronize
+    py_exec = (
+        _policy_executor("python", python_policy)
+        if python_executor is None
+        else python_executor
+    )
+    best_exec = (
+        _policy_executor(current_best_language, best_policy)
+        if current_best_executor is None
+        else current_best_executor
+    )
+
+    def session_factory(prompt_ids: Sequence[int]) -> LiveSession:
+        return LiveSession(model, prompt_ids)
+
+    runners: dict[EvalPath, EvaluationHarness] = {
+        "no_tool": EvaluationHarness(
+            tokenizer,
+            session_factory,
+            sync,
+            budgets=budgets,
+            executor=py_exec,
+        ),
+        "python_tool": EvaluationHarness(
+            tokenizer,
+            session_factory,
+            sync,
+            budgets=budgets,
+            executor=py_exec,
+        ),
+        "current_best": EvaluationHarness(
+            tokenizer,
+            session_factory,
+            sync,
+            budgets=budgets,
+            executor=best_exec,
+            tool_description=current_best_tool_description,
+        ),
+    }
+    return run_matched(tasks, runners)
+
+
+def export_task_cohort(
+    destination: Path,
+    *,
+    families: Sequence[str] | None = None,
+    per_family: int = 20,
+    seed: int = 0,
+    check_overlap_tasks: Sequence[Task] | None = None,
+) -> dict[str, object]:
+    """Generate and persist a deterministic schema-v1 task cohort JSON file."""
+    tasks = generate_matched_suite(
+        families=families, per_family=per_family, seed=seed
+    )
+    overlap = (
+        inspect_task_overlap(check_overlap_tasks, tasks)
+        if check_overlap_tasks is not None
+        else None
+    )
+    with destination.open("w", encoding="utf-8") as handle:
+        dump_tasks(tasks, handle)
+    summary: dict[str, object] = {
+        "output": str(destination),
+        "tasks": len(tasks),
+        "families": sorted({task.family for task in tasks}),
+        "per_family": per_family,
+        "seed": seed,
+    }
+    if overlap is not None:
+        summary["task_overlap"] = overlap
+    return summary

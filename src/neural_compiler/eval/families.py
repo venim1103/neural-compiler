@@ -118,7 +118,130 @@ def _sample_recurrence_prefix(
     return (x0, a, c, modulus, length), task
 
 
-_GENERATORS: dict[
+def _sample_gcd_lcm_pair(
+    rng: random.Random, case_id: str, family: str
+) -> tuple[tuple[int, ...], Task]:
+    common = rng.randrange(12, 500)
+    left_factor = rng.randrange(101, 4000)
+    right_factor = rng.randrange(101, 4000)
+    a = common * left_factor
+    b = common * right_factor
+    expected = math.lcm(a, b)
+    task = Task(
+        case_id=case_id,
+        family=family,
+        prompt=f"Compute the least common multiple lcm({a}, {b}).",
+        checker=IntegerChecker(expected),
+    )
+    return (a, b), task
+
+
+def _fib_mod(n: int, modulus: int) -> int:
+    def pair(k: int) -> tuple[int, int]:
+        if k == 0:
+            return 0, 1
+        a, b = pair(k >> 1)
+        c = (a * ((2 * b - a) % modulus)) % modulus
+        d = (a * a + b * b) % modulus
+        if k & 1:
+            return d, (c + d) % modulus
+        return c, d
+
+    return pair(n)[0]
+
+
+def _sample_fibonacci_mod(
+    rng: random.Random, case_id: str, family: str
+) -> tuple[tuple[int, ...], Task]:
+    modulus = rng.choice(_PRIMES_LARGE)
+    index = rng.randrange(10**6, 10**8)
+    expected = _fib_mod(index, modulus)
+    task = Task(
+        case_id=case_id,
+        family=family,
+        prompt=(
+            f"With F_0 = 0, F_1 = 1, and F_(k+2) = F_(k+1) + F_k, "
+            f"compute F_{index} modulo {modulus}."
+        ),
+        checker=IntegerChecker(expected),
+    )
+    return (index, modulus), task
+
+
+def _sample_polynomial_eval_mod(
+    rng: random.Random, case_id: str, family: str
+) -> tuple[tuple[int, ...], Task]:
+    modulus = rng.choice(_PRIMES_LARGE)
+    degree = rng.randrange(4, 8)
+    coeffs = tuple(rng.randrange(1, 5000) for _ in range(degree + 1))
+    x = rng.randrange(100, 10000)
+    acc = 0
+    for coeff in reversed(coeffs):
+        acc = (acc * x + coeff) % modulus
+    terms = " + ".join(
+        f"{coeff}*x^{power}" if power > 0 else str(coeff)
+        for power, coeff in enumerate(coeffs)
+    )
+    task = Task(
+        case_id=case_id,
+        family=family,
+        prompt=f"Evaluate P(x) = {terms} at x = {x}, modulo {modulus}.",
+        checker=IntegerChecker(acc),
+    )
+    return (*coeffs, x, modulus), task
+
+
+def _divisor_sum(n: int) -> int:
+    total = 0
+    limit = math.isqrt(n)
+    for d in range(1, limit + 1):
+        if n % d == 0:
+            total += d
+            other = n // d
+            if other != d:
+                total += other
+    return total
+
+
+def _sample_divisor_sum(
+    rng: random.Random, case_id: str, family: str
+) -> tuple[tuple[int, ...], Task]:
+    n = rng.randrange(100_000, 2_000_000)
+    expected = _divisor_sum(n)
+    task = Task(
+        case_id=case_id,
+        family=family,
+        prompt=f"Compute the sum of all positive divisors of {n}.",
+        checker=IntegerChecker(expected),
+    )
+    return (n,), task
+
+
+def _sample_continued_fraction(
+    rng: random.Random, case_id: str, family: str
+) -> tuple[tuple[int, ...], Task]:
+    length = rng.randrange(4, 7)
+    terms = (rng.randrange(1, 15),) + tuple(
+        rng.randrange(1, 12) for _ in range(length - 1)
+    )
+    value = Fraction(terms[-1], 1)
+    for term in reversed(terms[:-1]):
+        value = Fraction(term, 1) + Fraction(1, value)
+    formatted = ", ".join(str(term) for term in terms)
+    task = Task(
+        case_id=case_id,
+        family=family,
+        prompt=(
+            f"Evaluate the finite continued fraction [{formatted}] "
+            "as a simplified fraction <numerator>/<denominator>."
+        ),
+        checker=RationalChecker(value),
+        answer_format="<numerator>/<denominator>",
+    )
+    return terms, task
+
+
+_CORE_GENERATORS: dict[
     str, Callable[[random.Random, str, str], tuple[tuple[int, ...], Task]]
 ] = {
     "modular_exponentiation": _sample_modular_exponentiation,
@@ -128,7 +251,46 @@ _GENERATORS: dict[
     "recurrence_prefix": _sample_recurrence_prefix,
 }
 
-SYNTHETIC_FAMILIES: tuple[str, ...] = tuple(_GENERATORS)
+_HELD_OUT_GENERATORS: dict[
+    str, Callable[[random.Random, str, str], tuple[tuple[int, ...], Task]]
+] = {
+    "gcd_lcm_pair": _sample_gcd_lcm_pair,
+    "fibonacci_mod": _sample_fibonacci_mod,
+    "polynomial_eval_mod": _sample_polynomial_eval_mod,
+    "divisor_sum": _sample_divisor_sum,
+    "continued_fraction": _sample_continued_fraction,
+}
+
+_GENERATORS: dict[
+    str, Callable[[random.Random, str, str], tuple[tuple[int, ...], Task]]
+] = {**_CORE_GENERATORS, **_HELD_OUT_GENERATORS}
+
+SYNTHETIC_FAMILIES: tuple[str, ...] = tuple(_CORE_GENERATORS)
+HELD_OUT_FAMILIES: tuple[str, ...] = tuple(_HELD_OUT_GENERATORS)
+ALL_SYNTHETIC_FAMILIES: tuple[str, ...] = SYNTHETIC_FAMILIES + HELD_OUT_FAMILIES
+
+
+def resolve_family_selection(selection: str) -> tuple[str, ...]:
+    """Resolve a preset (`core`, `held_out`, `all`) or comma-separated family list."""
+    if not isinstance(selection, str) or not selection.strip():
+        raise ValueError("Family selection must be a nonempty string")
+    token = selection.strip()
+    presets = {
+        "core": SYNTHETIC_FAMILIES,
+        "held_out": HELD_OUT_FAMILIES,
+        "all": ALL_SYNTHETIC_FAMILIES,
+    }
+    if token in presets:
+        return presets[token]
+    names = tuple(part.strip() for part in token.split(","))
+    if any(not name for name in names):
+        raise ValueError("Family selection must not contain empty entries")
+    if len(set(names)) != len(names):
+        raise ValueError("Family selection must not contain duplicate families")
+    unknown = [name for name in names if name not in _GENERATORS]
+    if unknown:
+        raise ValueError(f"Unknown synthetic task family: {', '.join(unknown)}")
+    return names
 
 
 def generate_family_tasks(family: str, count: int, seed: int = 0) -> tuple[Task, ...]:

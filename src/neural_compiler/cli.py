@@ -63,6 +63,89 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Check recorded CPU logits against full reprefill with --serving-report",
     )
+    parser.add_argument(
+        "--families",
+        type=str,
+        default=None,
+        help="Family preset (`core`, `held_out`, `all`) or comma list for --export-tasks",
+    )
+    parser.add_argument(
+        "--per-family",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Number of tasks per family for --export-tasks (default: 20)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Deterministic generator seed for --export-tasks (default: 0)",
+    )
+    parser.add_argument(
+        "--check-overlap",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Inspect declared overlaps against an existing tasks file with --export-tasks",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Local path or HuggingFace model ID for --run-eval",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Destination JSON path for schema-v1 case results from --run-eval",
+    )
+    parser.add_argument(
+        "--dtype",
+        choices=("auto", "bfloat16", "float16", "float32"),
+        default=None,
+        help="Model load dtype for --run-eval (default: auto)",
+    )
+    parser.add_argument(
+        "--device-map",
+        type=str,
+        default=None,
+        help="Optional HuggingFace device_map (e.g. `cuda` or `auto`) for --run-eval",
+    )
+    parser.add_argument(
+        "--allow-download",
+        action="store_true",
+        help="Allow HuggingFace Hub downloads with --run-eval (default: local cache only)",
+    )
+    parser.add_argument(
+        "--current-best-lang",
+        choices=("python", "c", "asm", "wat", "hex"),
+        default=None,
+        help="Execution language for the `current_best` path in --run-eval (default: python)",
+    )
+    parser.add_argument(
+        "--max-generated-tokens",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Override generated/turn token budget for --run-eval",
+    )
+    parser.add_argument(
+        "--max-calls",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Override serial tool-call budget for --run-eval",
+    )
+    parser.add_argument(
+        "--wall-seconds",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Override per-case wall-clock budget for --run-eval",
+    )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--version", action="store_true", help="Print package version")
     action.add_argument(
@@ -113,6 +196,18 @@ def main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="Replay saved serving-comparison observations without inference or execution",
     )
+    action.add_argument(
+        "--export-tasks",
+        type=Path,
+        metavar="FILE",
+        help="Export a deterministic schema-v1 synthetic task cohort JSON file",
+    )
+    action.add_argument(
+        "--run-eval",
+        type=Path,
+        metavar="FILE",
+        help="Run matched evaluation on a schema-v1 tasks file and save case evidence",
+    )
     args = parser.parse_args(argv)
     if args.eval_tasks is not None and not (args.eval_report or args.serving_report):
         parser.error("--eval-tasks requires --eval-report or --serving-report")
@@ -120,6 +215,33 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--check-serving-logits requires --serving-report")
     if args.eval_development_tasks is not None and args.eval_tasks is None:
         parser.error("--eval-development-tasks requires --eval-tasks")
+    for flag, value in (
+        ("--families", args.families),
+        ("--per-family", args.per_family),
+        ("--seed", args.seed),
+        ("--check-overlap", args.check_overlap),
+    ):
+        if value is not None and args.export_tasks is None:
+            parser.error(f"{flag} requires --export-tasks")
+    for flag, value in (
+        ("--model", args.model),
+        ("--output", args.output),
+        ("--dtype", args.dtype),
+        ("--device-map", args.device_map),
+        ("--current-best-lang", args.current_best_lang),
+        ("--max-generated-tokens", args.max_generated_tokens),
+        ("--max-calls", args.max_calls),
+        ("--wall-seconds", args.wall_seconds),
+    ):
+        if value is not None and args.run_eval is None:
+            parser.error(f"{flag} requires --run-eval")
+    if args.allow_download and args.run_eval is None:
+        parser.error("--allow-download requires --run-eval")
+    if args.run_eval is not None:
+        if args.model is None:
+            parser.error("--run-eval requires --model")
+        if args.output is None:
+            parser.error("--run-eval requires --output")
     for flag, limit, source, language in (
         ("--wat-fuel", args.wat_fuel, args.run_wat, "wat"),
         ("--hex-max-insns", args.hex_max_insns, args.run_hex, "hex"),
@@ -132,6 +254,77 @@ def main(argv: list[str] | None = None) -> int:
             _validate_runtime_budget(language, limit, flag)
     if args.version:
         print(json.dumps({"name": "neural-compiler", "version": __version__}))
+        return 0
+    if args.export_tasks is not None:
+        from neural_compiler.eval import (
+            export_task_cohort,
+            load_tasks,
+            resolve_family_selection,
+        )
+
+        selected_families = resolve_family_selection(
+            "core" if args.families is None else args.families
+        )
+        overlap_tasks = None
+        if args.check_overlap is not None:
+            with args.check_overlap.open(encoding="utf-8") as source:
+                overlap_tasks = load_tasks(source)
+        summary = export_task_cohort(
+            args.export_tasks,
+            families=selected_families,
+            per_family=20 if args.per_family is None else args.per_family,
+            seed=0 if args.seed is None else args.seed,
+            check_overlap_tasks=overlap_tasks,
+        )
+        print(json.dumps(summary, allow_nan=False))
+        return 0
+    if args.run_eval is not None:
+        from neural_compiler.bridge import BridgePolicy
+        from neural_compiler.eval import (
+            Budgets,
+            dump_case_results,
+            load_local_causal_lm,
+            load_tasks,
+            matched_report,
+            run_matched_model,
+            validate_references,
+        )
+
+        budget_kwargs: dict[str, object] = {"execution_seconds": args.timeout}
+        if args.max_generated_tokens is not None:
+            budget_kwargs["generated_tokens"] = args.max_generated_tokens
+            budget_kwargs["turn_tokens"] = args.max_generated_tokens
+        if args.max_calls is not None:
+            budget_kwargs["calls"] = args.max_calls
+        if args.wall_seconds is not None:
+            budget_kwargs["wall_seconds"] = args.wall_seconds
+        budgets = Budgets(**budget_kwargs)  # type: ignore[arg-type]
+        policy = BridgePolicy(timeout=args.timeout, c_compiler=args.compiler)
+        with args.run_eval.open(encoding="utf-8") as source:
+            tasks = load_tasks(source)
+        tokenizer, model = load_local_causal_lm(
+            args.model,
+            device_map=args.device_map,
+            dtype="auto" if args.dtype is None else args.dtype,
+            local_files_only=not args.allow_download,
+        )
+        results = run_matched_model(
+            tasks,
+            tokenizer,
+            model,
+            budgets=budgets,
+            python_policy=policy,
+            current_best_language=(
+                "python"
+                if args.current_best_lang is None
+                else args.current_best_lang
+            ),
+        )
+        with args.output.open("w", encoding="utf-8") as destination:
+            dump_case_results(results, destination)
+        report = matched_report(results)
+        report["reference_validation"] = validate_references(tasks, results)
+        print(json.dumps(report, allow_nan=False))
         return 0
     if args.eval_report or args.serving_report:
         from neural_compiler.eval import (

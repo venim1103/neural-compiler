@@ -1,9 +1,12 @@
 """Offline prerequisites for matched, held-out-family evaluation."""
 
 from .families import (
+    ALL_SYNTHETIC_FAMILIES,
+    HELD_OUT_FAMILIES,
     SYNTHETIC_FAMILIES,
     generate_family_tasks,
     generate_matched_suite,
+    resolve_family_selection,
 )
 from .harness import (
     ALL_OUTCOMES,
@@ -29,6 +32,12 @@ from .records import (
     load_serving_results,
     load_tasks,
 )
+from .runner import (
+    export_task_cohort,
+    load_local_causal_lm,
+    make_device_synchronizer,
+    run_matched_model,
+)
 from .serving import (
     ALL_SERVING_MODES,
     FullReprefillSession,
@@ -44,11 +53,13 @@ from .serving import (
 __all__ = [
     "ALL_OUTCOMES",
     "ALL_SERVING_MODES",
+    "ALL_SYNTHETIC_FAMILIES",
     "Budgets",
     "CallRecord",
     "CaseResult",
     "EvaluationHarness",
     "FullReprefillSession",
+    "HELD_OUT_FAMILIES",
     "IntegerChecker",
     "IntegerSequenceChecker",
     "LivePauseResumeSession",
@@ -58,17 +69,22 @@ __all__ = [
     "ServingCaseResult",
     "ServingMode",
     "Task",
-    "generate_family_tasks",
-    "generate_matched_suite",
     "dump_case_results",
     "dump_serving_results",
     "dump_tasks",
+    "export_task_cohort",
+    "generate_family_tasks",
+    "generate_matched_suite",
     "inspect_task_overlap",
     "load_case_results",
+    "load_local_causal_lm",
     "load_serving_results",
     "load_tasks",
+    "make_device_synchronizer",
     "matched_report",
+    "resolve_family_selection",
     "run_matched",
+    "run_matched_model",
     "run_serving_comparison",
     "summarize",
     "summarize_serving",

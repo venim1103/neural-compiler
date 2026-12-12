@@ -1,0 +1,348 @@
+"""Offline tests for held-out task families, cohort export, and matched model runner."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+import pytest
+import torch
+
+from neural_compiler.bridge import BridgePolicy, ExecutionResult
+from neural_compiler.cli import main
+from neural_compiler.eval import (
+    ALL_SYNTHETIC_FAMILIES,
+    HELD_OUT_FAMILIES,
+    SYNTHETIC_FAMILIES,
+    Budgets,
+    IntegerChecker,
+    RationalChecker,
+    Task,
+    dump_case_results,
+    dump_tasks,
+    export_task_cohort,
+    generate_family_tasks,
+    load_case_results,
+    load_local_causal_lm,
+    load_tasks,
+    make_device_synchronizer,
+    matched_report,
+    resolve_family_selection,
+    run_matched_model,
+    validate_references,
+)
+
+
+def test_held_out_families_are_deterministic_disjoint_and_round_trip():
+    assert len(SYNTHETIC_FAMILIES) == 5
+    assert len(HELD_OUT_FAMILIES) == 5
+    assert set(SYNTHETIC_FAMILIES).isdisjoint(HELD_OUT_FAMILIES)
+    assert ALL_SYNTHETIC_FAMILIES == SYNTHETIC_FAMILIES + HELD_OUT_FAMILIES
+
+    for family in HELD_OUT_FAMILIES:
+        batch_a = generate_family_tasks(family, count=4, seed=23)
+        batch_b = generate_family_tasks(family, count=4, seed=23)
+        batch_c = generate_family_tasks(family, count=4, seed=91)
+        assert batch_a == batch_b
+        assert [task.prompt for task in batch_a] != [task.prompt for task in batch_c]
+        assert len({task.case_id for task in batch_a}) == 4
+        assert len({task.prompt for task in batch_a}) == 4
+        for task in batch_a:
+            assert task.family == family
+            checker = task.checker
+            if isinstance(checker, IntegerChecker):
+                assert checker(f"Final answer: {checker.expected}").correct
+                assert not checker(f"Final answer: {checker.expected + 1}").correct
+            elif isinstance(checker, RationalChecker):
+                num, den = checker.expected.numerator, checker.expected.denominator
+                assert checker(f"Final answer: {num}/{den}").correct
+                assert not checker(f"Final answer: {num + 1}/{den}").correct
+            else:
+                pytest.fail(f"Unexpected checker type: {type(checker)}")
+
+        stream = io.StringIO()
+        dump_tasks(batch_a, stream)
+        stream.seek(0)
+        reloaded = load_tasks(stream)
+        assert reloaded == batch_a
+
+
+@pytest.mark.parametrize(
+    "selection,expected",
+    [
+        ("core", SYNTHETIC_FAMILIES),
+        ("held_out", HELD_OUT_FAMILIES),
+        ("all", ALL_SYNTHETIC_FAMILIES),
+        ("gcd_lcm_pair,fibonacci_mod", ("gcd_lcm_pair", "fibonacci_mod")),
+    ],
+)
+def test_resolve_family_selection_valid(selection: str, expected: tuple[str, ...]):
+    assert resolve_family_selection(selection) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_selection",
+    [
+        "",
+        "   ",
+        "core,",
+        "gcd_lcm_pair,gcd_lcm_pair",
+        "nonexistent_family",
+    ],
+)
+def test_resolve_family_selection_rejects_invalid(bad_selection: str):
+    with pytest.raises(ValueError):
+        resolve_family_selection(bad_selection)
+
+
+def test_make_device_synchronizer_derives_from_model_device(hybrid_model, monkeypatch):
+    # Tiny CPU fixture returns a safe no-op synchronizer.
+    sync = make_device_synchronizer(hybrid_model)
+    sync()
+
+    synced: list[object] = []
+
+    class FakeCudaModel:
+        device = torch.device("cuda", 0)
+
+    monkeypatch.setattr(
+        torch.cuda, "synchronize", lambda dev=None: synced.append(dev)
+    )
+    cuda_sync = make_device_synchronizer(FakeCudaModel())  # type: ignore[arg-type]
+    cuda_sync()
+    assert synced == [torch.device("cuda", 0)]
+
+
+def test_load_local_causal_lm_enforces_safe_defaults(monkeypatch):
+    import neural_compiler.eval.runner as runner_mod
+
+    tok_calls: list[tuple[str, dict[str, object]]] = []
+    model_calls: list[tuple[str, dict[str, object]]] = []
+
+    class FakeModel:
+        def __init__(self) -> None:
+            self.eval_called = False
+
+        def eval(self):
+            self.eval_called = True
+            return self
+
+    fake_model = FakeModel()
+    monkeypatch.setattr(
+        runner_mod.AutoTokenizer,
+        "from_pretrained",
+        staticmethod(
+            lambda ref, **kw: tok_calls.append((ref, kw)) or "fake-tokenizer"
+        ),
+    )
+    monkeypatch.setattr(
+        runner_mod.AutoModelForCausalLM,
+        "from_pretrained",
+        staticmethod(lambda ref, **kw: model_calls.append((ref, kw)) or fake_model),
+    )
+
+    tok, model = load_local_causal_lm("/local/qwen", dtype="bfloat16", device_map="cpu")
+    assert tok == "fake-tokenizer"
+    assert model is fake_model and fake_model.eval_called
+    assert tok_calls == [
+        ("/local/qwen", {"local_files_only": True, "trust_remote_code": False})
+    ]
+    assert model_calls == [
+        (
+            "/local/qwen",
+            {
+                "dtype": torch.bfloat16,
+                "local_files_only": True,
+                "trust_remote_code": False,
+                "device_map": "cpu",
+            },
+        )
+    ]
+
+    with pytest.raises(ValueError, match="model_path"):
+        load_local_causal_lm("   ")
+    with pytest.raises(ValueError, match="Unsupported dtype"):
+        load_local_causal_lm("/local/qwen", dtype="fp8")
+
+
+def test_run_matched_model_end_to_end_on_tiny_cpu_hybrid(tokenizer, hybrid_model):
+    tasks = generate_family_tasks("gcd_lcm_pair", count=1, seed=5)
+    budgets = Budgets(
+        generated_tokens=8,
+        turn_tokens=8,
+        call_body_tokens=16,
+        response_tokens=32,
+        calls=2,
+        prompt_tokens=512,
+        context_tokens=1024,
+        wall_seconds=30.0,
+        execution_seconds=5.0,
+    )
+
+    def fake_exec(code: str, timeout: float = 20) -> ExecutionResult:
+        return ExecutionResult("ok", "42\n", "", 0)
+
+    results = run_matched_model(
+        tasks,
+        tokenizer,
+        hybrid_model,
+        budgets=budgets,
+        python_executor=fake_exec,
+        current_best_executor=fake_exec,
+    )
+    assert len(results) == 3
+    assert {row.path for row in results} == {"no_tool", "python_tool", "current_best"}
+
+    buffer = io.StringIO()
+    dump_case_results(results, buffer)
+    buffer.seek(0)
+    reloaded = load_case_results(buffer)
+    assert reloaded == results
+
+    ref_checks = validate_references(tasks, reloaded)
+    assert ref_checks["tasks"] == 1
+    assert ref_checks["records"] == 3
+    report = matched_report(reloaded)
+    assert report["paired_cases"] == 1
+
+
+def test_run_matched_model_validation(tokenizer, hybrid_model):
+    task = Task("case-1", "unit", "Compute 2+2.", IntegerChecker(4))
+    with pytest.raises(ValueError, match="at least one task"):
+        run_matched_model([], tokenizer, hybrid_model)
+    with pytest.raises(ValueError, match="Unsupported execution language"):
+        run_matched_model(
+            [task],
+            tokenizer,
+            hybrid_model,
+            current_best_language="rust",  # type: ignore[arg-type]
+        )
+    hybrid_model.train()
+    try:
+        with pytest.raises(ValueError, match="eval mode"):
+            run_matched_model([task], tokenizer, hybrid_model)
+    finally:
+        hybrid_model.eval()
+
+
+def test_export_task_cohort_and_cli_round_trip(tmp_path: Path, capsys):
+    dev_file = tmp_path / "dev.json"
+    eval_file = tmp_path / "held_out.json"
+    export_task_cohort(dev_file, families=SYNTHETIC_FAMILIES, per_family=2, seed=1)
+
+    rc = main(
+        [
+            "--export-tasks",
+            str(eval_file),
+            "--families",
+            "held_out",
+            "--per-family",
+            "3",
+            "--seed",
+            "7",
+            "--check-overlap",
+            str(dev_file),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["tasks"] == 15
+    assert payload["per_family"] == 3
+    assert payload["seed"] == 7
+    assert payload["task_overlap"]["overlapping_case_ids"] == []
+    assert payload["task_overlap"]["overlapping_families"] == []
+
+    with eval_file.open(encoding="utf-8") as source:
+        loaded = load_tasks(source)
+    assert len(loaded) == 15
+    assert {task.family for task in loaded} == set(HELD_OUT_FAMILIES)
+
+
+def test_cli_run_eval_writes_evidence_and_prints_report(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.eval.runner as runner_mod
+
+    tasks_file = tmp_path / "tasks.json"
+    out_file = tmp_path / "results.json"
+    export_task_cohort(
+        tasks_file, families=("fibonacci_mod",), per_family=1, seed=3
+    )
+
+    fake_loader = lambda ref, **kw: (tokenizer, hybrid_model)  # noqa: E731
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", fake_loader)
+    monkeypatch.setattr(runner_mod, "load_local_causal_lm", fake_loader)
+
+    rc = main(
+        [
+            "--run-eval",
+            str(tasks_file),
+            "--model",
+            "/fake/local/qwen",
+            "--output",
+            str(out_file),
+            "--max-generated-tokens",
+            "4",
+            "--max-calls",
+            "1",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["paired_cases"] == 1
+    assert report["reference_validation"]["tasks"] == 1
+    assert report["reference_validation"]["records"] == 3
+    assert out_file.is_file()
+
+    # Replaying the written file via --eval-report must agree exactly.
+    replay_rc = main(
+        ["--eval-report", str(out_file), "--eval-tasks", str(tasks_file)]
+    )
+    assert replay_rc == 0
+    replayed = json.loads(capsys.readouterr().out)
+    assert replayed == report
+
+
+@pytest.mark.parametrize(
+    "argv,expected_err",
+    [
+        (["--families", "core"], "--families requires --export-tasks"),
+        (["--per-family", "5"], "--per-family requires --export-tasks"),
+        (["--seed", "1"], "--seed requires --export-tasks"),
+        (["--model", "/m"], "--model requires --run-eval"),
+        (["--output", "/o.json"], "--output requires --run-eval"),
+        (["--allow-download"], "--allow-download requires --run-eval"),
+        (["--run-eval", "t.json", "--output", "o.json"], "--run-eval requires --model"),
+        (["--run-eval", "t.json", "--model", "/m"], "--run-eval requires --output"),
+    ],
+)
+def test_cli_export_and_run_eval_flag_guards(
+    argv: list[str], expected_err: str, capsys
+):
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert expected_err in captured.err
+
+
+def test_policy_executor_routes_to_bridge_execute_program(monkeypatch):
+    import neural_compiler.eval.runner as runner_mod
+
+    seen: list[tuple[str, str, BridgePolicy, float]] = []
+
+    def fake_execute(language, code, policy, *, timeout=None):
+        seen.append((language, code, policy, timeout))
+        return ExecutionResult("ok", "1\n", "", 0)
+
+    monkeypatch.setattr(runner_mod, "execute_program", fake_execute)
+    policy = BridgePolicy(timeout=5.0, c_compiler="tcc")
+    executor = runner_mod._policy_executor("c", policy)
+    res = executor("int main(void){return 0;}", timeout=3.0)
+    assert res.status == "ok"
+    assert seen == [("c", "int main(void){return 0;}", policy, 3.0)]
