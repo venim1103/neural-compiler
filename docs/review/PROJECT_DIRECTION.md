@@ -2643,3 +2643,72 @@ per-mode checks preserves that diagnostic. The replay focus then had
 **45 passes** (4.44 s), and root had **653 passed, 3 skipped** (36.50 s).
 Ruff, scoped formatting, whitespace and source diagnostics passed. This
 checks record consistency, not live-engine or controller qualification.
+
+### 2026-12-12: project state review and P0/P1 gap audit
+
+A full repository audit at `b258d38` (`main`, clean worktree, hosted
+[Development Baseline CI][review-2026-12-12-ci] green on Python 3.10 and 3.12
+CPU with **653 passed, 3 skipped**) confirmed strong offline verification
+discipline across 16 source modules and 14 test suites, alongside an offline
+hardening plateau: none of the P0/P1 real-hardware, real-model, or real-serving
+gates have moved since the historical 2026-11-11 experiments.
+
+| Phase | Implemented & tested offline | Remaining real-world gate |
+|---|---|---|
+| **P0** | Per-request `bwrap` isolation with private startup handshake, `QwenToolProtocol`, `LiveSession` + bounded LRU `CheckpointStore`, 3-mode CPU serving comparison, `EvaluationHarness` (`no_tool` / `python_tool` / `current_best`), 5 synthetic generators, strict schema-v1 evidence/task I/O and CLI replay. | No reusable CLI/runner for matched HF model execution or task-cohort export; no accepted ~100–200 task held-out cohort; no new `Qwen/Qwen3.5-4B` native-protocol run; cold jailed Python (~24 ms p50) remains above the $\le 1$ H100 decode-step target; no real GPU serving spike. |
+| **P1** | `run_c` (`gcc` C99 / `tcc`), `run_asm`, jailed `run_wat`/`run_hex`, `BridgePolicy`, opt-in `libseccomp` BPF export (`seccomp.py`), opt-in delegated `cgroup2` requests (`cgroups.py`), static AST import triage (`imports.py`). | 3 real kernel `cgroup2` probes remain skipped (read-only host `/sys/fs/cgroup`, no delegated subtree); no accepted production syscall/import policy; C/asm compilation phase runs without seccomp. |
+| **P2–P3** | None. | Requires P0/P1 gates, trajectory collection, and batched/stochastic rollout support (`LiveSession` is currently batch-1 greedy). |
+| **P4–P5** | Pinned SGLang source review (`297e54fd`) identified ZMQ pause boundary and post-penalty observer risks. | Deferred behind P0/P1; no isolated SGLang/vLLM environment adopted or qualified on Qwen3.5 hybrid caches. |
+
+**Concrete code-level observations (no code modified in this review):**
+
+- **Multi-CPython jail startup overhead ([execution.py][review-2026-12-12-exec]:290-310):**
+  `run_jailed` spawns `/usr/bin/python3 -I -c _LAUNCHER` inside `bwrap` before
+  `execv`-ing guest Python, and adds a third Python wrapper (`_CGROUP_LAUNCHER`)
+  when cgroups are active. Replacing both tiny wrappers with a small static C
+  launcher binary is the cleanest way to cut cold isolation latency without
+  reintroducing unsafe warm worker sharing.
+- **Static import syntax error classification ([execution.py][review-2026-12-12-exec]:391-401, [test_execution.py][review-2026-12-12-test-exec]:550-552):**
+  When `allowed_imports` is active, a guest `SyntaxError` currently returns
+  `sandbox_error` (explicitly asserted by `test_run_python_static_import_policy_prefilter`),
+  which conflates repairable guest syntax errors with host isolation failures.
+  Any reclassification requires an explicit contract and test update.
+- **Single-tool protocol surface ([protocol.py][review-2026-12-12-proto]:13-25, 108-124):**
+  `QwenToolProtocol` is locked to `run(code)` even though [native.py][review-2026-12-12-native]
+  already exposes 5 jailed tiers under `BridgePolicy`.
+- **Compile-phase containment & sanitizers ([native.py][review-2026-12-12-native]:70-77, 107-127):**
+  `_compile_and_run` applies `seccomp` only to binary execution, not to
+  `compile_command`, and `BridgePolicy` has no optional ASan/UBSan mode for
+  strict C99 training/evaluation checks.
+- **Batch-1 greedy session limit ([session.py][review-2026-12-12-session]:191-275):**
+  `LiveSession` supports deterministic P0 evaluation/logit checks, but P2/P3
+  trajectory collection and GRPO rollouts will require stochastic sampling and
+  log-probability/batched support.
+- **Reading-map archive threshold:** This document now exceeds the ~2,500-line
+  archive guideline in [AGENTS.md][review-2026-12-12-agents] and should archive
+  the 2026-11-17 through 2026-11-19 block in a dedicated maintenance pass.
+
+**Prioritized next sequence:**
+
+1. **P0 bounded `Qwen3.5-4B` native baseline:** Add reusable task-cohort export
+   and a bounded matched-evaluation runner (tested offline on tiny CPU fixtures)
+   so an approved ~100–200 task cohort can run matched `no_tool` vs.
+   `python_tool` on `Qwen/Qwen3.5-4B` (CUDA/FLA) and persist schema-v1 evidence.
+2. **P0 cold-jail latency reduction:** Replace `_LAUNCHER`/`_CGROUP_LAUNCHER`
+   with a minimal static C launcher and re-measure p50/p95 cold execution latency.
+3. **P1 kernel containment qualification:** Run the 3 skipped `cgroup2` probes
+   under an owner-delegated writable subtree and freeze audited seccomp policies
+   covering both compile and execute stages.
+4. **P5 serving runtime selection:** Qualify an isolated hybrid-cache serving
+   runtime (SGLang or vLLM) on Qwen3.5 before scaling P2/P3 rollouts.
+
+Documentation-only audit update; scoped links and anchors verified, and the
+unchanged **653 passed, 3 skipped** code suite was not rerun.
+
+[review-2026-12-12-ci]: https://github.com/venim1103/neural-compiler/actions/runs/44545790381
+[review-2026-12-12-exec]: ../../src/neural_compiler/bridge/execution.py
+[review-2026-12-12-test-exec]: ../../tests/test_execution.py
+[review-2026-12-12-proto]: ../../src/neural_compiler/bridge/protocol.py
+[review-2026-12-12-native]: ../../src/neural_compiler/bridge/native.py
+[review-2026-12-12-session]: ../../src/neural_compiler/bridge/session.py
+[review-2026-12-12-agents]: ../../AGENTS.md
