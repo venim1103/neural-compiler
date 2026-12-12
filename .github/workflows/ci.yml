@@ -157,6 +157,7 @@ jobs:
             tests/test_cgroups.py \
             tests/test_seccomp.py \
             tests/test_execution.py \
+            tests/test_launcher.py \
             tests/test_native_bridge.py \
             tests/test_experiment_executors.py \
             tests/test_red_team_contracts.py | tee /tmp/containment.out

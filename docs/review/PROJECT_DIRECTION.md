@@ -2748,3 +2748,22 @@ seccomp (`fcntl` `F_DUPFD_CLOEXEC`), and cgroup-membership contracts.
 
 [ci-runner-2026-12-12]: https://github.com/venim1103/neural-compiler/actions/runs/49022667455
 [ci-cgroup-2026-12-12]: https://github.com/venim1103/neural-compiler/actions/runs/49023627314
+
+### 2026-12-12: compiled native C launcher for cold-jail startup reduction
+
+Replaced the intermediate Python `_LAUNCHER` and `_CGROUP_LAUNCHER` scripts
+with a minimal compiled C launcher (`src/neural_compiler/bridge/launcher.py`,
+mounted read-only at `/.neural-compiler-launcher`), compiled lazily once per
+process via host `gcc`/`clang` (`-O2 -Wall -Wextra -Werror`) with transparent
+fallback to the Python wrappers when no C compiler is available.
+
+- **Exact syscall & isolation compatibility:** Uses `fcntl(0, F_DUPFD_CLOEXEC, 3)`,
+  `open("/dev/null", O_RDONLY)`, `setrlimit`/`prlimit64`, and `FD_CLOEXEC` on
+  the cgroup status descriptor—passing all real-jail, `libseccomp2`, and
+  delegated `cgroup2` probes with zero skips ([mcp-ci-test #49024565305][ci-launcher-2026-12-12]).
+- **Verification (`tests/test_launcher.py`):** Verified compiler caching,
+  no-compiler Python fallback, exact rlimit/stdout parity with the Python
+  launcher inside `bwrap`, and lower 10-call median cold latency for the native
+  C launcher vs. the Python wrapper on the CI runner.
+
+[ci-launcher-2026-12-12]: https://github.com/venim1103/neural-compiler/actions/runs/49024565305

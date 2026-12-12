@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Literal, get_args
 
 from .cgroups import CgroupError, CgroupLimits, request_cgroup
+from .launcher import JAIL_LAUNCHER_MOUNT, get_native_launcher
 from .seccomp import SeccompError, SeccompPolicy, export_filter
 
 Status = Literal[
@@ -287,27 +288,48 @@ def run_jailed(
                 return result
             if filter_fd is not None:
                 args += ["--seccomp", str(filter_fd)]
-            args += [
-                "/usr/bin/python3",
-                "-I",
-                "-c",
-                _LAUNCHER,
-                str(MEMORY_BYTES),
-                str(math.ceil(remaining)),
-                *command,
-            ]
+            native_launcher = get_native_launcher()
+            if native_launcher is not None:
+                args += [
+                    "--ro-bind",
+                    str(native_launcher),
+                    JAIL_LAUNCHER_MOUNT,
+                    JAIL_LAUNCHER_MOUNT,
+                    "--jail",
+                    str(MEMORY_BYTES),
+                    str(math.ceil(remaining)),
+                    *command,
+                ]
+            else:
+                args += [
+                    "/usr/bin/python3",
+                    "-I",
+                    "-c",
+                    _LAUNCHER,
+                    str(MEMORY_BYTES),
+                    str(math.ceil(remaining)),
+                    *command,
+                ]
             inherited = () if filter_fd is None else (filter_fd,)
             if group_fds is not None:
                 # Join before bubblewrap can spawn guest processes. The status fd
                 # closes on exec, so guest output cannot forge setup diagnostics.
-                args = [
-                    "/usr/bin/python3",
-                    "-I",
-                    "-c",
-                    _CGROUP_LAUNCHER,
-                    *(str(fd) for fd in group_fds),
-                    *args,
-                ]
+                if native_launcher is not None:
+                    args = [
+                        str(native_launcher),
+                        "--cgroup",
+                        *(str(fd) for fd in group_fds),
+                        *args,
+                    ]
+                else:
+                    args = [
+                        "/usr/bin/python3",
+                        "-I",
+                        "-c",
+                        _CGROUP_LAUNCHER,
+                        *(str(fd) for fd in group_fds),
+                        *args,
+                    ]
                 inherited += group_fds
             # The launcher's non-inheritable duplicate closes on successful exec.
             result = _supervise(

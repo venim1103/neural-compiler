@@ -444,8 +444,17 @@ def test_run_jailed_command_assembly_and_fd_plumbing(
     assert res_rw.status == "ok"
     cmd_rw, fds_rw = recorded[-1]
     assert len(fds_rw) == 3 and fds_rw[0] == 17
-    assert cmd_rw[:4] == ["/usr/bin/python3", "-I", "-c", execution._CGROUP_LAUNCHER]
-    assert "/usr/bin/bwrap" in cmd_rw
+    bwrap_idx = cmd_rw.index("/usr/bin/bwrap")
+    assert bwrap_idx > 0
+    if "--cgroup" in cmd_rw[:bwrap_idx]:
+        assert cmd_rw[1] == "--cgroup"
+    else:
+        assert cmd_rw[:4] == [
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            execution._CGROUP_LAUNCHER,
+        ]
     bind_idx = cmd_rw.index("--bind")
     assert cmd_rw[bind_idx + 1 : bind_idx + 3] == [str(tmp_path.resolve()), "/work"]
     assert "/opt/venv" in cmd_rw

@@ -301,7 +301,8 @@ def test_cgroup_setup_consumes_the_request_deadline(
         if setup_seconds >= 2:
             pytest.fail("Guest launched after setup exhausted the deadline")
         assert timeout == 0.5
-        assert command[command.index(execution._LAUNCHER) + 2] == "1"
+        marker = "--jail" if "--jail" in command else execution._LAUNCHER
+        assert command[command.index(marker) + 2] == "1"
         assert stdin_fd is not None
         os.write(stdin_fd, execution._JAIL_READY)
         return execution.ExecutionResult("ok", "42\n", returncode=0)
