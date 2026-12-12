@@ -19,6 +19,7 @@ from neural_compiler.bridge.native import (
     Language,
     execute_program,
 )
+from neural_compiler.bridge.protocol import _validate_allowed_languages
 from neural_compiler.bridge.session import LiveSession
 
 from .families import generate_matched_suite
@@ -96,6 +97,15 @@ def _policy_executor(language: Language, policy: BridgePolicy) -> Executor:
     return _run
 
 
+def _policy_language_executor(
+    policy: BridgePolicy,
+) -> Callable[[Language, str, float], object]:
+    def _run(language: Language, code: str, timeout: float):
+        return execute_program(language, code, policy, timeout=timeout)
+
+    return _run
+
+
 def run_matched_model(
     tasks: Sequence[Task],
     tokenizer: PreTrainedTokenizerBase,
@@ -104,10 +114,13 @@ def run_matched_model(
     budgets: Budgets = Budgets(),
     python_policy: BridgePolicy = BridgePolicy(),
     current_best_language: Language = "python",
+    current_best_languages: Sequence[Language] | None = None,
     current_best_policy: BridgePolicy | None = None,
     current_best_tool_description: str | None = None,
     python_executor: Executor | None = None,
     current_best_executor: Executor | None = None,
+    current_best_language_executor: Callable[[Language, str, float], object]
+    | None = None,
     synchronize: Callable[[], None] | None = None,
 ) -> tuple[CaseResult, ...]:
     """Run matched `no_tool`, `python_tool`, and `current_best` paths on `model`.
@@ -125,6 +138,11 @@ def run_matched_model(
         raise TypeError("python_policy must be a BridgePolicy instance")
     if current_best_language not in ALL_LANGUAGES:
         raise ValueError(f"Unsupported execution language: {current_best_language!r}")
+    best_languages = (
+        (current_best_language,)
+        if current_best_languages is None
+        else _validate_allowed_languages(current_best_languages)
+    )
     best_policy = (
         python_policy if current_best_policy is None else current_best_policy
     )
@@ -138,10 +156,18 @@ def run_matched_model(
         else python_executor
     )
     best_exec = (
-        _policy_executor(current_best_language, best_policy)
+        _policy_executor(best_languages[0], best_policy)
         if current_best_executor is None
         else current_best_executor
     )
+    best_lang_exec = current_best_language_executor
+    if best_lang_exec is None and len(best_languages) > 1:
+        if current_best_executor is not None:
+            raise ValueError(
+                "Multi-tier current_best_languages requires "
+                "current_best_language_executor instead of current_best_executor"
+            )
+        best_lang_exec = _policy_language_executor(best_policy)
 
     def session_factory(prompt_ids: Sequence[int]) -> LiveSession:
         return LiveSession(model, prompt_ids)
@@ -168,6 +194,8 @@ def run_matched_model(
             budgets=budgets,
             executor=best_exec,
             tool_description=current_best_tool_description,
+            allowed_languages=best_languages,
+            language_executor=best_lang_exec,  # type: ignore[arg-type]
         ),
     }
     return run_matched(tasks, runners)

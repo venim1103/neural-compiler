@@ -300,6 +300,14 @@ def main(argv: list[str] | None = None) -> int:
             budget_kwargs["wall_seconds"] = args.wall_seconds
         budgets = Budgets(**budget_kwargs)  # type: ignore[arg-type]
         policy = BridgePolicy(timeout=args.timeout, c_compiler=args.compiler)
+        if args.output.exists() and args.output.is_dir():
+            raise ValueError(
+                f"--output must be a file path, not a directory: {args.output}"
+            )
+        if not args.output.parent.is_dir():
+            raise FileNotFoundError(
+                f"Output directory does not exist: {args.output.parent}"
+            )
         with args.run_eval.open(encoding="utf-8") as source:
             tasks = load_tasks(source)
         tokenizer, model = load_local_causal_lm(

@@ -134,6 +134,7 @@ static int run_cgroup(int argc, char **argv) {
         report_cgroup_error(status_fd, errno);
         return 125;
     }
+    errno = 0;
     if (write(membership_fd, "0", 1) != 1) {
         int err = errno ? errno : EIO;
         report_cgroup_error(status_fd, err);
@@ -243,7 +244,7 @@ def get_native_launcher() -> Path | None:
             _LAUNCHER_DIR = directory
             _LAUNCHER_PATH = binary
             return binary
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             if directory is not None:
                 directory.cleanup()
             return None

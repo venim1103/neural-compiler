@@ -96,3 +96,35 @@ def test_native_launcher_cold_latency_under_python_fallback(monkeypatch):
         assert res.status == "ok" and res.stdout.strip() == "42"
 
     assert statistics.median(native_times) < statistics.median(py_times)
+
+
+def test_native_launcher_falls_back_on_compiler_timeout(monkeypatch):
+    import subprocess
+
+    launcher.reset_launcher_cache()
+    monkeypatch.setattr(launcher, "_find_c_compiler", lambda: "/usr/bin/gcc")
+
+    def stall(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=15)
+
+    monkeypatch.setattr(launcher.subprocess, "run", stall)
+    assert launcher.get_native_launcher() is None
+    launcher.reset_launcher_cache()
+
+
+def test_launcher_setup_consumes_jail_deadline(monkeypatch, tmp_path: Path):
+    clock = [0.0]
+
+    def slow_launcher():
+        clock[0] = 3.0
+        return None
+
+    monkeypatch.setattr(execution.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(execution.shutil, "which", lambda _: "/usr/bin/bwrap")
+    monkeypatch.setattr(execution, "get_native_launcher", slow_launcher)
+    monkeypatch.setattr(
+        execution, "_supervise", lambda *a, **kw: pytest.fail("must not launch")
+    )
+    res = execution.run_jailed(["/usr/bin/true"], tmp_path, timeout=2.0)
+    assert res.status == "timeout"
+    assert "setup" in res.stderr.lower()

@@ -2801,3 +2801,25 @@ bug in the `cgroup2` qualification job:
   `compile_error`, preserving repairable feedback in `EvaluationHarness`.
 
 [ci-multitier-2026-12-12]: https://github.com/venim1103/neural-compiler/actions/runs/49025627063
+
+### 2026-12-12: audit cleanup for runner languages, launcher fallback, and CLI preflight
+
+Resolved four edge cases identified during line-by-line review of the day's
+commits ([mcp-ci-test #49026130767][ci-cleanup-2026-12-12]):
+
+- **Non-Python & multi-tier `current_best` wiring (`eval/runner.py`, `tests/test_eval_runner.py`):**
+  `run_matched_model` now passes `allowed_languages` (and optional
+  `current_best_languages` / `current_best_language_executor`) to the
+  `current_best` `EvaluationHarness` so non-Python runs advertise and parse
+  their language properly.
+- **Launcher timeout fallback & deadline accounting (`bridge/launcher.py`, `bridge/execution.py`, `tests/test_launcher.py`):**
+  Caught `subprocess.SubprocessError` (including `TimeoutExpired`) alongside
+  `OSError` when compiling the C launcher, cleared `errno = 0` before
+  `write(membership_fd, "0", 1)` in `run_cgroup`, and moved
+  `get_native_launcher()` ahead of `remaining = deadline - time.monotonic()` so
+  first-call compile setup is charged to the request wall budget.
+- **CLI `--output` preflight (`cli.py`, `tests/test_eval_runner.py`):**
+  `--run-eval` now rejects missing parent directories or directory targets
+  before loading the model.
+
+[ci-cleanup-2026-12-12]: https://github.com/venim1103/neural-compiler/actions/runs/49026130767

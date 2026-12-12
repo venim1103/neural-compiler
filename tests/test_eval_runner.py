@@ -346,3 +346,120 @@ def test_policy_executor_routes_to_bridge_execute_program(monkeypatch):
     res = executor("int main(void){return 0;}", timeout=3.0)
     assert res.status == "ok"
     assert seen == [("c", "int main(void){return 0;}", policy, 3.0)]
+
+
+def test_run_matched_model_configures_non_python_and_multi_tier_current_best(
+    tokenizer, hybrid_model, monkeypatch
+):
+    from neural_compiler.bridge.session import LiveSession
+
+    task = Task("c-tier-1", "unit", "Compute 42.", IntegerChecker(42))
+    budgets = Budgets(
+        generated_tokens=256,
+        turn_tokens=256,
+        calls=2,
+        wall_seconds=30.0,
+        execution_seconds=5.0,
+    )
+    c_script = (
+        "<tool_call>\n<function=run>\n<parameter=language>c</parameter>\n"
+        "<parameter=code>\nint main(void){return 0;}\n</parameter>\n</function>\n</tool_call>"
+        "Final answer: 42<|im_end|>"
+    )
+    no_tool_script = "Final answer: 42<|im_end|>"
+    py_script = (
+        "<tool_call>\n<function=run>\n<parameter=code>\nprint(42)\n</parameter>\n</function>\n</tool_call>"
+        "Final answer: 42<|im_end|>"
+    )
+    streams = iter(
+        [
+            iter(tokenizer.encode(no_tool_script, add_special_tokens=False)),
+            iter(tokenizer.encode(py_script, add_special_tokens=False)),
+            iter(tokenizer.encode(c_script, add_special_tokens=False)),
+        ]
+    )
+    active_stream = None
+
+    orig_init = LiveSession.__init__
+
+    def tracked_init(self, model, prompt_ids):
+        nonlocal active_stream
+        active_stream = next(streams)
+        orig_init(self, model, prompt_ids)
+
+    monkeypatch.setattr(LiveSession, "__init__", tracked_init)
+    monkeypatch.setattr(LiveSession, "_next_token", lambda _: next(active_stream))
+
+    seen_best: list[str] = []
+
+    def fake_py(code: str, timeout: float = 20) -> ExecutionResult:
+        return ExecutionResult("ok", "42\n", "", 0)
+
+    def fake_best(code: str, timeout: float = 20) -> ExecutionResult:
+        seen_best.append(code)
+        return ExecutionResult("ok", "42\n", "", 0)
+
+    results = run_matched_model(
+        [task],
+        tokenizer,
+        hybrid_model,
+        budgets=budgets,
+        current_best_language="c",
+        python_executor=fake_py,
+        current_best_executor=fake_best,
+    )
+    by_path = {row.path: row for row in results}
+    assert by_path["current_best"].outcome == "correct", by_path["current_best"]
+    assert seen_best == ["int main(void){return 0;}"]
+
+    with pytest.raises(ValueError, match="current_best_language_executor"):
+        run_matched_model(
+            [task],
+            tokenizer,
+            hybrid_model,
+            budgets=budgets,
+            current_best_languages=("python", "c"),
+            current_best_executor=fake_best,
+        )
+
+
+def test_cli_run_eval_preflights_output_before_loading_model(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+
+    tasks_file = tmp_path / "tasks.json"
+    export_task_cohort(
+        tasks_file, families=("fibonacci_mod",), per_family=1, seed=3
+    )
+
+    def forbid_load(*args, **kwargs):
+        raise AssertionError("Model must not load when --output is invalid")
+
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", forbid_load)
+
+    missing_parent = tmp_path / "missing_dir" / "out.json"
+    with pytest.raises(FileNotFoundError, match="Output directory"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(missing_parent),
+            ]
+        )
+
+    with pytest.raises(ValueError, match="not a directory"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(tmp_path),
+            ]
+        )
+    assert capsys.readouterr().out == ""

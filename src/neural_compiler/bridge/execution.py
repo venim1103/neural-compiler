@@ -280,6 +280,7 @@ def run_jailed(
             else nullcontext(None) as filter_fd,
         ):
             startup_reader.setblocking(False)
+            native_launcher = get_native_launcher()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 result = ExecutionResult(
@@ -288,7 +289,6 @@ def run_jailed(
                 return result
             if filter_fd is not None:
                 args += ["--seccomp", str(filter_fd)]
-            native_launcher = get_native_launcher()
             if native_launcher is not None:
                 args += [
                     "--ro-bind",
