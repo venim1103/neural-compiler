@@ -2712,3 +2712,39 @@ unchanged **653 passed, 3 skipped** code suite was not rerun.
 [review-2026-12-12-native]: ../../src/neural_compiler/bridge/native.py
 [review-2026-12-12-session]: ../../src/neural_compiler/bridge/session.py
 [review-2026-12-12-agents]: ../../AGENTS.md
+
+### 2026-12-12: held-out synthetic families, matched runner, and real-kernel CI qualification
+
+Completed two foundational P0/P1 prerequisites:
+
+1. **Held-out families & matched model runner (`a68365c`, [CI #49022667455][ci-runner-2026-12-12]):**
+   Added 5 disjoint deterministic families (`gcd_lcm_pair`, `fibonacci_mod`,
+   `polynomial_eval_mod`, `divisor_sum`, `continued_fraction`) under
+   `HELD_OUT_FAMILIES` + `ALL_SYNTHETIC_FAMILIES` (`eval/families.py`), added
+   `eval/runner.py` (`export_task_cohort`, `make_device_synchronizer`,
+   `load_local_causal_lm` enforcing `trust_remote_code=False` and
+   `local_files_only=True`, and `run_matched_model`), exposed `--export-tasks`
+   and `--run-eval` in `cli.py`, and verified end-to-end offline parity on the
+   tiny CPU hybrid model (`tests/test_eval_runner.py`).
+2. **Expanded GitHub Actions CI with real `bwrap`, `seccomp`, and `cgroup2` qualification ([mcp-ci-test #49023627314][ci-cgroup-2026-12-12]):**
+   Diagnosed why 50 jailed/seccomp/native tests skipped on `ubuntu-24.04`
+   runners (`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted` under
+   Ubuntu 24.04 AppArmor `unprivileged_userns` restrictions). Updated
+   `.github/workflows/ci.yml` to install `apparmor-utils`, `bubblewrap`,
+   `clang`, `lld`, `tcc`, `wabt`, and `libseccomp2`, load the standard
+   `/etc/apparmor.d/bwrap` userns profile, assert
+   `bubblewrap_namespaces is True` in `smoke.py --toolchain`, run
+   `verify_whitepaper.py` on Python 3.12, and run a dedicated
+   `Linux cgroup2 Containment Probes (Python 3.12)` job with an ephemeral
+   delegated `/sys/fs/cgroup/neural-compiler-ci` subtree (`+cpu +memory +pids`)
+   enforcing zero skips across `test_cgroups.py`, `test_seccomp.py`,
+   `test_execution.py`, `test_native_bridge.py`, `test_experiment_executors.py`,
+   and `test_red_team_contracts.py`.
+
+**Next concrete step:** Replace the Python `_LAUNCHER` and `_CGROUP_LAUNCHER`
+wrappers in `bridge/execution.py` with a minimal compiled C launcher to cut
+cold per-request isolation latency while preserving exact startup-handshake,
+seccomp (`fcntl` `F_DUPFD_CLOEXEC`), and cgroup-membership contracts.
+
+[ci-runner-2026-12-12]: https://github.com/venim1103/neural-compiler/actions/runs/49022667455
+[ci-cgroup-2026-12-12]: https://github.com/venim1103/neural-compiler/actions/runs/49023627314

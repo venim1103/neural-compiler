@@ -41,6 +41,28 @@ jobs:
           cache-dependency-path: |
             ${{ matrix.lock }}
             pyproject.toml
+      - name: Install Compile-and-Execute Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            apparmor-utils \
+            bubblewrap \
+            clang \
+            lld \
+            tcc \
+            wabt \
+            libseccomp2
+          sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+
+            include if exists <local/bwrap>
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
       - name: Install Locked Baseline
         run: |
           python -m pip install pip==25.2
@@ -51,9 +73,100 @@ jobs:
           python -m pip check
       - name: Ruff
         run: ruff check src tests docs/review/experiments .devcontainer/smoke.py
-      - name: Pytest
-        run: python -m pytest -q
+      - name: Pytest (Core + Real Jail + Seccomp)
+        run: python -m pytest -q -rs
       - name: Shellcheck
         run: shellcheck .devcontainer/prepare-build.sh
-      - name: Offline Tiny-Model Smoke
-        run: python .devcontainer/smoke.py
+      - name: Whitepaper Numerical Audit
+        if: matrix.python == '3.12'
+        run: python docs/review/verify_whitepaper.py
+      - name: Offline Tiny-Model & Toolchain Smoke
+        run: |
+          python .devcontainer/smoke.py --toolchain | tee /tmp/smoke.out
+          python -c '
+          import json
+          raw = open("/tmp/smoke.out", encoding="utf-8").read()
+          data, _ = json.JSONDecoder().raw_decode(raw[raw.index("{"):])
+          assert data["toolchain"]["bubblewrap_namespaces"] is True, data
+          '
+
+  cgroup-qualification:
+    name: Linux cgroup2 Containment Probes (Python 3.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      NEURAL_COMPILER_DEVICE: cpu
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+      CURL_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+      NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Check Out Source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Set Up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            .devcontainer/requirements.lock
+            pyproject.toml
+      - name: Install Toolchain & AppArmor bwrap Profile
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            apparmor-utils \
+            bubblewrap \
+            clang \
+            lld \
+            tcc \
+            wabt \
+            libseccomp2
+          sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+
+            include if exists <local/bwrap>
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+      - name: Install Locked Baseline
+        run: |
+          python -m pip install pip==25.2
+          python -m pip install --require-hashes --only-binary=:all: \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            -r .devcontainer/requirements.lock
+          python -m pip install --no-deps -e '.[dev]'
+      - name: Prepare Delegated cgroup2 Subtree (Ephemeral CI Runner)
+        run: |
+          CGROUP_ROOT="/sys/fs/cgroup/neural-compiler-ci"
+          sudo mkdir -p "$CGROUP_ROOT"
+          sudo sh -c 'echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control'
+          sudo sh -c "echo '+cpu +memory +pids' > '$CGROUP_ROOT/cgroup.subtree_control'"
+          sudo chown -R "$(id -u):$(id -g)" "$CGROUP_ROOT"
+          echo "NEURAL_COMPILER_TEST_CGROUP_ROOT=$CGROUP_ROOT" >> "$GITHUB_ENV"
+      - name: Run Kernel Containment Suite (Zero Skips Allowed)
+        run: |
+          python -m pytest -v -rs \
+            tests/test_cgroups.py \
+            tests/test_seccomp.py \
+            tests/test_execution.py \
+            tests/test_native_bridge.py \
+            tests/test_experiment_executors.py \
+            tests/test_red_team_contracts.py | tee /tmp/containment.out
+          if grep -Eq '[0-9]+ skipped' /tmp/containment.out; then
+            echo "Unexpected skips in kernel containment qualification!" >&2
+            exit 1
+          fi
+      - name: Clean Up Delegated cgroup2 Subtree
+        if: always()
+        run: |
+          if [ -d /sys/fs/cgroup/neural-compiler-ci ]; then
+            sudo rmdir /sys/fs/cgroup/neural-compiler-ci || true
+          fi
