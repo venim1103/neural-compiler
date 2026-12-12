@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -23,6 +24,79 @@ DEFAULT_CHECKPOINT_BYTES = 64 * 1024 * 1024
 
 class CheckpointBudgetError(ValueError):
     """A valid snapshot or store request exceeds its byte budget."""
+
+
+@dataclass(frozen=True)
+class SamplingConfig:
+    """Deterministic greedy (`temperature=0.0`) or seeded stochastic sampling."""
+
+    temperature: float = 0.0
+    top_p: float = 1.0
+    top_k: int | None = None
+    seed: int | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.temperature, bool)
+            or not isinstance(self.temperature, (int, float))
+            or not math.isfinite(self.temperature)
+            or self.temperature < 0.0
+        ):
+            raise ValueError("temperature must be a finite number >= 0")
+        if (
+            isinstance(self.top_p, bool)
+            or not isinstance(self.top_p, (int, float))
+            or not math.isfinite(self.top_p)
+            or not (0.0 < self.top_p <= 1.0)
+        ):
+            raise ValueError("top_p must be a finite number in (0, 1]")
+        if self.top_k is not None and (type(self.top_k) is not int or self.top_k <= 0):
+            raise ValueError("top_k must be a positive integer or None")
+        if self.seed is not None and type(self.seed) is not int:
+            raise ValueError("seed must be an integer or None")
+
+
+def _sample_from_logits(
+    logits: torch.Tensor,
+    sampling: SamplingConfig,
+    generator: torch.Generator | None,
+) -> int:
+    if sampling.temperature == 0.0:
+        maximum, token = logits.max(dim=-1)
+        if not torch.isfinite(maximum).item():
+            raise RuntimeError("Greedy decoding requires a finite maximum logit")
+        return int(token.item())
+
+    row = logits[0].detach().to(device="cpu", dtype=torch.float32)
+    if torch.isnan(row).any().item() or torch.isposinf(row).any().item():
+        raise RuntimeError("Stochastic decoding requires finite/masked logits")
+    if not torch.isfinite(row).any().item():
+        raise RuntimeError("Stochastic decoding requires at least one finite logit")
+
+    scaled = row / float(sampling.temperature)
+    if sampling.top_k is not None and sampling.top_k < scaled.numel():
+        top_vals, top_idx = torch.topk(scaled, sampling.top_k)
+        filtered = torch.full_like(scaled, float("-inf"))
+        filtered.scatter_(0, top_idx, top_vals)
+        scaled = filtered
+
+    if sampling.top_p < 1.0:
+        sorted_logits, sorted_indices = torch.sort(scaled, descending=True)
+        sorted_probs = torch.softmax(sorted_logits, dim=-1)
+        cumulative = torch.cumsum(sorted_probs, dim=-1)
+        remove = cumulative > sampling.top_p
+        remove[1:] = remove[:-1].clone()
+        remove[0] = False
+        filtered = sorted_logits.masked_fill(remove, float("-inf"))
+        unsorted = torch.full_like(scaled, float("-inf"))
+        unsorted.scatter_(0, sorted_indices, filtered)
+        scaled = unsorted
+
+    probs = torch.softmax(scaled, dim=-1)
+    if not torch.isfinite(probs).all().item() or probs.sum().item() <= 0.0:
+        raise RuntimeError("Sampling distribution is degenerate")
+    sampled = torch.multinomial(probs, num_samples=1, generator=generator)
+    return int(sampled.item())
 
 
 @dataclass(frozen=True)
@@ -148,15 +222,34 @@ class LiveSession:
 
     _sampler_override: Callable[[LiveSession], int] | None = None
 
-    def __init__(self, model: PreTrainedModel, prompt_ids: Sequence[int]):
+    def __init__(
+        self,
+        model: PreTrainedModel,
+        prompt_ids: Sequence[int],
+        *,
+        sampling: SamplingConfig | None = None,
+        record_logprobs: bool = False,
+    ):
         if not _is_eval_mode(model):
             raise ValueError("LiveSession requires a model in eval mode")
         if model.generation_config is None:
             raise ValueError("LiveSession requires a causal language model")
+        if sampling is not None and not isinstance(sampling, SamplingConfig):
+            raise TypeError("sampling must be a SamplingConfig instance or None")
+        if type(record_logprobs) is not bool:
+            raise ValueError("record_logprobs must be a boolean")
         self.model = model
         self.cache: Cache | None = None
         self.logits: torch.Tensor
         self._tokens = list(prompt_ids)
+        self._loss_mask = [0] * len(self._tokens)
+        self._token_logprobs: list[float | None] = [None] * len(self._tokens)
+        self._sampling = SamplingConfig() if sampling is None else sampling
+        self._record_logprobs = record_logprobs
+        self._generator: torch.Generator | None = None
+        if self._sampling.seed is not None:
+            self._generator = torch.Generator(device="cpu")
+            self._generator.manual_seed(self._sampling.seed)
         self._pending: int | None = None
         self._prefix_tensor_versions: tuple[tuple[int, int, int], ...] | None = None
         self._prefix_config: str | None = None
@@ -180,6 +273,14 @@ class LiveSession:
     @property
     def tokens(self) -> tuple[int, ...]:
         return tuple(self._tokens)
+
+    @property
+    def loss_mask(self) -> tuple[int, ...]:
+        return tuple(self._loss_mask)
+
+    @property
+    def token_logprobs(self) -> tuple[float | None, ...]:
+        return tuple(self._token_logprobs)
 
     def _check_prefix_model(self) -> None:
         if not self._cache_usable:
@@ -237,10 +338,7 @@ class LiveSession:
     def _next_token(self) -> int:
         if self._sampler_override is not None:
             return self._sampler_override(self)
-        maximum, token = self.logits.max(dim=-1)
-        if not torch.isfinite(maximum).item():
-            raise RuntimeError("Greedy decoding requires a finite maximum logit")
-        return int(token.item())
+        return _sample_from_logits(self.logits, self._sampling, self._generator)
 
     def decode_until(
         self,
@@ -263,8 +361,16 @@ class LiveSession:
                 raise ValueError(
                     "Sampled token ID is outside the model logit vocabulary"
                 )
+            token_logprob: float | None = None
+            if self._record_logprobs:
+                log_probs = torch.log_softmax(
+                    self.logits[0].detach().to(dtype=torch.float32), dim=-1
+                )
+                token_logprob = float(log_probs[token].item())
             sampled.append(token)
             self._tokens.append(token)
+            self._loss_mask.append(1)
+            self._token_logprobs.append(token_logprob)
             self._pending = token
             if on_token is not None and on_token(token):
                 return DecodeResult(tuple(sampled), "stop")
@@ -281,6 +387,8 @@ class LiveSession:
         self._forward([*head, *response_ids])
         self._pending = None
         self._tokens.extend(response_ids)
+        self._loss_mask.extend([0] * len(response_ids))
+        self._token_logprobs.extend([None] * len(response_ids))
 
     def checkpoint(
         self, max_cache_bytes: int = DEFAULT_CHECKPOINT_BYTES
@@ -339,6 +447,11 @@ class LiveSession:
         resumed.cache = copy.deepcopy(checkpoint._cache)
         resumed.logits = checkpoint._logits.clone()
         resumed._tokens = list(checkpoint.tokens)
+        resumed._loss_mask = [0] * len(checkpoint.tokens)
+        resumed._token_logprobs = [None] * len(checkpoint.tokens)
+        resumed._sampling = SamplingConfig()
+        resumed._record_logprobs = False
+        resumed._generator = None
         resumed._pending = checkpoint.pending_token
         resumed._eos = set(checkpoint._eos)
         resumed._prefix_tensor_versions = checkpoint._tensor_versions

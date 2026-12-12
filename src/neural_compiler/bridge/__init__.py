@@ -31,7 +31,13 @@ from .seccomp import (
     candidate_tcc_compile_policy,
     export_filter,
 )
-from .session import CheckpointStore, DecodeResult, LiveSession, SessionCheckpoint
+from .session import (
+    CheckpointStore,
+    DecodeResult,
+    LiveSession,
+    SamplingConfig,
+    SessionCheckpoint,
+)
 
 __all__ = [
     "ALL_LANGUAGES",
@@ -52,6 +58,7 @@ __all__ = [
     "ProtocolError",
     "QwenToolProtocol",
     "RUN_TOOL",
+    "SamplingConfig",
     "SeccompError",
     "SeccompPolicy",
     "SessionCheckpoint",

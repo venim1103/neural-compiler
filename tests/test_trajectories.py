@@ -1,0 +1,304 @@
+"""Offline tests for stochastic sampling, logprob capture, and masked trajectory collection."""
+
+from __future__ import annotations
+
+import io
+import math
+
+import pytest
+import torch
+
+from neural_compiler.bridge import ExecutionResult, LiveSession, SamplingConfig
+from neural_compiler.eval import (
+    Budgets,
+    CallRecord,
+    CaseResult,
+    IntegerChecker,
+    RewardConfig,
+    Task,
+    TrajectoryRecord,
+    collect_trajectories,
+    compute_execution_reward,
+    dump_trajectories,
+    filter_sft_trajectories,
+    load_trajectories,
+)
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"temperature": -0.1}, "temperature"),
+        ({"temperature": float("nan")}, "temperature"),
+        ({"temperature": True}, "temperature"),
+        ({"top_p": 0.0}, "top_p"),
+        ({"top_p": 1.1}, "top_p"),
+        ({"top_p": False}, "top_p"),
+        ({"top_k": 0}, "top_k"),
+        ({"top_k": True}, "top_k"),
+        ({"seed": True}, "seed"),
+    ],
+)
+def test_sampling_config_rejects_invalid_values(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        SamplingConfig(**kwargs)
+
+
+def test_seeded_stochastic_sampling_is_deterministic_and_captures_exact_logprobs(
+    tokenizer, hybrid_model
+):
+    prompt = tokenizer.encode("Hello", add_special_tokens=False)
+    cfg = SamplingConfig(temperature=0.8, top_p=0.9, top_k=16, seed=1234)
+
+    session_a = LiveSession(hybrid_model, prompt, sampling=cfg, record_logprobs=True)
+    res_a = session_a.decode_until(6)
+
+    session_b = LiveSession(hybrid_model, prompt, sampling=cfg, record_logprobs=True)
+    res_b = session_b.decode_until(6)
+
+    assert res_a == res_b
+    assert session_a.tokens == session_b.tokens
+    assert session_a.loss_mask == (0,) * len(prompt) + (1,) * len(res_a.token_ids)
+    assert session_a.token_logprobs[: len(prompt)] == (None,) * len(prompt)
+
+    # Verify first generated token's logprob against direct log_softmax on prompt logits.
+    with torch.no_grad():
+        ref = hybrid_model(
+            input_ids=torch.tensor([prompt], dtype=torch.long),
+            use_cache=False,
+            logits_to_keep=1,
+        )
+        expected_lp = float(
+            torch.log_softmax(ref.logits[0, -1].float(), dim=-1)[res_a.token_ids[0]].item()
+        )
+    recorded_lp = session_a.token_logprobs[len(prompt)]
+    assert recorded_lp is not None
+    assert math.isclose(recorded_lp, expected_lp, rel_tol=1e-5, abs_tol=1e-6)
+
+
+def test_collect_trajectories_masks_prompt_and_tool_responses_across_multi_call(
+    tokenizer, hybrid_model, monkeypatch
+):
+    call_1 = (
+        "<tool_call>\n<function=run>\n<parameter=code>\n"
+        "raise ValueError('oops')\n</parameter>\n</function>\n</tool_call>"
+    )
+    call_2 = (
+        "<tool_call>\n<function=run>\n<parameter=code>\n"
+        "print(6 * 7)\n</parameter>\n</function>\n</tool_call>"
+    )
+    script = call_1 + call_2 + "Final answer: 42<|im_end|>"
+    stream = iter(tokenizer.encode(script, add_special_tokens=False))
+    monkeypatch.setattr(LiveSession, "_next_token", lambda _: next(stream))
+
+    call_count = 0
+
+    def fake_exec(code: str, timeout: float = 20) -> ExecutionResult:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ExecutionResult("runtime_error", "", "ValueError: oops", 1)
+        return ExecutionResult("ok", "42\n", "", 0)
+
+    task = Task("traj-1", "unit", "Compute 6 * 7.", IntegerChecker(42))
+    budgets = Budgets(
+        generated_tokens=256,
+        turn_tokens=256,
+        calls=3,
+        wall_seconds=30.0,
+        execution_seconds=5.0,
+    )
+    reward_cfg = RewardConfig(
+        correct_reward=1.0,
+        valid_format_bonus=0.1,
+        tool_error_penalty=0.05,
+        length_penalty_per_token=0.0,
+    )
+    records = collect_trajectories(
+        [task],
+        tokenizer,
+        hybrid_model,
+        path="python_tool",
+        num_rollouts=1,
+        sampling=SamplingConfig(temperature=0.7, top_p=0.95, seed=42),
+        budgets=budgets,
+        executor=fake_exec,
+        record_logprobs=True,
+        reward_config=reward_cfg,
+    )
+    assert len(records) == 1
+    rec = records[0]
+    assert rec.outcome == "correct"
+    assert len(rec.calls) == 2
+    assert [c.status for c in rec.calls] == ["runtime_error", "ok"]
+    # 1.0 (correct) + 0.1 (valid format) - 0.05 (1 failed call) = 1.05
+    assert math.isclose(rec.reward, 1.05, rel_tol=1e-9, abs_tol=1e-9)
+
+    # Verify exact mask alignment: prompt=0, model turns=1, injected tool_response=0.
+    assert rec.prompt_tokens > 0
+    assert rec.injected_tokens == sum(c.response_tokens for c in rec.calls)
+    assert rec.injected_tokens > 0
+    assert len(rec.token_ids) == (
+        rec.prompt_tokens + rec.generated_tokens + rec.injected_tokens
+    )
+    assert sum(rec.loss_mask) == rec.generated_tokens
+    assert all(bit == 0 for bit in rec.loss_mask[: rec.prompt_tokens])
+    for bit, lp in zip(rec.loss_mask, rec.token_logprobs):
+        if bit == 1:
+            assert lp is not None and math.isfinite(lp) and lp <= 0.0
+        else:
+            assert lp is None
+
+    # Strict JSONL round-trip preserves all fields identically.
+    buf = io.StringIO()
+    dump_trajectories(records, buf)
+    buf.seek(0)
+    reloaded = load_trajectories(buf)
+    assert reloaded == records
+
+
+def test_reward_scoring_and_sft_filtering():
+    ok_case = CaseResult(
+        "t1",
+        "unit",
+        "python_tool",
+        "correct",
+        "",
+        "Final answer: 42",
+        1.0,
+        20,
+        10,
+        (CallRecord("ok", 0.05, 10, 0.02),),
+        prompt_tokens=15,
+    )
+    wrong_case = CaseResult(
+        "t2",
+        "unit",
+        "python_tool",
+        "wrong_answer",
+        "mismatch",
+        "Final answer: 0",
+        1.0,
+        20,
+        0,
+        (),
+        prompt_tokens=15,
+    )
+    proto_case = CaseResult(
+        "t3",
+        "unit",
+        "python_tool",
+        "protocol_error",
+        "bad tag",
+        "",
+        1.0,
+        10,
+        0,
+        (),
+        prompt_tokens=15,
+    )
+    cfg = RewardConfig(
+        correct_reward=1.0,
+        valid_format_bonus=0.1,
+        tool_error_penalty=0.05,
+        protocol_error_penalty=0.25,
+        length_penalty_per_token=0.001,
+    )
+    assert math.isclose(compute_execution_reward(ok_case, cfg), 1.08)
+    assert math.isclose(compute_execution_reward(wrong_case, cfg), 0.08)
+    assert math.isclose(compute_execution_reward(proto_case, cfg), -0.26)
+
+    rec_ok = TrajectoryRecord(
+        case_id="t1",
+        family="unit",
+        path="python_tool",
+        rollout_index=0,
+        outcome="correct",
+        reward=1.0,
+        token_ids=(1, 2, 3, 4),
+        loss_mask=(0, 1, 0, 1),
+        token_logprobs=(None, -0.5, None, -0.2),
+        prompt_tokens=1,
+        generated_tokens=2,
+        injected_tokens=1,
+        calls=(CallRecord("ok", 0.05, 1, 0.01),),
+        answer="Final answer: 42",
+        diagnostic="",
+        elapsed_seconds=0.5,
+    )
+    rec_no_call = TrajectoryRecord(
+        case_id="t2",
+        family="unit",
+        path="python_tool",
+        rollout_index=0,
+        outcome="correct",
+        reward=1.0,
+        token_ids=(1, 2),
+        loss_mask=(0, 1),
+        token_logprobs=(None, -0.3),
+        prompt_tokens=1,
+        generated_tokens=1,
+        injected_tokens=0,
+        calls=(),
+        answer="Final answer: 42",
+        diagnostic="",
+        elapsed_seconds=0.2,
+    )
+    rec_wrong = TrajectoryRecord(
+        case_id="t3",
+        family="unit",
+        path="python_tool",
+        rollout_index=0,
+        outcome="wrong_answer",
+        reward=0.0,
+        token_ids=(1, 2),
+        loss_mask=(0, 1),
+        token_logprobs=(None, -0.3),
+        prompt_tokens=1,
+        generated_tokens=1,
+        injected_tokens=0,
+        calls=(),
+        answer="Final answer: 0",
+        diagnostic="mismatch",
+        elapsed_seconds=0.2,
+    )
+    assert filter_sft_trajectories((rec_ok, rec_no_call, rec_wrong)) == (
+        rec_ok,
+        rec_no_call,
+    )
+    assert filter_sft_trajectories(
+        (rec_ok, rec_no_call, rec_wrong), require_tool_call=True
+    ) == (rec_ok,)
+    assert filter_sft_trajectories(
+        (rec_ok, rec_no_call, rec_wrong), max_calls=0
+    ) == (rec_no_call,)
+
+
+def test_trajectory_jsonl_rejects_corrupt_records():
+    with pytest.raises(ValueError, match="Unsupported trajectory schema_version"):
+        load_trajectories(io.StringIO('{"schema_version":2}\n'))
+    with pytest.raises(ValueError, match="Nonfinite JSON number"):
+        load_trajectories(io.StringIO('{"schema_version":1,"reward":NaN}\n'))
+    with pytest.raises(ValueError, match="Duplicate JSON field"):
+        load_trajectories(
+            io.StringIO('{"schema_version":1,"schema_version":1}\n')
+        )
+    with pytest.raises(ValueError, match="Masked position"):
+        TrajectoryRecord(
+            case_id="bad",
+            family="unit",
+            path="python_tool",
+            rollout_index=0,
+            outcome="correct",
+            reward=1.0,
+            token_ids=(1, 2),
+            loss_mask=(0, 1),
+            token_logprobs=(-0.1, -0.2),
+            prompt_tokens=1,
+            generated_tokens=1,
+            injected_tokens=0,
+            calls=(),
+            answer="42",
+            diagnostic="",
+            elapsed_seconds=0.1,
+        )

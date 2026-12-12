@@ -2823,3 +2823,26 @@ commits ([mcp-ci-test #49026130767][ci-cleanup-2026-12-12]):
   before loading the model.
 
 [ci-cleanup-2026-12-12]: https://github.com/venim1103/neural-compiler/actions/runs/49026130767
+
+### 2026-12-12: stochastic sampling, logprobs, and masked trajectory collection (P2/P3 prerequisite)
+
+Added deterministic stochastic sampling, per-token logprob capture, and masked
+trajectory collection so P2 SFT cold-start and P3 GRPO execution-reward RL can
+operate directly on verified multi-call `LiveSession` rollouts
+([mcp-ci-test #49027060313][ci-traj-2026-12-12]):
+
+- **Sampling & logprobs (`bridge/session.py`, `bridge/__init__.py`):** Added
+  `SamplingConfig(temperature, top_p, top_k, seed)` (defaulting to exact greedy
+  `temperature=0.0`), optional per-token float32 `log_softmax` capture
+  (`record_logprobs`), and exact `loss_mask` tracking (`0` on prompt and
+  injected `<tool_response>` tokens, `1` on model-generated tokens) without
+  altering greedy or CPU checkpoint contracts.
+- **Trajectory collector & reward scorer (`eval/trajectories.py`, `eval/__init__.py`, `tests/test_trajectories.py`):**
+  Added `RewardConfig`, `compute_execution_reward`, `TrajectoryRecord`,
+  `collect_trajectories`, `filter_sft_trajectories`, and strict schema-v1 JSONL
+  `dump_trajectories`/`load_trajectories` (validating `schema_version`,
+  duplicate keys, nonfinite numbers, and exact `loss_mask`/`token_logprobs`
+  alignment). Verified on Python 3.10/3.12 Pytest and zero-skip Linux `cgroup2`
+  containment CI.
+
+[ci-traj-2026-12-12]: https://github.com/venim1103/neural-compiler/actions/runs/49027060313
