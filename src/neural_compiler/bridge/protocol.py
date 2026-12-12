@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 
 from transformers import PreTrainedTokenizerBase
 
 from .execution import ExecutionResult, validate_code
+from .native import ALL_LANGUAGES, Language
 
 RUN_TOOL = {
     "type": "function",
@@ -24,8 +26,81 @@ RUN_TOOL = {
     },
 }
 
+
+def build_run_tool(
+    allowed_languages: Sequence[Language] = ("python",),
+    *,
+    description: str | None = None,
+) -> dict[str, object]:
+    """Build a native `run` tool schema for single- or multi-tier language execution."""
+    languages = _validate_allowed_languages(allowed_languages)
+    if languages == ("python",):
+        schema: dict[str, object] = {
+            "type": "function",
+            "function": {
+                "name": "run",
+                "description": (
+                    RUN_TOOL["function"]["description"]
+                    if description is None
+                    else description
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {"code": {"type": "string"}},
+                    "required": ["code"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+        return schema
+    default_desc = (
+        f"Run code in one of ({', '.join(languages)}) and return structured "
+        "stdout or error information."
+    )
+    return {
+        "type": "function",
+        "function": {
+            "name": "run",
+            "description": default_desc if description is None else description,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "language": {"type": "string", "enum": list(languages)},
+                    "code": {"type": "string"},
+                },
+                "required": ["code"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def _validate_allowed_languages(
+    allowed_languages: Sequence[Language],
+) -> tuple[Language, ...]:
+    if isinstance(allowed_languages, (str, bytes)):
+        raise ValueError("allowed_languages must be a sequence of language names")
+    languages = tuple(allowed_languages)
+    if not languages or len(set(languages)) != len(languages):
+        raise ValueError("allowed_languages must be a nonempty unique sequence")
+    for language in languages:
+        if language not in ALL_LANGUAGES:
+            raise ValueError(f"Unsupported execution language: {language!r}")
+    return languages
+
+
 _CALL = re.compile(
     r"\s*<function=([^>\s]+)>\s*<parameter=([^>\s]+)>(.*?)</parameter>\s*</function>\s*",
+    re.S,
+)
+_CALL_LANG_FIRST = re.compile(
+    r"\s*<function=([^>\s]+)>\s*<parameter=language>\s*([^<\s]+)\s*</parameter>\s*"
+    r"<parameter=code>(.*?)</parameter>\s*</function>\s*",
+    re.S,
+)
+_CALL_CODE_FIRST = re.compile(
+    r"\s*<function=([^>\s]+)>\s*<parameter=code>(.*?)</parameter>\s*"
+    r"<parameter=language>\s*([^<\s]+)\s*</parameter>\s*</function>\s*",
     re.S,
 )
 
@@ -37,16 +112,19 @@ class ProtocolError(ValueError):
 @dataclass(frozen=True)
 class ToolCall:
     code: str
+    language: Language = "python"
 
 
 class QwenToolProtocol:
-    """One bounded stream monitor per sequence; only run(code: str) is supported."""
+    """One bounded stream monitor per sequence; supports `run(code, [language])`."""
 
     def __init__(
         self,
         tokenizer: PreTrainedTokenizerBase,
         max_call_tokens: int = 4096,
         max_response_tokens: int = 2048,
+        *,
+        allowed_languages: Sequence[Language] = ("python",),
     ):
         for name, value in (
             ("max_call_tokens", max_call_tokens),
@@ -54,6 +132,12 @@ class QwenToolProtocol:
         ):
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        self.allowed_languages = _validate_allowed_languages(allowed_languages)
+        self.default_language: Language = (
+            "python"
+            if "python" in self.allowed_languages
+            else self.allowed_languages[0]
+        )
         self.tokenizer = tokenizer
         self.max_call_tokens = max_call_tokens
         self.max_response_tokens = max_response_tokens
@@ -103,16 +187,40 @@ class QwenToolProtocol:
         if self._tokens is not None:
             raise ProtocolError("Incomplete tool call at end of generation")
 
-    @staticmethod
-    def _parse(body: str) -> ToolCall:
-        match = _CALL.fullmatch(body)
-        if match is None:
-            raise ProtocolError("Expected one <function=run><parameter=code> call")
-        name, parameter, code = match.groups()
-        if name != "run" or parameter != "code":
+    def _parse(self, body: str) -> ToolCall:
+        language: str | None = None
+        match = _CALL_LANG_FIRST.fullmatch(body)
+        if match is not None:
+            name, language, code = match.groups()
+        else:
+            match = _CALL_CODE_FIRST.fullmatch(body)
+            if match is not None:
+                name, code, language = match.groups()
+            else:
+                match = _CALL.fullmatch(body)
+                if match is None:
+                    raise ProtocolError(
+                        "Expected one <function=run><parameter=code> call"
+                    )
+                name, parameter, code = match.groups()
+                if name != "run" or parameter != "code":
+                    raise ProtocolError(
+                        "Only run with one code parameter is supported"
+                    )
+        if name != "run":
             raise ProtocolError("Only run with one code parameter is supported")
         if re.search(r"</parameter>\s*<parameter=|</function>\s*<function=", code):
             raise ProtocolError("Multiple functions or parameters are not supported")
+        resolved_language: Language
+        if language is None:
+            resolved_language = self.default_language
+        else:
+            if language not in self.allowed_languages:
+                raise ProtocolError(
+                    f"Unsupported tool language {language!r}; allowed: "
+                    f"{', '.join(self.allowed_languages)}"
+                )
+            resolved_language = language  # type: ignore[assignment]
         # Strip only the template's framing newline, never Python indentation.
         code = code.removeprefix("\n").removesuffix("\n")
         if not code.strip():
@@ -121,7 +229,7 @@ class QwenToolProtocol:
             validate_code(code)
         except ValueError as exc:
             raise ProtocolError(str(exc)) from exc
-        return ToolCall(code)
+        return ToolCall(code, resolved_language)
 
     def response_ids(self, call: ToolCall, result: ExecutionResult) -> list[int]:
         payload = asdict(result)
@@ -144,6 +252,9 @@ class QwenToolProtocol:
         # Escaping angle brackets preserves JSON values without letting guest
         # output tokenize into chat-control delimiters.
         payload = payload.replace("<", "\\u003c").replace(">", "\\u003e")
+        arguments: dict[str, str] = {"code": call.code}
+        if call.language != "python":
+            arguments = {"language": call.language, "code": call.code}
         messages = [
             {"role": "user", "content": ""},
             {
@@ -152,7 +263,7 @@ class QwenToolProtocol:
                 "tool_calls": [
                     {
                         "type": "function",
-                        "function": {"name": "run", "arguments": {"code": call.code}},
+                        "function": {"name": "run", "arguments": arguments},
                     },
                 ],
             },

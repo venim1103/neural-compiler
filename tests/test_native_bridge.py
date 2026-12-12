@@ -525,3 +525,84 @@ def test_run_wat_and_run_hex_jail_contract_and_exit_mapping(
     assert run_hex("   ").status == "compile_error"
     with pytest.raises(ValueError, match="positive integer"):
         run_wat("(module)", fuel=0)
+
+
+def test_compile_seccomp_and_ubsan_contract(monkeypatch) -> None:
+    from neural_compiler.bridge import (
+        BridgePolicy,
+        SeccompPolicy,
+        execute_program,
+        native,
+    )
+
+    seen: list[dict[str, object]] = []
+
+    def fake_run_jailed(command, workdir, timeout=20, **kwargs):
+        seen.append({"command": list(command), **kwargs})
+        return ExecutionResult("ok", stdout="42\n", returncode=0)
+
+    monkeypatch.setattr(native, "run_jailed", fake_run_jailed)
+    comp_policy = SeccompPolicy(("read", "write", "execve", "exit_group"))
+    run_policy = SeccompPolicy(("read", "write", "exit_group"))
+    policy = BridgePolicy(
+        seccomp=run_policy,
+        compile_seccomp=comp_policy,
+        c_compiler="gcc",
+        c_sanitizer="ubsan",
+    )
+    res = execute_program("c", "int main(void){return 0;}", policy)
+    assert res.status == "ok"
+    assert len(seen) == 2
+    assert seen[0]["seccomp"] is comp_policy
+    assert "-fsanitize=undefined" in seen[0]["command"]
+    assert "-fno-sanitize-recover=all" in seen[0]["command"]
+    assert seen[1]["seccomp"] is run_policy
+
+    with pytest.raises(ValueError, match="requires compiler='gcc'"):
+        BridgePolicy(c_compiler="tcc", c_sanitizer="ubsan")
+    with pytest.raises(ValueError, match="Unsupported C sanitizer"):
+        BridgePolicy(c_sanitizer="asan")  # type: ignore[arg-type]
+
+
+def test_real_jail_ubsan_and_tcc_compile_seccomp() -> None:
+    import ctypes.util
+    from neural_compiler.bridge import (
+        BridgePolicy,
+        candidate_python_compute_policy,
+        candidate_tcc_compile_policy,
+        execute_program,
+    )
+
+    if shutil.which("bwrap") is None or shutil.which("gcc") is None:
+        pytest.skip("bwrap or gcc unavailable on runner")
+    probe = run_python("print(0)")
+    if probe.status == "sandbox_error":
+        pytest.skip(f"bubblewrap namespaces unavailable: {probe.stderr}")
+
+    # UBSan traps signed integer overflow inside the real 512 MiB RLIMIT_AS jail.
+    ub_code = (
+        "#include <limits.h>\n"
+        "#include <stdio.h>\n"
+        "int main(void) {\n"
+        "  volatile int x = INT_MAX;\n"
+        '  printf("%d\\n", x + 1);\n'
+        "  return 0;\n"
+        "}\n"
+    )
+    ub_res = run_c(ub_code, timeout=10, compiler="gcc", sanitizer="ubsan")
+    assert ub_res.status == "runtime_error", ub_res
+    assert "runtime error" in ub_res.stderr.lower() or ub_res.returncode != 0
+
+    clean_c = '#include <stdio.h>\nint main(void){printf("42\\n");return 0;}\n'
+    clean_res = run_c(clean_c, timeout=10, compiler="gcc", sanitizer="ubsan")
+    assert clean_res.status == "ok" and clean_res.stdout.strip() == "42", clean_res
+
+    if shutil.which("tcc") is not None and ctypes.util.find_library("seccomp") is not None:
+        tcc_policy = BridgePolicy(
+            timeout=10,
+            c_compiler="tcc",
+            compile_seccomp=candidate_tcc_compile_policy(),
+            seccomp=candidate_python_compute_policy(),
+        )
+        tcc_res = execute_program("c", clean_c, tcc_policy)
+        assert tcc_res.status == "ok" and tcc_res.stdout.strip() == "42", tcc_res

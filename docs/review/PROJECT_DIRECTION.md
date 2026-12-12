@@ -2767,3 +2767,37 @@ fallback to the Python wrappers when no C compiler is available.
   C launcher vs. the Python wrapper on the CI runner.
 
 [ci-launcher-2026-12-12]: https://github.com/venim1103/neural-compiler/actions/runs/49024565305
+
+### 2026-12-12: multi-tier protocol, compile seccomp/UBSan, and real cgroup2 CI fix
+
+Completed the concrete P1/bridge audit upgrades and fixed a silent CI masking
+bug in the `cgroup2` qualification job:
+
+- **CI `pipefail` & cgroup2 common-ancestor fix (`.github/workflows/ci.yml`, [mcp-ci-test #49025627063][ci-multitier-2026-12-12]):**
+  Inspecting Run `#49025100164` logs revealed that `pytest ... | tee` without
+  `set -o pipefail` had masked 3 `Permission denied` failures in
+  `test_opt_in_kernel_cgroup_limits` (which also affected earlier runs
+  `#49023627314` and `#49024565305`). Root cause: the runner lived in root-owned
+  `system.slice`, so migrating into a sibling `/sys/fs/cgroup/neural-compiler-ci`
+  lacked write permission on the common ancestor `/sys/fs/cgroup`. Added
+  `set -euo pipefail` to all piped CI steps and restructured delegation into
+  `/sys/fs/cgroup/neural-compiler-ci/{supervisor,requests}` (owned by the runner
+  user, moving `$$` into `supervisor` before `pytest`). All 3 real kernel
+  `cgroup2` probes (`pids`, `memory`, `cpu`) and all containment tests then
+  genuinely passed with zero skips.
+- **Multi-tier native tool protocol & harness (`bridge/protocol.py`, `eval/harness.py`, `tests/test_protocol.py`):**
+  Added `ToolCall.language`, `build_run_tool()`, optional `<parameter=language>`
+  parsing in either parameter order, and `allowed_languages`/`language_executor`
+  support in `EvaluationHarness` while keeping single-tier `run(code)` Python
+  behavior unchanged.
+- **Compile-phase seccomp & UBSan (`bridge/native.py`, `bridge/seccomp.py`, `tests/test_native_bridge.py`):**
+  Added `compile_seccomp` and `c_sanitizer="ubsan"` (`-fsanitize=undefined
+  -fno-sanitize-recover=all`) to `run_c`/`run_asm`/`BridgePolicy`, plus
+  `CANDIDATE_TCC_COMPILE_SYSCALLS` / `candidate_tcc_compile_policy()`. Verified
+  inside real `bwrap` jails that UBSan traps signed integer overflow and `tcc`
+  compiles and executes under separate compile/run seccomp policies.
+- **Repairable Python syntax errors (`bridge/execution.py`, `tests/test_execution.py`):**
+  Reclassified AST `SyntaxError` under `allowed_imports` from `sandbox_error` to
+  `compile_error`, preserving repairable feedback in `EvaluationHarness`.
+
+[ci-multitier-2026-12-12]: https://github.com/venim1103/neural-compiler/actions/runs/49025627063

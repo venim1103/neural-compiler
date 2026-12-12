@@ -110,6 +110,33 @@ def candidate_python_compute_policy() -> SeccompPolicy:
     return SeccompPolicy(CANDIDATE_PYTHON_COMPUTE_SYSCALLS)
 
 
+# Candidate P1 syscall baseline for single-process in-jail `tcc` compilation.
+# Excludes process creation (`fork`/`clone`) and networking (`socket`); review candidate only.
+CANDIDATE_TCC_COMPILE_SYSCALLS: tuple[str, ...] = (
+    *CANDIDATE_PYTHON_COMPUTE_SYSCALLS,
+    "access",
+    "faccessat",
+    "faccessat2",
+    "chmod",
+    "fchmod",
+    "ftruncate",
+    "pwrite64",
+    "unlink",
+    "unlinkat",
+    "umask",
+    "dup",
+    "dup2",
+    "dup3",
+    "pipe",
+    "pipe2",
+)
+
+
+def candidate_tcc_compile_policy() -> SeccompPolicy:
+    """Return the candidate single-process `tcc` compile-phase allowlist for review/testing."""
+    return SeccompPolicy(CANDIDATE_TCC_COMPILE_SYSCALLS)
+
+
 @contextmanager
 def export_filter(policy: SeccompPolicy) -> Generator[int, None, None]:
     """Yield a private BPF fd; unknown syscalls/missing libraries fail closed."""

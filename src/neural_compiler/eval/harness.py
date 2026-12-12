@@ -9,7 +9,6 @@ import random
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Literal, Protocol
@@ -18,11 +17,13 @@ from transformers import PreTrainedTokenizerBase
 
 from neural_compiler.bridge import ExecutionResult, run_python
 from neural_compiler.bridge.execution import _validate_execution_status
+from neural_compiler.bridge.native import Language
 from neural_compiler.bridge.protocol import (
-    RUN_TOOL,
     ProtocolError,
     QwenToolProtocol,
     ToolCall,
+    _validate_allowed_languages,
+    build_run_tool,
 )
 from neural_compiler.bridge.session import (
     CheckpointBudgetError,
@@ -400,16 +401,25 @@ class EvaluationHarness:
         executor: Executor = run_python,
         *,
         tool_description: str | None = None,
+        allowed_languages: Sequence[Language] = ("python",),
+        language_executor: Callable[[Language, str, float], ExecutionResult]
+        | None = None,
     ):
         _validate_tool_description(tool_description)
+        self._allowed_languages = _validate_allowed_languages(allowed_languages)
+        if len(self._allowed_languages) > 1 and language_executor is None:
+            raise ValueError(
+                "Multi-tier allowed_languages requires a language_executor"
+            )
         self.tokenizer = tokenizer
         self.session_factory = session_factory
         self.synchronize = synchronize
         self.budgets = budgets
         self.executor = executor
-        self._run_tool = deepcopy(RUN_TOOL)
-        if tool_description is not None:
-            self._run_tool["function"]["description"] = tool_description
+        self.language_executor = language_executor
+        self._run_tool = build_run_tool(
+            self._allowed_languages, description=tool_description
+        )
 
     def run(self, task: Task, path: Path) -> CaseResult:
         if path not in _PATHS:
@@ -431,6 +441,7 @@ class EvaluationHarness:
             self.tokenizer,
             self.budgets.call_body_tokens,
             self.budgets.response_tokens,
+            allowed_languages=self._allowed_languages,
         )
 
         def remaining_time() -> float:
@@ -561,10 +572,13 @@ class EvaluationHarness:
                         "No context-token capacity remains for a tool response",
                     )
                 exec_start = time.perf_counter()
-                result = self.executor(
-                    call.code,
-                    timeout=min(self.budgets.execution_seconds, remaining_time()),
-                )
+                call_timeout = min(self.budgets.execution_seconds, remaining_time())
+                if self.language_executor is not None:
+                    result = self.language_executor(
+                        call.language, call.code, call_timeout
+                    )
+                else:
+                    result = self.executor(call.code, timeout=call_timeout)
                 execution_time = time.perf_counter() - exec_start
                 calls.append(CallRecord(result.status, execution_time, 0))
                 remaining_time()

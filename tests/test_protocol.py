@@ -447,3 +447,107 @@ def test_native_experiment_executes_two_calls_and_rejects_malformed_calls(
         tokenizer.encode("<tool_call>bad</tool_call>", add_special_tokens=False)
     )
     assert row["prompt_prefill_ms"] >= 0 and row["total_ms"] >= 0
+
+
+def test_multi_tier_protocol_parses_languages_and_rejects_disallowed(tokenizer) -> None:
+    from neural_compiler.bridge.protocol import build_run_tool
+
+    schema = build_run_tool(("python", "c"))
+    props = schema["function"]["parameters"]["properties"]
+    assert props["language"]["enum"] == ["python", "c"]
+    assert schema["function"]["parameters"]["required"] == ["code"]
+
+    protocol = QwenToolProtocol(tokenizer, allowed_languages=("python", "c"))
+    c_code = '#include <stdio.h>\nint main(void){printf("</parameter>\\n");return 0;}'
+    lang_first = (
+        "<tool_call>\n<function=run>\n<parameter=language>c</parameter>\n"
+        f"<parameter=code>\n{c_code}\n</parameter>\n</function>\n</tool_call>"
+    )
+    assert feed(protocol, lang_first) == ToolCall(c_code, "c")
+    protocol.finish()
+
+    code_first = (
+        "<tool_call>\n<function=run>\n"
+        f"<parameter=code>\n{c_code}\n</parameter>\n"
+        "<parameter=language>c</parameter>\n</function>\n</tool_call>"
+    )
+    assert feed(protocol, code_first) == ToolCall(c_code, "c")
+    protocol.finish()
+
+    # Omitting language falls back to default_language ('python').
+    assert feed(protocol, call_text("print(42)")) == ToolCall("print(42)", "python")
+    protocol.finish()
+
+    # Disallowed languages fail explicitly before execution.
+    disallowed = (
+        "<tool_call><function=run><parameter=language>asm</parameter>"
+        "<parameter=code>ret</parameter></function></tool_call>"
+    )
+    with pytest.raises(ProtocolError, match="Unsupported tool language"):
+        feed(protocol, disallowed)
+
+    # Response turn framing works cleanly for non-Python ToolCall objects.
+    ids = protocol.response_ids(ToolCall(c_code, "c"), ExecutionResult("ok", "42\n", "", 0))
+    assert response_payload(protocol, ids)["status"] == "ok"
+
+    # Single-tier default protocol rejects explicit non-python languages.
+    py_only = QwenToolProtocol(tokenizer)
+    with pytest.raises(ProtocolError, match="Unsupported tool language"):
+        feed(py_only, lang_first)
+    with pytest.raises(ValueError, match="allowed_languages"):
+        QwenToolProtocol(tokenizer, allowed_languages="python")  # type: ignore[arg-type]
+
+
+def test_harness_multi_tier_dispatch_and_syntax_error_recovery(
+    tokenizer, hybrid_model, monkeypatch
+) -> None:
+    from neural_compiler.bridge import CANDIDATE_MATH_MODULES, run_python as real_run_python
+    from neural_compiler.eval import Budgets, EvaluationHarness, IntegerChecker, Task
+
+    dispatched: list[tuple[str, str]] = []
+
+    def multi_exec(language: str, code: str, timeout: float) -> ExecutionResult:
+        dispatched.append((language, code))
+        if language == "python":
+            return real_run_python(
+                code, timeout=timeout, allowed_imports=CANDIDATE_MATH_MODULES
+            )
+        return ExecutionResult("ok", "42\n", "", 0)
+
+    # First call has a Python SyntaxError (now compile_error, repairable); second call uses C.
+    script = (
+        call_text("def broken(:")
+        + "<tool_call>\n<function=run>\n<parameter=language>c</parameter>\n"
+        + "<parameter=code>\nint main(void){return 0;}\n</parameter>\n</function>\n</tool_call>"
+        + "Final answer: 42<|im_end|>"
+    )
+    stream = iter(tokenizer.encode(script, add_special_tokens=False))
+    monkeypatch.setattr(LiveSession, "_next_token", lambda _: next(stream))
+
+    harness = EvaluationHarness(
+        tokenizer,
+        lambda ids: LiveSession(hybrid_model, ids),
+        lambda: None,
+        budgets=Budgets(
+            generated_tokens=256,
+            turn_tokens=256,
+            calls=3,
+            wall_seconds=30.0,
+            execution_seconds=5.0,
+        ),
+        allowed_languages=("python", "c"),
+        language_executor=multi_exec,
+    )
+    task = Task("multi-1", "unit", "Compute 42.", IntegerChecker(42))
+    res = harness.run(task, "current_best")
+    assert res.outcome == "correct", res
+    assert [c.status for c in res.calls] == ["compile_error", "ok"]
+    assert [lang for lang, _ in dispatched] == ["python", "c"]
+
+    with pytest.raises(ValueError, match="language_executor"):
+        EvaluationHarness(
+            tokenizer,
+            lambda ids: LiveSession(hybrid_model, ids),
+            lambda: None,
+            allowed_languages=("python", "c"),
+        )

@@ -82,6 +82,7 @@ jobs:
         run: python docs/review/verify_whitepaper.py
       - name: Offline Tiny-Model & Toolchain Smoke
         run: |
+          set -euo pipefail
           python .devcontainer/smoke.py --toolchain | tee /tmp/smoke.out
           python -c '
           import json
@@ -145,14 +146,18 @@ jobs:
           python -m pip install --no-deps -e '.[dev]'
       - name: Prepare Delegated cgroup2 Subtree (Ephemeral CI Runner)
         run: |
+          set -euo pipefail
           CGROUP_ROOT="/sys/fs/cgroup/neural-compiler-ci"
-          sudo mkdir -p "$CGROUP_ROOT"
+          sudo mkdir -p "$CGROUP_ROOT/supervisor" "$CGROUP_ROOT/requests"
           sudo sh -c 'echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control'
           sudo sh -c "echo '+cpu +memory +pids' > '$CGROUP_ROOT/cgroup.subtree_control'"
+          sudo sh -c "echo '+cpu +memory +pids' > '$CGROUP_ROOT/requests/cgroup.subtree_control'"
           sudo chown -R "$(id -u):$(id -g)" "$CGROUP_ROOT"
-          echo "NEURAL_COMPILER_TEST_CGROUP_ROOT=$CGROUP_ROOT" >> "$GITHUB_ENV"
+          echo "NEURAL_COMPILER_TEST_CGROUP_ROOT=$CGROUP_ROOT/requests" >> "$GITHUB_ENV"
       - name: Run Kernel Containment Suite (Zero Skips Allowed)
         run: |
+          set -euo pipefail
+          sudo sh -c "echo $$ > /sys/fs/cgroup/neural-compiler-ci/supervisor/cgroup.procs"
           python -m pytest -v -rs \
             tests/test_cgroups.py \
             tests/test_seccomp.py \
@@ -168,6 +173,11 @@ jobs:
       - name: Clean Up Delegated cgroup2 Subtree
         if: always()
         run: |
-          if [ -d /sys/fs/cgroup/neural-compiler-ci ]; then
-            sudo rmdir /sys/fs/cgroup/neural-compiler-ci || true
-          fi
+          for dir in \
+            /sys/fs/cgroup/neural-compiler-ci/supervisor \
+            /sys/fs/cgroup/neural-compiler-ci/requests \
+            /sys/fs/cgroup/neural-compiler-ci; do
+            if [ -d "$dir" ]; then
+              sudo rmdir "$dir" || true
+            fi
+          done

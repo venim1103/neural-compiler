@@ -557,7 +557,7 @@ def test_run_python_static_import_policy_prefilter(monkeypatch) -> None:
     assert "__import__" in unresolved.stderr
 
     syntax_err = run_python("def broken(:\n", allowed_imports=CANDIDATE_MATH_MODULES)
-    assert syntax_err.status == "sandbox_error"
+    assert syntax_err.status == "compile_error"
     assert "syntax" in syntax_err.stderr.lower()
 
     launched: list[list[str]] = []

@@ -412,7 +412,7 @@ def run_python(
             )
         except SyntaxError as exc:
             return ExecutionResult(
-                "sandbox_error",
+                "compile_error",
                 stderr=f"Import policy syntax check failed: {exc}",
             )
         if not report.compliant:

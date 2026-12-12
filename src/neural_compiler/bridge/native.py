@@ -60,6 +60,7 @@ def _compile_and_run(
     *,
     output_limit: int = MAX_OUTPUT_BYTES,
     seccomp: SeccompPolicy | None = None,
+    compile_seccomp: SeccompPolicy | None = None,
     cgroup: CgroupLimits | None = None,
 ) -> ExecutionResult:
     remaining = deadline - time.monotonic()
@@ -73,6 +74,7 @@ def _compile_and_run(
         remaining,
         writable=True,
         output_limit=output_limit,
+        seccomp=compile_seccomp,
         cgroup=cgroup,
     )
     if compiled.status != "ok":
@@ -103,6 +105,7 @@ def _compile_and_run(
 
 
 CCompiler = Literal["gcc", "tcc"]
+CSanitizer = Literal["none", "ubsan"]
 
 _C_COMPILER_COMMANDS: dict[CCompiler, list[str]] = {
     "gcc": [
@@ -126,19 +129,48 @@ _C_COMPILER_COMMANDS: dict[CCompiler, list[str]] = {
     ],
 }
 
+_C_SANITIZER_FLAGS: dict[CSanitizer, tuple[str, ...]] = {
+    "none": (),
+    "ubsan": (
+        "-fsanitize=undefined",
+        "-fno-sanitize-recover=all",
+    ),
+}
+
+
+def _build_c_compile_command(
+    compiler: CCompiler, sanitizer: CSanitizer
+) -> list[str]:
+    if compiler not in _C_COMPILER_COMMANDS:
+        raise ValueError(f"Unsupported C compiler: {compiler!r}")
+    if sanitizer not in _C_SANITIZER_FLAGS:
+        raise ValueError(f"Unsupported C sanitizer mode: {sanitizer!r}")
+    if sanitizer != "none" and compiler != "gcc":
+        raise ValueError(
+            f"C sanitizer mode {sanitizer!r} requires compiler='gcc', not {compiler!r}"
+        )
+    base = list(_C_COMPILER_COMMANDS[compiler])
+    extra = _C_SANITIZER_FLAGS[sanitizer]
+    if extra:
+        # Insert sanitizer flags before `-o` so both compile and link stages see them.
+        out_index = base.index("-o")
+        base[out_index:out_index] = list(extra)
+    return base
+
 
 def run_c(
     code: str,
     timeout: float = 20,
     *,
     compiler: CCompiler = "gcc",
+    sanitizer: CSanitizer = "none",
     output_limit: int = MAX_OUTPUT_BYTES,
     seccomp: SeccompPolicy | None = None,
+    compile_seccomp: SeccompPolicy | None = None,
     cgroup: CgroupLimits | None = None,
 ) -> ExecutionResult:
     """Compile C inside a writable jail (`gcc` C99 or `tcc`), then run read-only."""
-    if compiler not in _C_COMPILER_COMMANDS:
-        raise ValueError(f"Unsupported C compiler: {compiler!r}")
+    compile_command = _build_c_compile_command(compiler, sanitizer)
     validate_code(code)
     deadline = _request_deadline(timeout, output_limit)
     result = None
@@ -147,11 +179,12 @@ def run_c(
             work = Path(directory)
             (work / "prog.c").write_text(code, encoding="utf-8")
             result = _compile_and_run(
-                list(_C_COMPILER_COMMANDS[compiler]),
+                compile_command,
                 work,
                 deadline,
                 output_limit=output_limit,
                 seccomp=seccomp,
+                compile_seccomp=compile_seccomp,
                 cgroup=cgroup,
             )
         return result
@@ -165,6 +198,7 @@ def run_asm(
     *,
     output_limit: int = MAX_OUTPUT_BYTES,
     seccomp: SeccompPolicy | None = None,
+    compile_seccomp: SeccompPolicy | None = None,
     cgroup: CgroupLimits | None = None,
 ) -> ExecutionResult:
     """Assemble and link a `long long solve(void)` routine inside the jail."""
@@ -189,6 +223,7 @@ def run_asm(
                 deadline,
                 output_limit=output_limit,
                 seccomp=seccomp,
+                compile_seccomp=compile_seccomp,
                 cgroup=cgroup,
             )
         return result
@@ -330,17 +365,18 @@ class BridgePolicy:
     timeout: float = 20.0
     output_limit: int = MAX_OUTPUT_BYTES
     seccomp: SeccompPolicy | None = None
+    compile_seccomp: SeccompPolicy | None = None
     cgroup: CgroupLimits | None = None
     allowed_imports: Set[str] | None = None
     allow_unresolved_imports: bool = False
     c_compiler: CCompiler = "gcc"
+    c_sanitizer: CSanitizer = "none"
     wat_fuel: int = 20_000_000_000
     hex_max_insns: int = 200_000_000
 
     def __post_init__(self) -> None:
         _validate_execution_budget(self.timeout, self.output_limit)
-        if self.c_compiler not in _C_COMPILER_COMMANDS:
-            raise ValueError(f"Unsupported C compiler: {self.c_compiler!r}")
+        _build_c_compile_command(self.c_compiler, self.c_sanitizer)
         _validate_runtime_budget("wat", self.wat_fuel, "wat_fuel")
         _validate_runtime_budget("hex", self.hex_max_insns, "hex_max_insns")
         if self.allowed_imports is not None:
@@ -371,8 +407,10 @@ def execute_program(
             code,
             timeout=effective_timeout,
             compiler=policy.c_compiler,
+            sanitizer=policy.c_sanitizer,
             output_limit=policy.output_limit,
             seccomp=policy.seccomp,
+            compile_seccomp=policy.compile_seccomp,
             cgroup=policy.cgroup,
         )
     if language == "asm":
@@ -381,6 +419,7 @@ def execute_program(
             timeout=effective_timeout,
             output_limit=policy.output_limit,
             seccomp=policy.seccomp,
+            compile_seccomp=policy.compile_seccomp,
             cgroup=policy.cgroup,
         )
     if language == "wat":
