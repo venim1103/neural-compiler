@@ -1,0 +1,235 @@
+"""Tests for P4 R1 typed surface DSL -> WAT compiler and R2 constrained decoding."""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+from pathlib import Path
+
+import pytest
+import torch
+
+from neural_compiler.bridge import LiveSession, SamplingConfig, run_python
+from neural_compiler.cli import main
+from neural_compiler.ir import (
+    AllowedTokenSetConstraint,
+    DSLCompileError,
+    PrefixSequenceConstraint,
+    ToolCallSyntaxConstraint,
+    WatLexicalConstraint,
+    compile_dsl_to_wat,
+    run_dsl,
+)
+
+
+def _require_jail_and_wasmtime() -> None:
+    if shutil.which("bwrap") is None:
+        pytest.skip("bwrap unavailable on runner")
+    probe = run_python("print(0)")
+    if probe.status == "sandbox_error":
+        pytest.skip(f"bubblewrap namespaces unavailable: {probe.stderr}")
+
+
+def test_r1_dsl_compiles_and_matches_python_across_algorithmic_tasks() -> None:
+    from neural_compiler.eval.families import _fib_mod
+
+    _require_jail_and_wasmtime()
+
+    cases: list[tuple[str, int]] = [
+        # Top-level script mode + modular exponentiation intrinsic.
+        ("powmod(37, 987654321, 1000000007)", pow(37, 987654321, 1000000007)),
+        # Large modulus (> 2^31.5) exercising overflow-safe Russian-peasant mulmod.
+        (
+            "powmod(123456789, 987654321, 1000000000000037)",
+            pow(123456789, 987654321, 1000000000000037),
+        ),
+        # gcd, lcm, and modular inverse.
+        (
+            "lcm(420, 660) + modinv(17, 1000000007)",
+            math.lcm(420, 660) + pow(17, -1, 1000000007),
+        ),
+        # Fast-doubling fibmod + comb + isqrt.
+        (
+            "fibmod(1000000, 1000000007) + comb(50, 20) + isqrt(1234567890123)",
+            _fib_mod(1000000, 1000000007)
+            + math.comb(50, 20)
+            + math.isqrt(1234567890123),
+        ),
+        # Explicit solve() with loop, break, continue, tuple swap, and helper function.
+        (
+            """
+def divisor_sum(n):
+    total = 0
+    lim = isqrt(n)
+    for d in range(1, lim + 1):
+        if n % d != 0:
+            continue
+        total += d
+        other = n // d
+        if other != d:
+            total += other
+    return total
+
+def solve():
+    a, b = 10, 20
+    a, b = b, a
+    return divisor_sum(360) + a - b
+""",
+            sum(d for d in range(1, 361) if 360 % d == 0) + 10,
+        ),
+        # Python-compatible floor division & modulo on negative values, chained compare, short-circuit.
+        (
+            """
+def solve():
+    x = -7 // 3
+    y = -7 % 3
+    ok = 1 if (-5 < x < 0 and (0 or y == 2)) else 0
+    return x * 100 + y * 10 + ok
+""",
+            (-7 // 3) * 100 + (-7 % 3) * 10 + 1,
+        ),
+        # Countdown for-range with negative step and while loop with break.
+        (
+            """
+def solve():
+    s = 0
+    for i in range(10, 0, -2):
+        s += i
+    k = 0
+    while k < 100:
+        if k == 7:
+            break
+        k += 1
+    return s + k
+""",
+            sum(range(10, 0, -2)) + 7,
+        ),
+    ]
+
+    for source, expected in cases:
+        res = run_dsl(source, timeout=10)
+        assert res.status == "ok", (source, res)
+        assert int(res.stdout.strip()) == expected, (source, res)
+
+
+def test_r1_dsl_fuel_exhaustion_and_compile_errors() -> None:
+    _require_jail_and_wasmtime()
+
+    inf_loop = "def solve():\n    while 1:\n        pass\n    return 0\n"
+    res = run_dsl(inf_loop, fuel=10_000, timeout=5)
+    assert res.status == "timeout", res
+
+    for bad_code in (
+        "",
+        "import os\n1",
+        "1.5 + 2.5",
+        "'hello'",
+        "def solve(x): return x",
+        "def solve(): return unknown_var",
+        "def solve(): return powmod(2, 3)",
+        "def solve():\n    break\n    return 0\n",
+        "1 << 70\n" + str(1 << 80),
+    ):
+        with pytest.raises(DSLCompileError):
+            compile_dsl_to_wat(bad_code)
+        err_res = run_dsl(bad_code, timeout=5)
+        assert err_res.status == "compile_error", (bad_code, err_res)
+
+
+def test_r1_dsl_cli_run_and_emit_wat(tmp_path: Path, capsys) -> None:
+    _require_jail_and_wasmtime()
+
+    prog = tmp_path / "prog.dsl"
+    prog.write_text("powmod(2, 10, 1000)\n", encoding="utf-8")
+
+    assert main(["--run-dsl", str(prog), "--emit-wat"]) == 0
+    wat_out = capsys.readouterr().out
+    assert '(export "solve")' in wat_out and "$__powmod" in wat_out
+
+    assert main(["--run-dsl", str(prog), "--wat-fuel", "1000000"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok" and payload["stdout"].strip() == "24"
+
+    bad = tmp_path / "bad.dsl"
+    bad.write_text("import sys\n1\n", encoding="utf-8")
+    assert main(["--run-dsl", str(bad), "--emit-wat"]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "compile_error"
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--emit-wat"])
+    assert exc.value.code == 2
+    assert "--emit-wat requires --run-dsl" in capsys.readouterr().err
+
+
+def test_r2_constrained_decoding_preserves_raw_logits_and_enforces_masks(
+    tokenizer, hybrid_model
+) -> None:
+    prompt = tokenizer.encode("Compute:", add_special_tokens=False)
+
+    # 1. AllowedTokenSetConstraint restricts sampled tokens strictly to allowed IDs
+    # while leaving session.logits unmutated (raw).
+    allowed = tuple(sorted(set(tokenizer.encode("0123456789", add_special_tokens=False))))
+    constraint = AllowedTokenSetConstraint(allowed, len(tokenizer))
+
+    raw_session = LiveSession(hybrid_model, prompt)
+    raw_initial_logits = raw_session.logits.clone()
+
+    constrained = LiveSession(
+        hybrid_model,
+        prompt,
+        sampling=SamplingConfig(temperature=0.8, seed=11),
+        logit_processor=constraint,
+    )
+    assert torch.equal(constrained.logits, raw_initial_logits)
+    out = constrained.decode_until(6)
+    assert all(tid in allowed for tid in out.token_ids)
+    # Raw logits at final boundary still contain finite entries outside `allowed`.
+    disallowed_id = next(i for i in range(len(tokenizer)) if i not in allowed)
+    assert torch.isfinite(constrained.logits[0, disallowed_id]).item()
+
+    # 2. PrefixSequenceConstraint forces exact token sequence from prompt boundary.
+    forced_ids = tuple(tokenizer.encode("42", add_special_tokens=False))
+    prefix_session = LiveSession(
+        hybrid_model,
+        prompt,
+        logit_processor=PrefixSequenceConstraint(forced_ids, start_index=len(prompt)),
+    )
+    prefix_out = prefix_session.decode_until(len(forced_ids))
+    assert prefix_out.token_ids == forced_ids
+
+    # 3. ToolCallSyntaxConstraint forces `<function=run><parameter=code>` immediately
+    # after `<tool_call>` and blocks forged delimiters outside/inside calls.
+    tc_start = tokenizer.encode("<tool_call>", add_special_tokens=False)[0]
+    tc_end = tokenizer.encode("</tool_call>", add_special_tokens=False)[0]
+    tc_constraint = ToolCallSyntaxConstraint(tokenizer)
+    tc_session = LiveSession(
+        hybrid_model,
+        [*prompt, tc_start],
+        logit_processor=tc_constraint,
+    )
+    expected_prefix = tuple(
+        tokenizer.encode("\n<function=run>\n<parameter=code>\n", add_special_tokens=False)
+    )
+    tc_out = tc_session.decode_until(len(expected_prefix))
+    assert tc_out.token_ids == expected_prefix
+
+    # Outside a tool call, `</tool_call>` must be masked to -inf.
+    masked_outside = tc_constraint(tuple(prompt), raw_initial_logits)
+    assert masked_outside[0, tc_end].item() == float("-inf")
+    assert torch.isfinite(raw_initial_logits[0, tc_end]).item()
+
+    # 4. WatLexicalConstraint emits only valid WAT ASCII characters.
+    wat_constraint = WatLexicalConstraint(tokenizer, extra_allowed_ids=(tc_end,))
+    wat_session = LiveSession(
+        hybrid_model,
+        prompt,
+        sampling=SamplingConfig(temperature=0.9, seed=7),
+        logit_processor=wat_constraint,
+    )
+    wat_out = wat_session.decode_until(8)
+    assert all(tid in wat_constraint.allowed_ids for tid in wat_out.token_ids)
+
+    # Invalid logit_processor is rejected cleanly before model prefill.
+    with pytest.raises(ValueError, match="logit_processor"):
+        LiveSession(hybrid_model, prompt, logit_processor="not-callable")  # type: ignore[arg-type]

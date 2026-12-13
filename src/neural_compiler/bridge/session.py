@@ -229,6 +229,8 @@ class LiveSession:
         *,
         sampling: SamplingConfig | None = None,
         record_logprobs: bool = False,
+        logit_processor: Callable[[tuple[int, ...], torch.Tensor], torch.Tensor]
+        | None = None,
     ):
         if not _is_eval_mode(model):
             raise ValueError("LiveSession requires a model in eval mode")
@@ -238,6 +240,8 @@ class LiveSession:
             raise TypeError("sampling must be a SamplingConfig instance or None")
         if type(record_logprobs) is not bool:
             raise ValueError("record_logprobs must be a boolean")
+        if logit_processor is not None and not callable(logit_processor):
+            raise ValueError("logit_processor must be callable or None")
         self.model = model
         self.cache: Cache | None = None
         self.logits: torch.Tensor
@@ -246,6 +250,7 @@ class LiveSession:
         self._token_logprobs: list[float | None] = [None] * len(self._tokens)
         self._sampling = SamplingConfig() if sampling is None else sampling
         self._record_logprobs = record_logprobs
+        self._logit_processor = logit_processor
         self._generator: torch.Generator | None = None
         if self._sampling.seed is not None:
             self._generator = torch.Generator(device="cpu")
@@ -338,7 +343,18 @@ class LiveSession:
     def _next_token(self) -> int:
         if self._sampler_override is not None:
             return self._sampler_override(self)
-        return _sample_from_logits(self.logits, self._sampling, self._generator)
+        logits = self.logits
+        if self._logit_processor is not None:
+            processed = self._logit_processor(self.tokens, logits)
+            if (
+                not isinstance(processed, torch.Tensor)
+                or processed.shape != logits.shape
+            ):
+                raise RuntimeError(
+                    "logit_processor must return a tensor matching logits shape"
+                )
+            logits = processed
+        return _sample_from_logits(logits, self._sampling, self._generator)
 
     def decode_until(
         self,
@@ -451,6 +467,7 @@ class LiveSession:
         resumed._token_logprobs = [None] * len(checkpoint.tokens)
         resumed._sampling = SamplingConfig()
         resumed._record_logprobs = False
+        resumed._logit_processor = None
         resumed._generator = None
         resumed._pending = checkpoint.pending_token
         resumed._eos = set(checkpoint._eos)

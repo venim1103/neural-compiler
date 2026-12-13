@@ -38,7 +38,12 @@ def main(argv: list[str] | None = None) -> int:
         "--wat-fuel",
         type=int,
         metavar="COUNT",
-        help="Override the API fuel limit for --run-wat",
+        help="Override the API fuel limit for --run-wat or --run-dsl",
+    )
+    parser.add_argument(
+        "--emit-wat",
+        action="store_true",
+        help="Compile --run-dsl to WAT and print without executing",
     )
     parser.add_argument(
         "--hex-max-insns",
@@ -318,6 +323,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Run WAT exporting solve() -> i64 in a jailed Wasmtime worker",
     )
     action.add_argument(
+        "--run-dsl",
+        type=Path,
+        metavar="FILE",
+        help="Compile R1 typed surface DSL to WAT and execute in a jailed Wasmtime worker",
+    )
+    action.add_argument(
         "--run-hex",
         type=Path,
         metavar="FILE",
@@ -490,16 +501,20 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error(f"{name} requires --model")
             if args.output is None:
                 parser.error(f"{name} requires --output")
-    for flag, limit, source, language in (
-        ("--wat-fuel", args.wat_fuel, args.run_wat, "wat"),
-        ("--hex-max-insns", args.hex_max_insns, args.run_hex, "hex"),
-    ):
-        if limit is not None:
-            if source is None:
-                parser.error(f"{flag} requires --run-{language}")
-            from neural_compiler.bridge.native import _validate_runtime_budget
+    if args.emit_wat and args.run_dsl is None:
+        parser.error("--emit-wat requires --run-dsl")
+    if args.wat_fuel is not None:
+        if args.run_wat is None and args.run_dsl is None:
+            parser.error("--wat-fuel requires --run-wat or --run-dsl")
+        from neural_compiler.bridge.native import _validate_runtime_budget
 
-            _validate_runtime_budget(language, limit, flag)
+        _validate_runtime_budget("wat", args.wat_fuel, "--wat-fuel")
+    if args.hex_max_insns is not None:
+        if args.run_hex is None:
+            parser.error("--hex-max-insns requires --run-hex")
+        from neural_compiler.bridge.native import _validate_runtime_budget
+
+        _validate_runtime_budget("hex", args.hex_max_insns, "--hex-max-insns")
     if args.version:
         print(json.dumps({"name": "neural-compiler", "version": __version__}))
         return 0
@@ -910,6 +925,25 @@ def main(argv: list[str] | None = None) -> int:
         report = evaluate_import_policy(_read_program(args.check_imports))
         print(json.dumps(asdict(report)))
         return 0 if report.compliant else 1
+    if args.run_dsl is not None:
+        from neural_compiler.ir import DSLCompileError, compile_dsl_to_wat, run_dsl
+
+        code = _read_program(args.run_dsl)
+        if args.emit_wat:
+            try:
+                wat = compile_dsl_to_wat(code)
+            except DSLCompileError as exc:
+                print(json.dumps({"status": "compile_error", "stderr": str(exc)}))
+                return 1
+            print(wat, end="")
+            return 0
+        result = run_dsl(
+            code,
+            timeout=args.timeout,
+            **({"fuel": args.wat_fuel} if args.wat_fuel is not None else {}),
+        )
+        print(json.dumps(asdict(result)))
+        return 0 if result.status == "ok" else 1
     if args.run_python or args.run_c or args.run_asm or args.run_wat or args.run_hex:
         from neural_compiler.bridge import run_asm, run_c, run_hex, run_python, run_wat
 

@@ -2919,3 +2919,30 @@ zero-skip Linux `cgroup2` containment CI ([mcp-ci-test #49051086225][ci-online-2
   CPU hybrid model.
 
 [ci-online-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49051086225
+
+### 2026-12-13: P4 research track (R1 typed surface DSL -> WAT and R2 constrained decoding)
+
+Implemented the P4 middle-level IR compiler and non-mutating constrained
+decoding hook, verified green across Python 3.10/3.12 Ruff, Pytest, Shellcheck,
+Whitepaper Numerical Audit, Offline Smoke, and zero-skip Linux `cgroup2`
+containment CI ([mcp-ci-test #49051773226][ci-ir-2026-12-13]):
+
+- **R1 typed surface DSL -> WAT (`ir/dsl.py`, `ir/__init__.py`, `cli.py`):**
+  Parses a compact `i64` Python-subset (functions, `if`/`elif`/`else`, `while`,
+  `for ... in range(...)`, `break`/`continue`, tuple swaps, Python-compatible
+  floor division/modulo, and lowered Wasm intrinsics `powmod`, `gcd`, `lcm`,
+  `modinv`, `isqrt`, `comb`, `fibmod`, `abs`, `min`, `max`), emits valid WAT
+  exporting `solve() -> i64`, and executes via the jailed Wasmtime worker
+  (`--run-dsl`, `--wat-fuel`, `--emit-wat`).
+- **R2 constrained decoding (`ir/constraints.py`, `bridge/session.py`):**
+  Added an optional `logit_processor` hook to `LiveSession` that masks logits
+  before sampling without mutating raw `self.logits`, plus
+  `AllowedTokenSetConstraint`, `PrefixSequenceConstraint`,
+  `ToolCallSyntaxConstraint`, and `WatLexicalConstraint`.
+- **Verification & status (`tests/test_ir_dsl.py`, `AGENTS.md`):**
+  Verified exact Python parity across algorithmic tasks in real `bwrap` +
+  `wasmtime` jails, fuel-exhaustion timeouts, compile errors, CLI round-trip,
+  and constrained logit enforcement on the tiny CPU hybrid model; updated
+  `AGENTS.md` `Current Work` through P0–P4.
+
+[ci-ir-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49051773226

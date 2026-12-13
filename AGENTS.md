@@ -61,30 +61,33 @@ not new native-protocol measurements or renewed experiment authority.
 Continue this queue, deriving smaller compatible prerequisites when a gate is
 blocked:
 
-1. Offline held-out-family evaluation prerequisites (`src/neural_compiler/eval/`):
-   matched `no_tool`/`python_tool`/`current_best` harness, exact integer/rational/sequence
-   checkers, deterministic synthetic family generators, Wilson/bootstrap uncertainty,
-   paired-delta reporting, versioned task/result I/O, declared cohort-overlap inspection
-   and optional reference-checked CLI report replay now exist. Held-out dataset
-   acceptance, trajectory collection and pretrained-model studies remain separate
-   gated steps.
-2. P0 serving comparison (`src/neural_compiler/bridge/session.py`, `eval/serving.py`):
-   exact-boundary CPU snapshots, bounded LRU `CheckpointStore`, and offline `DecodeSession`
-   comparison adapters (`live_pause_resume`, `prefix_cached_resubmission`, `full_reprefill`)
-   now exist and match reference logits on tiny CPU hybrid models; complete CPU serving
-   observations can be saved without pickle and their reports replayed offline,
-   with opt-in exact-reference and fixed-tolerance recorded-logit checks.
-   Real-engine checkpoint integration, CUDA/FLA kernel checks and dependency changes
-   remain separately scoped.
-3. P1 containment and multi-tier execution (`src/neural_compiler/bridge/`, `cli.py`):
-   jailed Python (`run_python` with optional static import pre-filter), in-jail C99/tcc and
-   assembly (`run_c`, `run_asm`), jailed Wasm/Unicorn (`run_wat`, `run_hex`), opt-in seccomp
-   and delegated cgroup plumbing, and candidate math/compute review baselines now exist.
-   Bounded trusted namespace/seccomp fixtures and opt-in jailed PID/memory cgroup probes
-   exist; skips are not kernel qualification and passes are not production containment.
-   Writable `cgroup2` controller qualification, accepted production syscall/import
-   policies and real serving integration remain outstanding. Do not change host
-   privileges/security or launch an untrusted service as a workaround.
+1. Offline held-out-family evaluation & runner (`src/neural_compiler/eval/`):
+   matched `no_tool`/`python_tool`/`current_best` harness (with multi-tier
+   language dispatch), exact integer/rational/sequence checkers, 10 deterministic
+   synthetic families (`SYNTHETIC_FAMILIES` + `HELD_OUT_FAMILIES`), Wilson/bootstrap
+   uncertainty, paired-delta reporting, versioned task/result I/O, overlap
+   inspection, `--export-tasks`, `--run-eval`, and `--eval-report` replay exist.
+   Real `Qwen/Qwen3.5-4B` GPU study runs remain gated on host/Colab execution.
+2. P0/P1 bridge, native launcher & kernel CI (`src/neural_compiler/bridge/`, `.github/workflows/ci.yml`):
+   per-request `bwrap` isolation with a lazily compiled native C launcher
+   (`launcher.py`), `QwenToolProtocol` (single- and multi-tier), `LiveSession`
+   (greedy, seeded stochastic sampling, logprob capture, `logit_processor` hook,
+   exact-boundary CPU checkpoints), in-jail C99/tcc (with UBSan and compile-phase
+   seccomp), assembly, Wasmtime, and Unicorn executors exist. GitHub Actions CI
+   verifies real `bwrap` namespaces, `libseccomp2`, and zero-skip delegated
+   `cgroup2` (`pids`, `memory`, `cpu`) probes on `ubuntu-24.04`. Production
+   untrusted-workload policy sign-off and vLLM/SGLang integration remain open.
+3. P2/P3 training stack (`src/neural_compiler/train/`, `eval/trajectories.py`, `cli.py`):
+   masked trajectory collection (`--collect-trajectories`), pure-PyTorch LoRA
+   adapters targeting Qwen3.5 full-attention and Gated DeltaNet projections,
+   masked SFT (`--train-sft`), offline/online iterative GRPO (`--train-grpo`,
+   `--train-online-grpo`), and `--lora` merged inference exist and are CI-tested
+   on tiny CPU hybrid fixtures.
+4. P4 middle-level IR research track (`src/neural_compiler/ir/`):
+   R1 typed surface DSL (`i64` Python-subset + lowered math intrinsics) compiled
+   to WAT and executed via jailed Wasmtime (`--run-dsl`), plus R2 vectorized
+   logit-masking constraints (`AllowedTokenSetConstraint`, `PrefixSequenceConstraint`,
+   `ToolCallSyntaxConstraint`, `WatLexicalConstraint`) wired to `LiveSession`.
 
 SFT, execution-rewarded RL, middle-level IR investment and production serving
 remain downstream of the relevant P0/P1 gates. Fine-tuning is part of the project
