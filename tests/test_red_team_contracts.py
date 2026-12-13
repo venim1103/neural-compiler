@@ -64,6 +64,15 @@ def test_bridge_policy_dispatch_and_validation(monkeypatch, tmp_path: Path) -> N
             seen.append(("hex", timeout)) or ExecutionResult("ok", "hex\n")
         ),
     )
+    from neural_compiler.ir import dsl as ir_dsl
+
+    monkeypatch.setattr(
+        ir_dsl,
+        "run_dsl",
+        lambda code, fuel=1, timeout=20, **kw: (
+            seen.append(("dsl", timeout)) or ExecutionResult("ok", "dsl\n")
+        ),
+    )
 
     policy = BridgePolicy(
         timeout=7.5,

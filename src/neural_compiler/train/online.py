@@ -135,6 +135,8 @@ def run_online_grpo(
     executor: Executor | None = None,
     language_executor: Callable[[Language, str, float], ExecutionResult] | None = None,
     tool_description: str | None = None,
+    logit_processor: Callable[[tuple[int, ...], torch.Tensor], torch.Tensor]
+    | None = None,
     ref_model: PreTrainedModel | None = None,
     init_lora_path: Path | str | None = None,
     output_path: Path | str | None = None,
@@ -150,6 +152,8 @@ def run_online_grpo(
         raise TypeError("policy must be a BridgePolicy instance")
     if config.grpo.kl_beta > 0.0 and ref_model is None:
         raise ValueError("kl_beta > 0 requires a reference model (`ref_model`)")
+    if logit_processor is not None and not callable(logit_processor):
+        raise ValueError("logit_processor must be callable or None")
     languages = _validate_allowed_languages(allowed_languages)
 
     adapter_dest = _preflight_output(output_path)
@@ -206,6 +210,7 @@ def run_online_grpo(
                 tool_description=tool_description,
                 record_logprobs=True,
                 reward_config=config.reward,
+                logit_processor=logit_processor,  # type: ignore[arg-type]
                 synchronize=synchronize,
             )
             if log_dest is not None:

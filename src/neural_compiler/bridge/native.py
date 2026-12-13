@@ -351,8 +351,8 @@ def run_hex(
     )
 
 
-Language = Literal["python", "c", "asm", "wat", "hex"]
-ALL_LANGUAGES: tuple[Language, ...] = ("python", "c", "asm", "wat", "hex")
+Language = Literal["python", "c", "asm", "wat", "hex", "dsl"]
+ALL_LANGUAGES: tuple[Language, ...] = ("python", "c", "asm", "wat", "hex", "dsl")
 
 
 @dataclass(frozen=True)
@@ -435,6 +435,17 @@ def execute_program(
         return run_hex(
             code,
             max_insns=policy.hex_max_insns,
+            timeout=effective_timeout,
+            output_limit=policy.output_limit,
+            seccomp=policy.seccomp,
+            cgroup=policy.cgroup,
+        )
+    if language == "dsl":
+        from neural_compiler.ir import dsl as ir_dsl
+
+        return ir_dsl.run_dsl(
+            code,
+            fuel=policy.wat_fuel,
             timeout=effective_timeout,
             output_limit=policy.output_limit,
             seccomp=policy.seccomp,

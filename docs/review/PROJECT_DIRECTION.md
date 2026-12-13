@@ -2946,3 +2946,23 @@ containment CI ([mcp-ci-test #49051773226][ci-ir-2026-12-13]):
   `AGENTS.md` `Current Work` through P0–P4.
 
 [ci-ir-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49051773226
+
+### 2026-12-13: wire `dsl` tier and R2 constrained decoding across eval, trajectories, and GRPO
+
+Connected P4 (`dsl` execution tier + `ToolCallSyntaxConstraint`) end-to-end
+into the bridge dispatcher, matched evaluation runner, trajectory collector,
+online GRPO driver, and CLI, verified green across all 3 CI jobs
+([mcp-ci-test #49052854270][ci-p4-wire-2026-12-13]):
+
+- **Bridge & policy dispatch (`bridge/native.py`, `tests/test_red_team_contracts.py`):**
+  Added `"dsl"` to `Language` / `ALL_LANGUAGES` and `execute_program()`,
+  forwarding `BridgePolicy.wat_fuel`, `timeout`, `output_limit`, `seccomp`,
+  and `cgroup` to `ir.dsl.run_dsl`.
+- **Constrained decoding across eval/RL (`eval/runner.py`, `eval/trajectories.py`, `train/online.py`, `cli.py`, `tests/test_ir_dsl.py`):**
+  Added `tool_logit_processor` / `current_best_logit_processor` to
+  `run_matched_model` (keeping `no_tool` unconstrained) and `logit_processor`
+  to `collect_trajectories` and `run_online_grpo`; exposed `"dsl"` in
+  `--current-best-lang`, plus `--languages` and `--constrain-tool-syntax` in
+  `cli.py`.
+
+[ci-p4-wire-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49052854270

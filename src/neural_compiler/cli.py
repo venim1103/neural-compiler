@@ -126,9 +126,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--current-best-lang",
-        choices=("python", "c", "asm", "wat", "hex"),
+        choices=("python", "c", "asm", "wat", "hex", "dsl"),
         default=None,
         help="Execution language for the `current_best` path in --run-eval (default: python)",
+    )
+    parser.add_argument(
+        "--languages",
+        type=str,
+        default=None,
+        help="Comma-separated allowed execution languages (e.g. `python,c` or `dsl`) for --collect-trajectories or --train-online-grpo",
+    )
+    parser.add_argument(
+        "--constrain-tool-syntax",
+        action="store_true",
+        help="Apply ToolCallSyntaxConstraint during tool-enabled decoding in --run-eval, --collect-trajectories, or --train-online-grpo",
     )
     parser.add_argument(
         "--max-generated-tokens",
@@ -446,6 +457,14 @@ def main(argv: list[str] | None = None) -> int:
             )
     if args.current_best_lang is not None and args.run_eval is None:
         parser.error("--current-best-lang requires --run-eval")
+    if args.languages is not None and not rollout_action:
+        parser.error(
+            "--languages requires --collect-trajectories or --train-online-grpo"
+        )
+    if args.constrain_tool_syntax and not (args.run_eval or rollout_action):
+        parser.error(
+            "--constrain-tool-syntax requires --run-eval, --collect-trajectories, or --train-online-grpo"
+        )
     for flag, value in (
         ("--num-rollouts", args.num_rollouts),
         ("--temperature", args.temperature),
@@ -581,17 +600,29 @@ def main(argv: list[str] | None = None) -> int:
             lora_path=args.lora,
             merge_adapter=not args.no_merge_lora,
         )
+        best_lang = (
+            "python" if args.current_best_lang is None else args.current_best_lang
+        )
+        tool_constraint = None
+        best_constraint = None
+        if args.constrain_tool_syntax:
+            from neural_compiler.ir import ToolCallSyntaxConstraint
+
+            tool_constraint = ToolCallSyntaxConstraint(
+                tokenizer, allowed_languages=("python",)
+            )
+            best_constraint = ToolCallSyntaxConstraint(
+                tokenizer, allowed_languages=(best_lang,)
+            )
         results = run_matched_model(
             tasks,
             tokenizer,
             model,
             budgets=budgets,
             python_policy=policy,
-            current_best_language=(
-                "python"
-                if args.current_best_lang is None
-                else args.current_best_lang
-            ),
+            current_best_language=best_lang,
+            tool_logit_processor=tool_constraint,
+            current_best_logit_processor=best_constraint,
         )
         with args.output.open("w", encoding="utf-8") as destination:
             dump_case_results(results, destination)
@@ -626,6 +657,15 @@ def main(argv: list[str] | None = None) -> int:
             top_k=args.top_k,
             seed=args.seed,
         )
+        from neural_compiler.bridge.protocol import _validate_allowed_languages
+
+        allowed_langs = (
+            ("python",)
+            if args.languages is None
+            else _validate_allowed_languages(
+                tuple(part.strip() for part in args.languages.split(","))  # type: ignore[arg-type]
+            )
+        )
         if args.output.exists() and args.output.is_dir():
             raise ValueError(
                 f"--output must be a file path, not a directory: {args.output}"
@@ -644,6 +684,13 @@ def main(argv: list[str] | None = None) -> int:
             lora_path=args.lora,
             merge_adapter=not args.no_merge_lora,
         )
+        constraint = None
+        if args.constrain_tool_syntax:
+            from neural_compiler.ir import ToolCallSyntaxConstraint
+
+            constraint = ToolCallSyntaxConstraint(
+                tokenizer, allowed_languages=allowed_langs
+            )
         records = collect_trajectories(
             tasks,
             tokenizer,
@@ -653,6 +700,8 @@ def main(argv: list[str] | None = None) -> int:
             sampling=sampling,
             budgets=budgets,
             policy=policy,
+            allowed_languages=allowed_langs,
+            logit_processor=constraint,
         )
         saved = (
             filter_sft_trajectories(
@@ -839,6 +888,15 @@ def main(argv: list[str] | None = None) -> int:
             train=train_cfg,
             grpo=grpo_cfg,
         )
+        from neural_compiler.bridge.protocol import _validate_allowed_languages
+
+        allowed_langs = (
+            ("python",)
+            if args.languages is None
+            else _validate_allowed_languages(
+                tuple(part.strip() for part in args.languages.split(","))  # type: ignore[arg-type]
+            )
+        )
         with args.train_online_grpo.open(encoding="utf-8") as source:
             tasks = load_tasks(source)
         tokenizer, model = load_local_causal_lm(
@@ -847,6 +905,13 @@ def main(argv: list[str] | None = None) -> int:
             dtype="auto" if args.dtype is None else args.dtype,
             local_files_only=not args.allow_download,
         )
+        constraint = None
+        if args.constrain_tool_syntax:
+            from neural_compiler.ir import ToolCallSyntaxConstraint
+
+            constraint = ToolCallSyntaxConstraint(
+                tokenizer, allowed_languages=allowed_langs
+            )
         ref_model = None
         if grpo_cfg.kl_beta > 0.0:
             ref_model = copy.deepcopy(model).eval()
@@ -862,6 +927,8 @@ def main(argv: list[str] | None = None) -> int:
             model,
             online_cfg,
             policy=policy,
+            allowed_languages=allowed_langs,
+            logit_processor=constraint,
             ref_model=ref_model,
             init_lora_path=args.lora,
             output_path=args.output,

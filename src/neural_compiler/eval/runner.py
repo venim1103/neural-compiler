@@ -134,12 +134,20 @@ def run_matched_model(
     current_best_executor: Executor | None = None,
     current_best_language_executor: Callable[[Language, str, float], object]
     | None = None,
+    tool_logit_processor: Callable[[tuple[int, ...], torch.Tensor], torch.Tensor]
+    | None = None,
+    current_best_logit_processor: Callable[
+        [tuple[int, ...], torch.Tensor], torch.Tensor
+    ]
+    | None = None,
     synchronize: Callable[[], None] | None = None,
 ) -> tuple[CaseResult, ...]:
     """Run matched `no_tool`, `python_tool`, and `current_best` paths on `model`.
 
     The caller owns model loading and execution budgets; every path shares the
     same eval-mode model, tokenizer, synchronization barrier, and budgets.
+    Optional `tool_logit_processor` / `current_best_logit_processor` hooks apply
+    only to tool-enabled paths (`no_tool` remains unconstrained).
     """
     if not tasks:
         raise ValueError("Matched model evaluation requires at least one task")
@@ -151,6 +159,12 @@ def run_matched_model(
         raise TypeError("python_policy must be a BridgePolicy instance")
     if current_best_language not in ALL_LANGUAGES:
         raise ValueError(f"Unsupported execution language: {current_best_language!r}")
+    if tool_logit_processor is not None and not callable(tool_logit_processor):
+        raise ValueError("tool_logit_processor must be callable or None")
+    if current_best_logit_processor is not None and not callable(
+        current_best_logit_processor
+    ):
+        raise ValueError("current_best_logit_processor must be callable or None")
     best_languages = (
         (current_best_language,)
         if current_best_languages is None
@@ -182,27 +196,40 @@ def run_matched_model(
             )
         best_lang_exec = _policy_language_executor(best_policy)
 
-    def session_factory(prompt_ids: Sequence[int]) -> LiveSession:
-        return LiveSession(model, prompt_ids)
+    best_processor = (
+        tool_logit_processor
+        if current_best_logit_processor is None
+        else current_best_logit_processor
+    )
+
+    def make_factory(
+        processor: Callable[[tuple[int, ...], torch.Tensor], torch.Tensor] | None,
+    ) -> Callable[[Sequence[int]], LiveSession]:
+        def _factory(prompt_ids: Sequence[int]) -> LiveSession:
+            if processor is None:
+                return LiveSession(model, prompt_ids)
+            return LiveSession(model, prompt_ids, logit_processor=processor)
+
+        return _factory
 
     runners: dict[EvalPath, EvaluationHarness] = {
         "no_tool": EvaluationHarness(
             tokenizer,
-            session_factory,
+            make_factory(None),
             sync,
             budgets=budgets,
             executor=py_exec,
         ),
         "python_tool": EvaluationHarness(
             tokenizer,
-            session_factory,
+            make_factory(tool_logit_processor),
             sync,
             budgets=budgets,
             executor=py_exec,
         ),
         "current_best": EvaluationHarness(
             tokenizer,
-            session_factory,
+            make_factory(best_processor),
             sync,
             budgets=budgets,
             executor=best_exec,

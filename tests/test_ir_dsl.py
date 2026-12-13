@@ -233,3 +233,119 @@ def test_r2_constrained_decoding_preserves_raw_logits_and_enforces_masks(
     # Invalid logit_processor is rejected cleanly before model prefill.
     with pytest.raises(ValueError, match="logit_processor"):
         LiveSession(hybrid_model, prompt, logit_processor="not-callable")  # type: ignore[arg-type]
+
+
+def test_dsl_tier_and_constrained_decoding_in_matched_eval_and_cli(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+) -> None:
+    import copy
+
+    import neural_compiler.eval as eval_pkg
+    from neural_compiler.bridge import BridgePolicy, execute_program
+    from neural_compiler.eval import (
+        Budgets,
+        export_task_cohort,
+        generate_family_tasks,
+        run_matched_model,
+    )
+
+    _require_jail_and_wasmtime()
+
+    # 1. BridgePolicy dispatches "dsl" directly through execute_program.
+    res = execute_program(
+        "dsl", "powmod(2, 10, 1000)", BridgePolicy(timeout=10, wat_fuel=1_000_000)
+    )
+    assert res.status == "ok" and res.stdout.strip() == "24", res
+
+    # 2. run_matched_model accepts dsl + ToolCallSyntaxConstraint on tool paths only.
+    tasks = generate_family_tasks("gcd_lcm_pair", count=1, seed=12)
+    constraint_calls = 0
+    base_constraint = ToolCallSyntaxConstraint(tokenizer, allowed_languages=("dsl",))
+
+    def tracked_constraint(tokens, logits):
+        nonlocal constraint_calls
+        constraint_calls += 1
+        return base_constraint(tokens, logits)
+
+    budgets = Budgets(
+        generated_tokens=4,
+        turn_tokens=4,
+        calls=1,
+        wall_seconds=30.0,
+        execution_seconds=5.0,
+    )
+    matched = run_matched_model(
+        tasks,
+        tokenizer,
+        hybrid_model,
+        budgets=budgets,
+        current_best_language="dsl",
+        current_best_logit_processor=tracked_constraint,
+    )
+    assert len(matched) == 3
+    assert constraint_calls > 0
+
+    # 3. CLI --run-eval --current-best-lang dsl --constrain-tool-syntax and --collect-trajectories --languages dsl.
+    tasks_file = tmp_path / "tasks.json"
+    eval_out = tmp_path / "eval.json"
+    traj_out = tmp_path / "traj.jsonl"
+    export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=8)
+    monkeypatch.setattr(
+        eval_pkg,
+        "load_local_causal_lm",
+        lambda ref, **kw: (tokenizer, copy.deepcopy(hybrid_model).eval()),
+    )
+
+    rc_eval = main(
+        [
+            "--run-eval",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(eval_out),
+            "--current-best-lang",
+            "dsl",
+            "--constrain-tool-syntax",
+            "--max-generated-tokens",
+            "4",
+            "--max-calls",
+            "1",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc_eval == 0
+    assert json.loads(capsys.readouterr().out)["paired_cases"] == 1
+
+    rc_traj = main(
+        [
+            "--collect-trajectories",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(traj_out),
+            "--languages",
+            "python,dsl",
+            "--constrain-tool-syntax",
+            "--max-generated-tokens",
+            "4",
+            "--max-calls",
+            "1",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc_traj == 0
+    assert json.loads(capsys.readouterr().out)["collected"] == 1
+
+    # Flag guards for --languages and --constrain-tool-syntax.
+    for argv, expected in (
+        (["--languages", "dsl"], "--languages requires --collect-trajectories"),
+        (["--constrain-tool-syntax"], "--constrain-tool-syntax requires --run-eval"),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+        assert exc.value.code == 2
+        assert expected in capsys.readouterr().err

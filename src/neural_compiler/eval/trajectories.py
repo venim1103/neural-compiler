@@ -204,6 +204,7 @@ def collect_trajectories(
     tool_description: str | None = None,
     record_logprobs: bool = True,
     reward_config: RewardConfig = RewardConfig(),
+    logit_processor: Callable[[tuple[int, ...], object], object] | None = None,
     synchronize: Callable[[], None] | None = None,
 ) -> tuple[TrajectoryRecord, ...]:
     """Collect verified masked trajectories across tasks and rollouts."""
@@ -223,6 +224,8 @@ def collect_trajectories(
         raise TypeError("reward_config must be a RewardConfig instance")
     if type(record_logprobs) is not bool:
         raise ValueError("record_logprobs must be a boolean")
+    if logit_processor is not None and not callable(logit_processor):
+        raise ValueError("logit_processor must be callable or None")
     languages = _validate_allowed_languages(allowed_languages)
     sync = make_device_synchronizer(model) if synchronize is None else synchronize
 
@@ -253,11 +256,17 @@ def collect_trajectories(
             captured: list[LiveSession] = []
 
             def session_factory(prompt_ids: Sequence[int]) -> LiveSession:
+                extra = (
+                    {"logit_processor": logit_processor}
+                    if logit_processor is not None
+                    else {}
+                )
                 session = LiveSession(
                     model,
                     prompt_ids,
                     sampling=rollout_sampling,
                     record_logprobs=record_logprobs,
+                    **extra,  # type: ignore[arg-type]
                 )
                 captured.append(session)
                 return session
