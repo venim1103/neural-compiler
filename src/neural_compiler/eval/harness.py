@@ -441,9 +441,13 @@ class EvaluationHarness:
         language_executor: Callable[[Language, str, float], ExecutionResult]
         | None = None,
         prompt_mode: PromptMode = "neutral",
+        transcript_sink: Callable[[dict[str, object]], None] | None = None,
     ):
         _validate_tool_description(tool_description)
         self._prompt_mode: PromptMode = _validate_prompt_mode(prompt_mode)
+        if transcript_sink is not None and not callable(transcript_sink):
+            raise ValueError("transcript_sink must be callable or None")
+        self._transcript_sink = transcript_sink
         self._allowed_languages = _validate_allowed_languages(allowed_languages)
         if len(self._allowed_languages) > 1 and language_executor is None:
             raise ValueError(
@@ -465,6 +469,7 @@ class EvaluationHarness:
         self.synchronize()
         started = time.perf_counter()
         calls: list[CallRecord] = []
+        transcript_calls: list[dict[str, object]] = []
         generated = injected = 0
         prompt_count = 0
         prompt_tokens: int | None = None
@@ -621,6 +626,18 @@ class EvaluationHarness:
                     result = self.executor(call.code, timeout=call_timeout)
                 execution_time = time.perf_counter() - exec_start
                 calls.append(CallRecord(result.status, execution_time, 0))
+                if self._transcript_sink is not None:
+                    transcript_calls.append(
+                        {
+                            "language": call.language,
+                            "code": call.code,
+                            "status": result.status,
+                            "stdout": result.stdout,
+                            "stderr": result.stderr,
+                            "returncode": result.returncode,
+                            "execution_seconds": execution_time,
+                        }
+                    )
                 remaining_time()
                 if result.status == "sandbox_error":
                     raise _RunFailure("sandbox_error", result.stderr)
@@ -669,6 +686,23 @@ class EvaluationHarness:
             and elapsed >= self.budgets.wall_seconds
         ):
             outcome, diagnostic = "timeout", "Evaluation wall-clock budget exhausted"
+        if self._transcript_sink is not None:
+            self._transcript_sink(
+                {
+                    "schema_version": 1,
+                    "case_id": task.case_id,
+                    "family": task.family,
+                    "path": path,
+                    "prompt": task.prompt,
+                    "outcome": outcome,
+                    "diagnostic": diagnostic,
+                    "answer": answer,
+                    "elapsed_seconds": elapsed,
+                    "generated_tokens": generated,
+                    "injected_tokens": injected,
+                    "calls": transcript_calls,
+                }
+            )
         return CaseResult(
             task.case_id,
             task.family,

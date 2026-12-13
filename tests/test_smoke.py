@@ -553,6 +553,8 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--gradient-checkpointing" in out
     assert "--current-best-lang dsl" in out
     assert "--constrain-tool-syntax" in out
+    assert "--dump-transcripts" in out
+    assert "--lr 5e-5" in out
     assert "--eval-report" in out
     assert "--allow-download" not in out
     assert not run_dir.exists()

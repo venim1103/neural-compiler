@@ -214,6 +214,7 @@ def run_matched_model(
     ]
     | None = None,
     prompt_mode: PromptMode = "neutral",
+    transcript_sink: Callable[[dict[str, object]], None] | None = None,
     synchronize: Callable[[], None] | None = None,
 ) -> tuple[CaseResult, ...]:
     """Run matched `no_tool`, `python_tool`, and `current_best` paths on `model`.
@@ -239,6 +240,8 @@ def run_matched_model(
         current_best_logit_processor
     ):
         raise ValueError("current_best_logit_processor must be callable or None")
+    if transcript_sink is not None and not callable(transcript_sink):
+        raise ValueError("transcript_sink must be callable or None")
     resolved_prompt_mode = _validate_prompt_mode(prompt_mode)
     best_languages = (
         (current_best_language,)
@@ -295,6 +298,7 @@ def run_matched_model(
             budgets=budgets,
             executor=py_exec,
             prompt_mode=resolved_prompt_mode,
+            transcript_sink=transcript_sink,
         ),
         "python_tool": EvaluationHarness(
             tokenizer,
@@ -303,6 +307,7 @@ def run_matched_model(
             budgets=budgets,
             executor=py_exec,
             prompt_mode=resolved_prompt_mode,
+            transcript_sink=transcript_sink,
         ),
         "current_best": EvaluationHarness(
             tokenizer,
@@ -314,6 +319,7 @@ def run_matched_model(
             allowed_languages=best_languages,
             language_executor=best_lang_exec,  # type: ignore[arg-type]
             prompt_mode=resolved_prompt_mode,
+            transcript_sink=transcript_sink,
         ),
     }
     return run_matched(tasks, runners)

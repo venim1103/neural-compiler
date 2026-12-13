@@ -45,7 +45,7 @@ TOP_P="0.95"
 SFT_EPOCHS=2
 SFT_BATCH_SIZE=4
 SFT_GRAD_ACCUM=4
-SFT_LR="1e-4"
+SFT_LR="5e-5"
 
 GRPO_ITERATIONS=5
 GRPO_TASKS_PER_ITER=8
@@ -113,7 +113,7 @@ Training options:
   --sft-epochs N                SFT epochs (default: 2)
   --sft-batch-size N            SFT microbatch size (default: 4)
   --sft-grad-accum N            SFT gradient accumulation steps (default: 4)
-  --sft-lr FLOAT                SFT learning rate (default: 1e-4)
+  --sft-lr FLOAT                SFT learning rate (default: 5e-5)
   --grpo-iterations N           Online GRPO outer iterations (default: 5)
   --grpo-tasks-per-iter N       Tasks sampled per GRPO iteration (default: 8)
   --grpo-batch-size N           GRPO microbatch size (default: 4)
@@ -314,12 +314,15 @@ fi
 DEV_TASKS="${RUN_DIR}/dev_tasks.json"
 EVAL_TASKS="${RUN_DIR}/eval_tasks.json"
 BASELINE_CASES="${RUN_DIR}/baseline_cases.json"
+BASELINE_TRANSCRIPTS="${RUN_DIR}/baseline_transcripts.jsonl"
 SFT_TRAJ="${RUN_DIR}/sft_trajectories.jsonl"
 SFT_LORA="${RUN_DIR}/sft_lora.safetensors"
 GRPO_ROLLOUTS="${RUN_DIR}/grpo_rollouts.jsonl"
 GRPO_LORA="${RUN_DIR}/grpo_lora.safetensors"
 GRPO_CASES="${RUN_DIR}/grpo_cases.json"
+GRPO_TRANSCRIPTS="${RUN_DIR}/grpo_transcripts.jsonl"
 DSL_EVAL_CASES="${RUN_DIR}/dsl_eval_cases.json"
+DSL_EVAL_TRANSCRIPTS="${RUN_DIR}/dsl_eval_transcripts.jsonl"
 LOG_DIR="${RUN_DIR}/logs"
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
@@ -460,6 +463,7 @@ if stage_enabled baseline; then
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
             --current-best-lang "$BASELINE_BEST_LANG" \
             --compiler "$C_COMPILER" \
+            --dump-transcripts "$BASELINE_TRANSCRIPTS" \
             --output "$BASELINE_CASES"
     fi
 fi
@@ -588,6 +592,7 @@ if stage_enabled eval; then
             --lora "$EVAL_LORA_PATH" \
             --current-best-lang "$BASELINE_BEST_LANG" \
             --compiler "$C_COMPILER" \
+            --dump-transcripts "$GRPO_TRANSCRIPTS" \
             --output "$GRPO_CASES"
     fi
 fi
@@ -610,6 +615,7 @@ if stage_enabled dsl_eval; then
             "${DSL_LORA_FLAGS[@]+"${DSL_LORA_FLAGS[@]}"}" \
             --current-best-lang dsl \
             --constrain-tool-syntax \
+            --dump-transcripts "$DSL_EVAL_TRANSCRIPTS" \
             --output "$DSL_EVAL_CASES"
     fi
 fi

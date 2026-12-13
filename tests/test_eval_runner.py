@@ -669,3 +669,139 @@ def test_cli_length_penalty_flag_guard_validation_and_forwarding(
     assert seen_grpo == [(0.0005, ("c",), "current_best")]
 
 
+def test_cli_dump_transcripts_guard_validation_and_verbatim_capture(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.eval.runner as runner_mod
+    from neural_compiler.bridge.session import LiveSession
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--dump-transcripts", str(tmp_path / "t.jsonl")])
+    assert exc.value.code == 2
+    assert "--dump-transcripts requires --run-eval" in capsys.readouterr().err
+
+    tasks_file = tmp_path / "tasks.json"
+    out_file = tmp_path / "cases.json"
+    transcript_file = tmp_path / "transcripts.jsonl"
+    export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=1)
+
+    def forbid_load(*args, **kwargs):
+        raise AssertionError("Model must not load for invalid --dump-transcripts")
+
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", forbid_load)
+    with pytest.raises(ValueError, match="distinct file path"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(out_file),
+                "--dump-transcripts",
+                str(out_file),
+            ]
+        )
+    with pytest.raises(FileNotFoundError, match="Output directory"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(out_file),
+                "--dump-transcripts",
+                str(tmp_path / "missing" / "transcripts.jsonl"),
+            ]
+        )
+
+    py_code = "print(42)"
+    c_code = "int main(void){return 0;}"
+    no_tool_script = "Final answer: 42<|im_end|>"
+    py_script = (
+        f"<tool_call>\n<function=run>\n<parameter=code>\n{py_code}\n"
+        "</parameter>\n</function>\n</tool_call>Final answer: 42<|im_end|>"
+    )
+    c_script = (
+        f"<tool_call>\n<function=run>\n<parameter=language>c</parameter>\n"
+        f"<parameter=code>\n{c_code}\n</parameter>\n</function>\n</tool_call>"
+        "Final answer: 42<|im_end|>"
+    )
+    streams = iter(
+        [
+            iter(tokenizer.encode(no_tool_script, add_special_tokens=False)),
+            iter(tokenizer.encode(py_script, add_special_tokens=False)),
+            iter(tokenizer.encode(c_script, add_special_tokens=False)),
+        ]
+    )
+    active_stream = None
+    orig_init = LiveSession.__init__
+
+    def tracked_init(self, model, prompt_ids, **kwargs):
+        nonlocal active_stream
+        active_stream = next(streams)
+        orig_init(self, model, prompt_ids, **kwargs)
+
+    def fake_execute(language, code, policy, *, timeout=None):
+        if language == "python":
+            return ExecutionResult("ok", "42\n", "", 0)
+        return ExecutionResult("compile_error", "", "syntax error", 1)
+
+    fake_loader = lambda ref, **kw: (tokenizer, hybrid_model)  # noqa: E731
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", fake_loader)
+    monkeypatch.setattr(runner_mod, "load_local_causal_lm", fake_loader)
+    monkeypatch.setattr(runner_mod, "execute_program", fake_execute)
+    monkeypatch.setattr(LiveSession, "__init__", tracked_init)
+    monkeypatch.setattr(LiveSession, "_next_token", lambda _: next(active_stream))
+
+    rc = main(
+        [
+            "--run-eval",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--current-best-lang",
+            "c",
+            "--output",
+            str(out_file),
+            "--dump-transcripts",
+            str(transcript_file),
+            "--max-generated-tokens",
+            "128",
+            "--max-calls",
+            "2",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+
+    # Schema-v1 CaseResult output stays intact and valid.
+    with out_file.open(encoding="utf-8") as handle:
+        reloaded = load_case_results(handle)
+    assert len(reloaded) == 3
+
+    # JSONL transcripts capture verbatim code, stdout, stderr, and returncode.
+    lines = [
+        json.loads(line)
+        for line in transcript_file.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(lines) == 3
+    by_path = {entry["path"]: entry for entry in lines}
+    assert by_path["no_tool"]["calls"] == []
+    assert by_path["no_tool"]["answer"] == "Final answer: 42"
+    assert by_path["python_tool"]["calls"][0]["language"] == "python"
+    assert by_path["python_tool"]["calls"][0]["code"] == py_code
+    assert by_path["python_tool"]["calls"][0]["stdout"] == "42\n"
+    assert by_path["python_tool"]["calls"][0]["returncode"] == 0
+    assert by_path["current_best"]["calls"][0]["language"] == "c"
+    assert by_path["current_best"]["calls"][0]["code"] == c_code
+    assert by_path["current_best"]["calls"][0]["status"] == "compile_error"
+    assert by_path["current_best"]["calls"][0]["stderr"] == "syntax error"
+    assert by_path["current_best"]["calls"][0]["returncode"] == 1
+
+
+

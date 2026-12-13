@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
@@ -205,6 +206,13 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=None,
         help="Per-generated-token reward penalty for --collect-trajectories or --train-online-grpo (default: 0.0)",
+    )
+    parser.add_argument(
+        "--dump-transcripts",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Optional JSONL file to record per-case prompts, verbatim tool code, stdout/stderr, and answers during --run-eval",
     )
     parser.add_argument(
         "--sft-only",
@@ -474,6 +482,8 @@ def main(argv: list[str] | None = None) -> int:
             )
     if args.current_best_lang is not None and args.run_eval is None:
         parser.error("--current-best-lang requires --run-eval")
+    if args.dump_transcripts is not None and args.run_eval is None:
+        parser.error("--dump-transcripts requires --run-eval")
     if args.languages is not None and not rollout_action:
         parser.error(
             "--languages requires --collect-trajectories or --train-online-grpo"
@@ -612,13 +622,26 @@ def main(argv: list[str] | None = None) -> int:
             budget_kwargs["wall_seconds"] = args.wall_seconds
         budgets = Budgets(**budget_kwargs)  # type: ignore[arg-type]
         policy = BridgePolicy(timeout=args.timeout, c_compiler=args.compiler)
-        if args.output.exists() and args.output.is_dir():
+        for dest, label in (
+            (args.output, "--output"),
+            (args.dump_transcripts, "--dump-transcripts"),
+        ):
+            if dest is None:
+                continue
+            if dest.exists() and dest.is_dir():
+                raise ValueError(
+                    f"{label} must be a file path, not a directory: {dest}"
+                )
+            if not dest.parent.is_dir():
+                raise FileNotFoundError(
+                    f"Output directory does not exist: {dest.parent}"
+                )
+        if (
+            args.dump_transcripts is not None
+            and args.dump_transcripts.resolve() == args.output.resolve()
+        ):
             raise ValueError(
-                f"--output must be a file path, not a directory: {args.output}"
-            )
-        if not args.output.parent.is_dir():
-            raise FileNotFoundError(
-                f"Output directory does not exist: {args.output.parent}"
+                "--dump-transcripts must be a distinct file path from --output"
             )
         with args.run_eval.open(encoding="utf-8") as source:
             tasks = load_tasks(source)
@@ -644,17 +667,32 @@ def main(argv: list[str] | None = None) -> int:
             best_constraint = ToolCallSyntaxConstraint(
                 tokenizer, allowed_languages=(best_lang,)
             )
-        results = run_matched_model(
-            tasks,
-            tokenizer,
-            model,
-            budgets=budgets,
-            python_policy=policy,
-            current_best_language=best_lang,
-            tool_logit_processor=tool_constraint,
-            current_best_logit_processor=best_constraint,
-            prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
-        )
+        with ExitStack() as stack:
+            transcript_sink = None
+            if args.dump_transcripts is not None:
+                transcript_handle = stack.enter_context(
+                    args.dump_transcripts.open("w", encoding="utf-8")
+                )
+
+                def _write_transcript(record: dict[str, object]) -> None:
+                    transcript_handle.write(
+                        json.dumps(record, sort_keys=True, allow_nan=False) + "\n"
+                    )
+                    transcript_handle.flush()
+
+                transcript_sink = _write_transcript
+            results = run_matched_model(
+                tasks,
+                tokenizer,
+                model,
+                budgets=budgets,
+                python_policy=policy,
+                current_best_language=best_lang,
+                tool_logit_processor=tool_constraint,
+                current_best_logit_processor=best_constraint,
+                prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
+                transcript_sink=transcript_sink,
+            )
         with args.output.open("w", encoding="utf-8") as destination:
             dump_case_results(results, destination)
         report = matched_report(results)
