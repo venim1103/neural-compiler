@@ -144,7 +144,49 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=None,
         metavar="SECONDS",
-        help="Override per-case wall-clock budget for --run-eval",
+        help="Override per-case wall-clock budget for --run-eval or --collect-trajectories",
+    )
+    parser.add_argument(
+        "--num-rollouts",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Number of rollouts per task for --collect-trajectories (default: 1)",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature for --collect-trajectories (default: 0.0 greedy)",
+    )
+    parser.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="Nucleus sampling top-p for --collect-trajectories (default: 1.0)",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Top-k sampling cutoff for --collect-trajectories",
+    )
+    parser.add_argument(
+        "--path",
+        choices=("no_tool", "python_tool", "current_best"),
+        default=None,
+        help="Evaluation path for --collect-trajectories (default: python_tool)",
+    )
+    parser.add_argument(
+        "--sft-only",
+        action="store_true",
+        help="Filter saved rollouts with filter_sft_trajectories in --collect-trajectories",
+    )
+    parser.add_argument(
+        "--require-tool-call",
+        action="store_true",
+        help="Require at least one tool call when filtering with --sft-only",
     )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--version", action="store_true", help="Print package version")
@@ -208,6 +250,12 @@ def main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="Run matched evaluation on a schema-v1 tasks file and save case evidence",
     )
+    action.add_argument(
+        "--collect-trajectories",
+        type=Path,
+        metavar="FILE",
+        help="Collect verified masked trajectories (JSONL) on a schema-v1 tasks file",
+    )
     args = parser.parse_args(argv)
     if args.eval_tasks is not None and not (args.eval_report or args.serving_report):
         parser.error("--eval-tasks requires --eval-report or --serving-report")
@@ -218,30 +266,50 @@ def main(argv: list[str] | None = None) -> int:
     for flag, value in (
         ("--families", args.families),
         ("--per-family", args.per_family),
-        ("--seed", args.seed),
         ("--check-overlap", args.check_overlap),
     ):
         if value is not None and args.export_tasks is None:
             parser.error(f"{flag} requires --export-tasks")
+    if args.seed is not None and not (args.export_tasks or args.collect_trajectories):
+        parser.error("--seed requires --export-tasks or --collect-trajectories")
     for flag, value in (
         ("--model", args.model),
         ("--output", args.output),
         ("--dtype", args.dtype),
         ("--device-map", args.device_map),
-        ("--current-best-lang", args.current_best_lang),
         ("--max-generated-tokens", args.max_generated_tokens),
         ("--max-calls", args.max_calls),
         ("--wall-seconds", args.wall_seconds),
     ):
-        if value is not None and args.run_eval is None:
-            parser.error(f"{flag} requires --run-eval")
-    if args.allow_download and args.run_eval is None:
-        parser.error("--allow-download requires --run-eval")
+        if value is not None and not (args.run_eval or args.collect_trajectories):
+            parser.error(f"{flag} requires --run-eval or --collect-trajectories")
+    if args.current_best_lang is not None and args.run_eval is None:
+        parser.error("--current-best-lang requires --run-eval")
+    if args.allow_download and not (args.run_eval or args.collect_trajectories):
+        parser.error("--allow-download requires --run-eval or --collect-trajectories")
+    for flag, value in (
+        ("--num-rollouts", args.num_rollouts),
+        ("--temperature", args.temperature),
+        ("--top-p", args.top_p),
+        ("--top-k", args.top_k),
+        ("--path", args.path),
+    ):
+        if value is not None and args.collect_trajectories is None:
+            parser.error(f"{flag} requires --collect-trajectories")
+    if args.sft_only and args.collect_trajectories is None:
+        parser.error("--sft-only requires --collect-trajectories")
+    if args.require_tool_call and not args.sft_only:
+        parser.error("--require-tool-call requires --sft-only")
     if args.run_eval is not None:
         if args.model is None:
             parser.error("--run-eval requires --model")
         if args.output is None:
             parser.error("--run-eval requires --output")
+    if args.collect_trajectories is not None:
+        if args.model is None:
+            parser.error("--collect-trajectories requires --model")
+        if args.output is None:
+            parser.error("--collect-trajectories requires --output")
     for flag, limit, source, language in (
         ("--wat-fuel", args.wat_fuel, args.run_wat, "wat"),
         ("--hex-max-insns", args.hex_max_insns, args.run_hex, "hex"),
@@ -333,6 +401,80 @@ def main(argv: list[str] | None = None) -> int:
         report = matched_report(results)
         report["reference_validation"] = validate_references(tasks, results)
         print(json.dumps(report, allow_nan=False))
+        return 0
+    if args.collect_trajectories is not None:
+        from neural_compiler.bridge import BridgePolicy, SamplingConfig
+        from neural_compiler.eval import (
+            Budgets,
+            collect_trajectories,
+            dump_trajectories,
+            filter_sft_trajectories,
+            load_local_causal_lm,
+            load_tasks,
+        )
+
+        budget_kwargs = {"execution_seconds": args.timeout}
+        if args.max_generated_tokens is not None:
+            budget_kwargs["generated_tokens"] = args.max_generated_tokens
+            budget_kwargs["turn_tokens"] = args.max_generated_tokens
+        if args.max_calls is not None:
+            budget_kwargs["calls"] = args.max_calls
+        if args.wall_seconds is not None:
+            budget_kwargs["wall_seconds"] = args.wall_seconds
+        budgets = Budgets(**budget_kwargs)  # type: ignore[arg-type]
+        policy = BridgePolicy(timeout=args.timeout, c_compiler=args.compiler)
+        sampling = SamplingConfig(
+            temperature=0.0 if args.temperature is None else args.temperature,
+            top_p=1.0 if args.top_p is None else args.top_p,
+            top_k=args.top_k,
+            seed=args.seed,
+        )
+        if args.output.exists() and args.output.is_dir():
+            raise ValueError(
+                f"--output must be a file path, not a directory: {args.output}"
+            )
+        if not args.output.parent.is_dir():
+            raise FileNotFoundError(
+                f"Output directory does not exist: {args.output.parent}"
+            )
+        with args.collect_trajectories.open(encoding="utf-8") as source:
+            tasks = load_tasks(source)
+        tokenizer, model = load_local_causal_lm(
+            args.model,
+            device_map=args.device_map,
+            dtype="auto" if args.dtype is None else args.dtype,
+            local_files_only=not args.allow_download,
+        )
+        records = collect_trajectories(
+            tasks,
+            tokenizer,
+            model,
+            path="python_tool" if args.path is None else args.path,
+            num_rollouts=1 if args.num_rollouts is None else args.num_rollouts,
+            sampling=sampling,
+            budgets=budgets,
+            policy=policy,
+        )
+        saved = (
+            filter_sft_trajectories(
+                records, require_tool_call=args.require_tool_call
+            )
+            if args.sft_only
+            else records
+        )
+        with args.output.open("w", encoding="utf-8") as destination:
+            dump_trajectories(saved, destination)
+        summary = {
+            "output": str(args.output),
+            "tasks": len(tasks),
+            "collected": len(records),
+            "saved": len(saved),
+            "correct": sum(1 for r in records if r.outcome == "correct"),
+            "mean_reward": (
+                sum(r.reward for r in records) / len(records) if records else 0.0
+            ),
+        }
+        print(json.dumps(summary, allow_nan=False))
         return 0
     if args.eval_report or args.serving_report:
         from neural_compiler.eval import (

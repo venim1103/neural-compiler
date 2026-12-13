@@ -1,0 +1,336 @@
+"""Offline tests for masked SFT, GRPO objectives, pure-PyTorch LoRA, and trajectory CLI."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from pathlib import Path
+
+import pytest
+import torch
+
+from neural_compiler.cli import main
+from neural_compiler.eval import (
+    CallRecord,
+    TrajectoryRecord,
+    export_task_cohort,
+    load_trajectories,
+)
+from neural_compiler.train import (
+    GRPOConfig,
+    LoRAConfig,
+    LoRALinear,
+    compute_group_advantages,
+    count_trainable_parameters,
+    grpo_loss,
+    inject_lora,
+    load_lora_weights,
+    lora_parameters,
+    masked_sft_loss,
+    merge_lora,
+    save_lora_weights,
+)
+
+
+def _make_record(
+    *,
+    case_id: str,
+    rollout_index: int,
+    token_ids: tuple[int, ...],
+    loss_mask: tuple[int, ...],
+    reward: float,
+    token_logprobs: tuple[float | None, ...] | None = None,
+) -> TrajectoryRecord:
+    prompt_tokens = 0
+    for bit in loss_mask:
+        if bit == 0:
+            prompt_tokens += 1
+        else:
+            break
+    generated_tokens = sum(loss_mask)
+    injected_tokens = len(token_ids) - prompt_tokens - generated_tokens
+    calls = (
+        (CallRecord("ok", 0.01, injected_tokens, 0.01),)
+        if injected_tokens > 0
+        else ()
+    )
+    if token_logprobs is None:
+        token_logprobs = tuple(-0.5 if bit == 1 else None for bit in loss_mask)
+    return TrajectoryRecord(
+        case_id=case_id,
+        family="unit",
+        path="python_tool",
+        rollout_index=rollout_index,
+        outcome="correct" if reward > 0 else "wrong_answer",
+        reward=reward,
+        token_ids=token_ids,
+        loss_mask=loss_mask,
+        token_logprobs=token_logprobs,
+        prompt_tokens=prompt_tokens,
+        generated_tokens=generated_tokens,
+        injected_tokens=injected_tokens,
+        calls=calls,
+        answer="Final answer: 42",
+        diagnostic="",
+        elapsed_seconds=0.1,
+    )
+
+
+def test_masked_sft_loss_ignores_prompt_and_injected_tool_tokens(hybrid_model):
+    model = copy.deepcopy(hybrid_model).train()
+    # Two trajectories identical everywhere except the injected tool_response token at index 4.
+    # Mask: [0, 0, 1, 1, 0, 0, 1] -> positions 2, 3, 6 supervised; 0, 1 (prompt) and 4, 5 (tool) masked.
+    # Wait: changing token 4 changes hidden state for token 6, so instead verify exact match
+    # against manual NLL on positions [2, 3, 6] AND zero sensitivity to target ID at masked position 4
+    # when supervising only positions before 4.
+    rec_a = _make_record(
+        case_id="c1",
+        rollout_index=0,
+        token_ids=(5, 6, 7, 8, 9, 10),
+        loss_mask=(0, 0, 1, 1, 0, 0),
+        reward=1.0,
+    )
+    rec_b = _make_record(
+        case_id="c1",
+        rollout_index=0,
+        token_ids=(5, 6, 7, 8, 12, 14),
+        loss_mask=(0, 0, 1, 1, 0, 0),
+        reward=1.0,
+    )
+
+    out_a = masked_sft_loss(model, [rec_a])
+    out_b = masked_sft_loss(model, [rec_b])
+    assert out_a.active_tokens == 2
+    assert out_b.active_tokens == 2
+    # Causal LM + masked tail tokens 4,5 must have zero effect on loss over tokens 2,3.
+    assert math.isclose(out_a.mean_nll, out_b.mean_nll, rel_tol=1e-6, abs_tol=1e-6)
+
+    # Also verify exact gradient equality when only masked trailing tool tokens differ.
+    model.zero_grad()
+    out_a.loss.backward()
+    grads_a = [
+        p.grad.detach().clone()
+        for p in model.parameters()
+        if p.grad is not None
+    ]
+    model.zero_grad()
+    out_b.loss.backward()
+    grads_b = [
+        p.grad.detach().clone()
+        for p in model.parameters()
+        if p.grad is not None
+    ]
+    assert len(grads_a) == len(grads_b) and len(grads_a) > 0
+    for ga, gb in zip(grads_a, grads_b):
+        assert torch.allclose(ga, gb, atol=1e-6, rtol=1e-5)
+
+    # Verify zero-active-token batch raises explicitly.
+    all_masked = _make_record(
+        case_id="c2",
+        rollout_index=0,
+        token_ids=(5, 6, 7),
+        loss_mask=(0, 0, 0),
+        reward=0.0,
+    )
+    with pytest.raises(ValueError, match="zero unmasked tokens"):
+        masked_sft_loss(model, [all_masked])
+
+
+def test_grpo_group_advantages_clipping_and_kl(hybrid_model):
+    rec_hi = _make_record(
+        case_id="g1",
+        rollout_index=0,
+        token_ids=(5, 6, 7, 8),
+        loss_mask=(0, 0, 1, 1),
+        reward=1.0,
+    )
+    rec_lo = _make_record(
+        case_id="g1",
+        rollout_index=1,
+        token_ids=(5, 6, 9, 10),
+        loss_mask=(0, 0, 1, 1),
+        reward=0.0,
+    )
+    rec_tie_a = _make_record(
+        case_id="g2",
+        rollout_index=0,
+        token_ids=(5, 6, 7),
+        loss_mask=(0, 0, 1),
+        reward=0.5,
+    )
+    rec_tie_b = _make_record(
+        case_id="g2",
+        rollout_index=1,
+        token_ids=(5, 6, 8),
+        loss_mask=(0, 0, 1),
+        reward=0.5,
+    )
+    advs = compute_group_advantages([rec_hi, rec_lo, rec_tie_a, rec_tie_b])
+    assert advs[0] > 0.99 and advs[1] < -0.99
+    assert math.isclose(advs[0] + advs[1], 0.0, abs_tol=1e-9)
+    assert advs[2] == 0.0 and advs[3] == 0.0
+
+    # Populate exact on-policy old logprobs so initial ratio == 1.0 and KL == 0.0.
+    model = copy.deepcopy(hybrid_model).train()
+    ref_model = copy.deepcopy(hybrid_model).eval()
+
+    def with_exact_old_lps(rec: TrajectoryRecord) -> TrajectoryRecord:
+        with torch.no_grad():
+            ids = torch.tensor([rec.token_ids], dtype=torch.long)
+            lps = torch.log_softmax(
+                model(input_ids=ids[:, :-1], use_cache=False).logits[0].float(),
+                dim=-1,
+            )
+            gathered = lps.gather(-1, ids[0, 1:].unsqueeze(-1)).squeeze(-1).tolist()
+        token_lps = tuple(
+            gathered[i - 1] if i > 0 and rec.loss_mask[i] == 1 else None
+            for i in range(len(rec.token_ids))
+        )
+        return _make_record(
+            case_id=rec.case_id,
+            rollout_index=rec.rollout_index,
+            token_ids=rec.token_ids,
+            loss_mask=rec.loss_mask,
+            reward=rec.reward,
+            token_logprobs=token_lps,
+        )
+
+    batch = [with_exact_old_lps(rec_hi), with_exact_old_lps(rec_lo)]
+    cfg = GRPOConfig(clip_eps=0.2, kl_beta=0.1)
+    out = grpo_loss(model, batch, cfg, ref_model=ref_model)
+    assert out.active_tokens == 4
+    assert math.isclose(out.mean_ratio, 1.0, abs_tol=1e-5)
+    assert out.clip_fraction == 0.0
+    assert math.isclose(out.mean_kl, 0.0, abs_tol=1e-6)
+    out.loss.backward()
+
+    # Missing ref_model when kl_beta > 0 fails explicitly.
+    with pytest.raises(ValueError, match="ref_model"):
+        grpo_loss(model, batch, GRPOConfig(kl_beta=0.05))
+
+
+def test_lora_inject_train_save_reload_and_merge_parity(hybrid_model, tmp_path: Path):
+    base_eval = copy.deepcopy(hybrid_model).eval()
+    model = copy.deepcopy(hybrid_model).eval()
+    cfg = LoRAConfig(rank=4, alpha=8.0, dropout=0.0)
+    replaced = inject_lora(model, cfg)
+    assert len(replaced) > 0
+    trainable, total = count_trainable_parameters(model)
+    assert 0 < trainable < total
+
+    # Zero-initialized lora_b means injected model matches base logits identically at init.
+    probe = torch.tensor([[5, 6, 7, 8]], dtype=torch.long)
+    with torch.no_grad():
+        base_logits = base_eval(input_ids=probe, use_cache=False).logits
+        init_logits = model(input_ids=probe, use_cache=False).logits
+    assert torch.allclose(base_logits, init_logits, atol=1e-6, rtol=1e-5)
+
+    # 3 steps of masked SFT on LoRA parameters must strictly reduce NLL.
+    rec = _make_record(
+        case_id="sft-1",
+        rollout_index=0,
+        token_ids=(5, 6, 7, 8, 9, 10),
+        loss_mask=(0, 0, 1, 1, 0, 1),
+        reward=1.0,
+    )
+    model.train()
+    opt = torch.optim.AdamW(lora_parameters(model), lr=5e-2)
+    initial_nll = masked_sft_loss(model, [rec]).mean_nll
+    for _ in range(4):
+        opt.zero_grad()
+        step = masked_sft_loss(model, [rec])
+        step.loss.backward()
+        opt.step()
+    final_nll = masked_sft_loss(model, [rec]).mean_nll
+    assert final_nll < initial_nll
+
+    # Save LoRA safetensors, reload into a fresh base model, and verify identical logits.
+    model.eval()
+    adapter_path = save_lora_weights(model, tmp_path / "adapter.safetensors", cfg)
+    reloaded = copy.deepcopy(hybrid_model).eval()
+    loaded_cfg = load_lora_weights(reloaded, adapter_path, inject_if_needed=True)
+    assert loaded_cfg == cfg
+    with torch.no_grad():
+        trained_logits = model(input_ids=probe, use_cache=False).logits
+        reloaded_logits = reloaded(input_ids=probe, use_cache=False).logits
+    assert torch.allclose(trained_logits, reloaded_logits, atol=1e-6, rtol=1e-5)
+
+    # Merging folds LoRA back into plain nn.Linear layers with exact logit parity.
+    merged_names = merge_lora(reloaded)
+    assert merged_names == replaced
+    assert not any(isinstance(m, LoRALinear) for m in reloaded.modules())
+    with torch.no_grad():
+        merged_logits = reloaded(input_ids=probe, use_cache=False).logits
+    assert torch.allclose(trained_logits, merged_logits, atol=1e-5, rtol=1e-4)
+
+
+def test_cli_collect_trajectories_round_trip_and_guards(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+
+    tasks_file = tmp_path / "tasks.json"
+    out_file = tmp_path / "trajectories.jsonl"
+    export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=2)
+
+    monkeypatch.setattr(
+        eval_pkg, "load_local_causal_lm", lambda ref, **kw: (tokenizer, hybrid_model)
+    )
+    rc = main(
+        [
+            "--collect-trajectories",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(out_file),
+            "--num-rollouts",
+            "2",
+            "--temperature",
+            "0.7",
+            "--top-p",
+            "0.9",
+            "--top-k",
+            "16",
+            "--seed",
+            "11",
+            "--max-generated-tokens",
+            "4",
+            "--max-calls",
+            "1",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["tasks"] == 1
+    assert summary["collected"] == 2
+    assert summary["saved"] == 2
+    assert out_file.is_file()
+
+    with out_file.open(encoding="utf-8") as source:
+        loaded = load_trajectories(source)
+    assert len(loaded) == 2
+    assert [r.rollout_index for r in loaded] == [0, 1]
+    assert [r.sampling.seed for r in loaded] == [11, 12]
+
+    # Flag guards reject mismatched or incomplete CLI combinations.
+    for argv, expected in (
+        (["--num-rollouts", "2"], "--num-rollouts requires --collect-trajectories"),
+        (["--sft-only"], "--sft-only requires --collect-trajectories"),
+        (["--require-tool-call"], "--require-tool-call requires --sft-only"),
+        (
+            ["--collect-trajectories", str(tasks_file), "--output", str(out_file)],
+            "--collect-trajectories requires --model",
+        ),
+        (
+            ["--collect-trajectories", str(tasks_file), "--model", "/m"],
+            "--collect-trajectories requires --output",
+        ),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+        assert exc.value.code == 2
+        assert expected in capsys.readouterr().err

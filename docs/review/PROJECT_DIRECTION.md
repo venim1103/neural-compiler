@@ -2846,3 +2846,32 @@ operate directly on verified multi-call `LiveSession` rollouts
   containment CI.
 
 [ci-traj-2026-12-12]: https://github.com/venim1103/neural-compiler/actions/runs/49027060313
+
+### 2026-12-13: masked SFT, GRPO objectives, pure-PyTorch LoRA, and trajectory CLI (P2/P3 core)
+
+Implemented the dependency-free P2/P3 training stack and trajectory-collection
+CLI entry point, verified on Python 3.10/3.12 Pytest & Ruff and zero-skip Linux
+`cgroup2` containment CI ([mcp-ci-test #49049296272][ci-train-2026-12-13]):
+
+- **Masked SFT & GRPO (`train/objectives.py`, `tests/test_training.py`):**
+  Added `masked_sft_loss`, `compute_group_advantages` (per-case group
+  normalization with zero-variance guard), and `grpo_loss` (clipped policy-ratio
+  surrogate against recorded `token_logprobs` plus optional Schulman k3 KL
+  penalty against `ref_model`), strictly excluding prompt and injected
+  `<tool_response>` positions (`loss_mask == 0`) with verified zero gradient
+  sensitivity on masked trailing tool tokens.
+- **Pure-PyTorch LoRA (`train/lora.py`, `train/__init__.py`):**
+  Added `LoRAConfig`, `LoRALinear`, `inject_lora`, `lora_parameters`,
+  `lora_state_dict`, `save_lora_weights`, `load_lora_weights` (safetensors with
+  strict metadata/key/shape checks), `merge_lora`, and
+  `count_trainable_parameters` targeting `Qwen3.5` full-attention and Gated
+  DeltaNet projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `in_proj_qkv`,
+  `in_proj_z`, `out_proj`) with zero new dependencies. Verified 4-step SFT NLL
+  reduction, exact save/reload logit parity, and zero-overhead merge parity on
+  the tiny CPU hybrid model.
+- **Trajectory collection CLI (`cli.py`):**
+  Added `--collect-trajectories` with `--model`, `--output`, `--num-rollouts`,
+  `--temperature`, `--top-p`, `--top-k`, `--seed`, `--path`, `--sft-only`,
+  `--require-tool-call`, and output-path preflight prior to model loading.
+
+[ci-train-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49049296272
