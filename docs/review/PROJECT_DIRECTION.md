@@ -975,6 +975,29 @@ and zero-skip Linux `cgroup2` containment CI ([mcp-ci-test #49057889445][ci-cola
 
 [ci-colab-script-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49057889445
 
+### 2026-12-13: deterministic multi-tier token & jailed-latency benchmark (`python`, `c_tcc`, `c_gcc`, `wat`, `dsl`)
+
+Added a deterministic benchmark script comparing token budgets and real jailed
+execution latency across the 7 integer (`i64`) synthetic families, verified
+green across Python 3.10/3.12 Ruff, Pytest, Shellcheck, Whitepaper Audit,
+Offline Smoke, and zero-skip Linux `cgroup2` containment CI
+([mcp-ci-test #49058893820][ci-bench-tiers-2026-12-13]):
+
+- **Benchmark runner (`scripts/benchmark_tiers.py`, `.github/workflows/ci.yml`, `README.md`):**
+  Generates equivalent deterministic programs for `python`, `c_tcc`, `c_gcc`,
+  `wat` (lowered from R1 DSL), and `dsl` across `modular_exponentiation`,
+  `binomial_coefficient`, `linear_congruence`, `gcd_lcm_pair`, `fibonacci_mod`,
+  `polynomial_eval_mod`, and `divisor_sum`. Runs offline-by-default with a
+  deterministic lexical token counter (or optional `--tokenizer` for HF BPE
+  counts), verifies every jailed execution output against the task's exact
+  `IntegerChecker` (`check.valid and check.correct`), and outputs compact ASCII
+  tables or schema-v1 JSON (`--output`). Added `scripts` to CI Ruff.
+- **Verification (`tests/test_benchmark_tiers.py`):**
+  Verified deterministic `--tokens-only` output, DSL compactness vs. C/WAT,
+  7/7 exact real-jail verification across all 5 tiers, and CLI argument guards.
+
+[ci-bench-tiers-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49058893820
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints

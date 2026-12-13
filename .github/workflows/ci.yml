@@ -72,7 +72,7 @@ jobs:
           python -m pip install --no-deps -e '.[dev]'
           python -m pip check
       - name: Ruff
-        run: ruff check src tests docs/review/experiments .devcontainer/smoke.py
+        run: ruff check src tests docs/review/experiments scripts .devcontainer/smoke.py
       - name: Pytest (Core + Real Jail + Seccomp)
         run: python -m pytest -q -rs
       - name: Shellcheck

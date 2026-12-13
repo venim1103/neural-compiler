@@ -305,3 +305,18 @@ neural-compiler --run-eval .runs/eval_tasks.json \
   --lora .runs/grpo_lora.safetensors --current-best-lang dsl --constrain-tool-syntax \
   --output .runs/dsl_eval_cases.json
 ```
+
+### Multi-Tier Token & Jailed Latency Benchmark
+
+Compare `python`, `c_tcc`, `c_gcc`, `wat`, and `dsl` (R1 Typed Surface DSL) token counts and real jailed execution latency across the 7 integer-valued (`i64`) synthetic task families:
+
+```bash
+# Deterministic offline token-count comparison (no execution or downloads)
+python scripts/benchmark_tiers.py --tokens-only --per-family 3 --seed 0
+
+# Full jailed execution benchmark (bwrap + gcc/tcc + Wasmtime) with JSON export
+python scripts/benchmark_tiers.py --reps 5 --warmup 1 --output .runs/tier_benchmark.json
+
+# Optional: use a locally cached Qwen3.5 tokenizer for exact BPE token counts
+python scripts/benchmark_tiers.py --tokenizer Qwen/Qwen3.5-4B --tokens-only
+```
