@@ -635,6 +635,7 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         "flash-linear-attention==0.6.0",
         "fla-core==0.6.0",
         "causal-conv1d",
+        "get_device_capability",
         "--no-gradient-checkpointing",
         "scripts/run_qwen35_pipeline.sh",
         "scripts/benchmark_tiers.py",
