@@ -236,7 +236,7 @@ when the script is run; importing it or requesting `--help` does not load/downlo
 
 ### GPU / Colab P2–P4 End-to-End Pipeline
 
-Once a local `Qwen/Qwen3.5-4B` checkpoint is cached (or with `--allow-download` on an authorized GPU/Colab host), you can run the full cohort-export, matched baseline, SFT cold-start, online GRPO (`--gradient-checkpointing` + zero-copy LoRA KL), and R1 DSL evaluation pipeline with the reproducible runner script:
+Once a local `Qwen/Qwen3.5-4B` checkpoint is cached (or with `--allow-download` on an authorized GPU/Colab host), you can run the full cohort-export, matched baseline, SFT cold-start, online GRPO (`--gradient-checkpointing` + zero-copy LoRA KL), and R1 DSL evaluation pipeline using the ready-to-upload Colab notebook [`notebooks/colab_qwen35_runner.ipynb`](notebooks/colab_qwen35_runner.ipynb) (mounts Google Drive for `.runs/` persistence and runs all three scripts) or directly via the reproducible runner script:
 
 ```bash
 # Inspect all commands first without running inference or downloads

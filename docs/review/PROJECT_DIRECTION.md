@@ -1025,6 +1025,27 @@ green across all 3 CI jobs ([mcp-ci-test #49061609687][ci-bench-serving-2026-12-
 
 [ci-bench-serving-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49061609687
 
+### 2026-12-13: minimal Google Colab GPU runner notebook with Google Drive persistence
+
+Added a ready-to-upload Google Colab notebook wrapping the end-to-end pipeline
+and both benchmark scripts, verified across Python 3.10/3.12 Ruff, Pytest,
+Shellcheck, and zero-skip Linux `cgroup2` containment CI
+([mcp-ci-test #49062527721][ci-colab-nb-2026-12-13]):
+
+- **Notebook (`notebooks/colab_qwen35_runner.ipynb`, `README.md`):**
+  Provides Colab form parameters (`MODEL_ID`, `DTYPE`, `PER_FAMILY`,
+  `GRPO_ITERATIONS`, `DRY_RUN`), mounts Google Drive and symlinks `.runs/` for
+  persistent checkpoints/reports across disconnects, installs the jailed Colab
+  toolchain + Stage 0 preflight, and runs `scripts/benchmark_tiers.py`,
+  `scripts/run_qwen35_pipeline.sh` (`--resume`), and
+  `scripts/benchmark_serving.py` (plus offline `--serving-report` replay).
+- **Verification (`tests/test_smoke.py`):**
+  Added `test_colab_notebook_structure_syntax_and_script_references` validating
+  nbformat v4 JSON, clean empty outputs, `ast.parse()` syntax on every code
+  cell, Drive mount + `.runs` persistence, and all three script paths.
+
+[ci-colab-nb-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49062527721
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints

@@ -593,3 +593,43 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert eval_log["tasks"] == 10
     assert eval_log["task_overlap"]["overlapping_families"] == []
 
+
+def test_colab_notebook_structure_syntax_and_script_references() -> None:
+    import ast
+
+    nb_path = (
+        Path(__file__).resolve().parents[1]
+        / "notebooks"
+        / "colab_qwen35_runner.ipynb"
+    )
+    assert nb_path.is_file()
+    notebook = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert notebook["nbformat"] == 4
+    assert notebook["metadata"].get("accelerator") == "GPU"
+
+    cells = notebook["cells"]
+    assert len(cells) >= 7
+    code_sources: list[str] = []
+    for cell in cells:
+        assert cell["cell_type"] in ("markdown", "code")
+        source = "".join(cell["source"])
+        if cell["cell_type"] == "code":
+            # Keep committed notebooks clean (no stale execution outputs) and valid Python.
+            assert cell.get("outputs") == []
+            assert cell.get("execution_count") is None
+            ast.parse(source, filename=f"{nb_path.name}#{cell.get('id', '?')}")
+            code_sources.append(source)
+
+    combined = "\n".join(code_sources)
+    for expected in (
+        "https://github.com/venim1103/neural-compiler.git",
+        "drive.mount",
+        ".runs",
+        "scripts/run_qwen35_pipeline.sh",
+        "scripts/benchmark_tiers.py",
+        "scripts/benchmark_serving.py",
+        "--serving-report",
+    ):
+        assert expected in combined, f"Missing expected reference: {expected}"
+
+
