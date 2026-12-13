@@ -618,11 +618,16 @@ if stage_enabled dsl_eval; then
         elif [[ -n "$INIT_LORA" ]]; then
             DSL_LORA_FLAGS+=(--lora "$INIT_LORA")
         fi
+        DSL_REUSE_FLAGS=()
+        if [[ -s "$GRPO_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled eval; }; then
+            DSL_REUSE_FLAGS+=(--reuse-no-tool-cases "$GRPO_CASES")
+        fi
         run_cli_logged "${LOG_DIR}/dsl_eval_report.json" \
             --run-eval "$EVAL_TASKS" \
             "${COMMON_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${DSL_LORA_FLAGS[@]+"${DSL_LORA_FLAGS[@]}"}" \
+            "${DSL_REUSE_FLAGS[@]+"${DSL_REUSE_FLAGS[@]}"}" \
             --current-best-lang dsl \
             --constrain-tool-syntax \
             --dump-transcripts "$DSL_EVAL_TRANSCRIPTS" \

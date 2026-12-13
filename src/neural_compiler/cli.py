@@ -221,6 +221,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional JSON (.json) or JSONL (.jsonl) file to record per-case prompts, verbatim tool code, stdout/stderr, and answers during --run-eval",
     )
     parser.add_argument(
+        "--reuse-no-tool-cases",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Reuse pre-validated `no_tool` CaseResults from an earlier schema-v1 cases JSON file during --run-eval instead of re-running unconstrained no_tool inference",
+    )
+    parser.add_argument(
         "--sft-only",
         action="store_true",
         help="Filter saved rollouts with filter_sft_trajectories in --collect-trajectories",
@@ -490,6 +497,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--current-best-lang requires --run-eval")
     if args.dump_transcripts is not None and args.run_eval is None:
         parser.error("--dump-transcripts requires --run-eval")
+    if args.reuse_no_tool_cases is not None and args.run_eval is None:
+        parser.error("--reuse-no-tool-cases requires --run-eval")
     if args.languages is not None and not rollout_action:
         parser.error(
             "--languages requires --collect-trajectories or --train-online-grpo"
@@ -612,12 +621,14 @@ def main(argv: list[str] | None = None) -> int:
         from neural_compiler.eval import (
             Budgets,
             dump_case_results,
+            load_case_results,
             load_local_causal_lm,
             load_tasks,
             matched_report,
             run_matched_model,
             validate_references,
         )
+        from neural_compiler.eval.runner import _index_reusable_no_tool_cases
 
         budget_kwargs: dict[str, object] = {"execution_seconds": args.timeout}
         if args.max_generated_tokens is not None:
@@ -652,6 +663,15 @@ def main(argv: list[str] | None = None) -> int:
             )
         with args.run_eval.open(encoding="utf-8") as source:
             tasks = load_tasks(source)
+        reused_no_tool_cases = None
+        if args.reuse_no_tool_cases is not None:
+            if not args.reuse_no_tool_cases.is_file():
+                raise FileNotFoundError(
+                    f"--reuse-no-tool-cases file not found: {args.reuse_no_tool_cases}"
+                )
+            with args.reuse_no_tool_cases.open(encoding="utf-8") as reuse_source:
+                reused_no_tool_cases = load_case_results(reuse_source)
+            _index_reusable_no_tool_cases(tasks, reused_no_tool_cases, budgets)
         tokenizer, model = load_local_causal_lm(
             args.model,
             device_map=args.device_map,
@@ -718,6 +738,7 @@ def main(argv: list[str] | None = None) -> int:
                 current_best_logit_processor=best_constraint,
                 prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
                 transcript_sink=transcript_sink,
+                reuse_no_tool_cases=reused_no_tool_cases,
             )
         with args.output.open("w", encoding="utf-8") as destination:
             dump_case_results(results, destination)

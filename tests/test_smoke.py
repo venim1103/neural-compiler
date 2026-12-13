@@ -558,6 +558,16 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "baseline_transcripts.json" in out
     assert "grpo_transcripts.json" in out
     assert "dsl_eval_transcripts.json" in out
+    dsl_lines = [
+        line
+        for line in out.splitlines()
+        if "--run-eval" in line and "--current-best-lang dsl" in line
+    ]
+    assert len(dsl_lines) == 1
+    dsl_tokens = shlex.split(dsl_lines[0])
+    assert dsl_tokens[dsl_tokens.index("--reuse-no-tool-cases") + 1].endswith(
+        "grpo_cases.json"
+    )
     grpo_lines = [
         line for line in out.splitlines() if "--train-online-grpo" in line
     ]
@@ -665,6 +675,25 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--length-penalty 0.0005" in grpo_custom_dry.stdout
     assert "--exec-penalty 0.05" in grpo_custom_dry.stdout
 
+    # Standalone dsl_eval without eval stage or existing grpo_cases.json omits --reuse-no-tool-cases.
+    dsl_only_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--run-dir",
+            str(run_dir),
+            "--stages",
+            "dsl_eval",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert dsl_only_dry.returncode == 0, dsl_only_dry.stderr
+    assert "--reuse-no-tool-cases" not in dsl_only_dry.stdout
+
     # 4. Real offline execution of the `cohorts` stage exports disjoint schema-v1 JSON.
     cohort_dir = tmp_path / "cohort_run"
     cohort_proc = subprocess.run(
@@ -739,9 +768,14 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         'GRPO_LANGUAGES = "python,c"',
         "--grpo-languages",
         "LENGTH_PENALTY",
+        "LENGTH_PENALTY = 0.0005",
         "--length-penalty",
         "EXEC_PENALTY",
+        "EXEC_PENALTY = 0.02",
         "--exec-penalty",
+        "collect_sft.json",
+        "train_sft.json",
+        "train_online_grpo.json",
         "--no-gradient-checkpointing",
         "scripts/run_qwen35_pipeline.sh",
         "scripts/benchmark_tiers.py",

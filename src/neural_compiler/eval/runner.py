@@ -31,6 +31,8 @@ from .harness import (
     Path as EvalPath,
     PromptMode,
     Task,
+    _answer_outcome,
+    _task_text_digest,
     _validate_prompt_mode,
     inspect_task_overlap,
     run_matched,
@@ -192,6 +194,98 @@ def _policy_language_executor(
     return _run
 
 
+def _index_reusable_no_tool_cases(
+    tasks: Sequence[Task],
+    cases: Sequence[CaseResult],
+    budgets: Budgets,
+) -> dict[str, CaseResult]:
+    """Validate and index saved `no_tool` results for reuse against `tasks` and `budgets`."""
+    if not tasks:
+        raise ValueError("Reusable no_tool validation requires at least one task")
+    reused_by_id: dict[str, CaseResult] = {}
+    for case in cases:
+        if not isinstance(case, CaseResult):
+            raise TypeError("reuse_no_tool_cases must contain CaseResult instances")
+        if case.path != "no_tool":
+            continue
+        if case.case_id in reused_by_id:
+            raise ValueError(
+                f"Duplicate no_tool result for {case.case_id} in reuse_no_tool_cases"
+            )
+        reused_by_id[case.case_id] = case
+
+    indexed: dict[str, CaseResult] = {}
+    for task in tasks:
+        reused = reused_by_id.get(task.case_id)
+        if reused is None:
+            raise ValueError(
+                f"Missing reusable no_tool result for task {task.case_id}"
+            )
+        if reused.family != task.family:
+            raise ValueError(
+                f"Reusable no_tool family differs for {task.case_id}: "
+                f"{reused.family!r} != {task.family!r}"
+            )
+        expected_digest = _task_text_digest(task)
+        if reused.task_text_sha256 != expected_digest:
+            raise ValueError(
+                f"Reusable no_tool task_text_sha256 mismatch for {task.case_id}"
+            )
+        if reused.budgets != budgets:
+            raise ValueError(
+                f"Reusable no_tool budgets differ from active budgets for {task.case_id}"
+            )
+        if reused.outcome in ("correct", "wrong_answer", "invalid_answer"):
+            expected_outcome = _answer_outcome(task.checker(reused.answer))
+            if reused.outcome != expected_outcome:
+                raise ValueError(
+                    f"Reusable no_tool outcome differs from reference for "
+                    f"{task.case_id}: {reused.outcome} != {expected_outcome}"
+                )
+        indexed[task.case_id] = reused
+    return indexed
+
+
+class _ReusedNoToolHarness:
+    """Replay pre-validated `no_tool` CaseResults without running model inference."""
+
+    def __init__(
+        self,
+        budgets: Budgets,
+        reused_by_id: dict[str, CaseResult],
+        transcript_sink: Callable[[dict[str, object]], None] | None = None,
+    ) -> None:
+        self.budgets = budgets
+        self._reused_by_id = reused_by_id
+        self._transcript_sink = transcript_sink
+
+    def run(self, task: Task, path: EvalPath) -> CaseResult:
+        if path != "no_tool":
+            raise ValueError(
+                f"_ReusedNoToolHarness only supports no_tool, got {path!r}"
+            )
+        reused = self._reused_by_id[task.case_id]
+        if self._transcript_sink is not None:
+            self._transcript_sink(
+                {
+                    "schema_version": 1,
+                    "case_id": task.case_id,
+                    "family": task.family,
+                    "path": path,
+                    "prompt": task.prompt,
+                    "outcome": reused.outcome,
+                    "diagnostic": reused.diagnostic,
+                    "answer": reused.answer,
+                    "elapsed_seconds": reused.elapsed_seconds,
+                    "generated_tokens": reused.generated_tokens,
+                    "injected_tokens": reused.injected_tokens,
+                    "calls": [],
+                    "reused": True,
+                }
+            )
+        return reused
+
+
 def run_matched_model(
     tasks: Sequence[Task],
     tokenizer: PreTrainedTokenizerBase,
@@ -215,6 +309,7 @@ def run_matched_model(
     | None = None,
     prompt_mode: PromptMode = "neutral",
     transcript_sink: Callable[[dict[str, object]], None] | None = None,
+    reuse_no_tool_cases: Sequence[CaseResult] | None = None,
     synchronize: Callable[[], None] | None = None,
 ) -> tuple[CaseResult, ...]:
     """Run matched `no_tool`, `python_tool`, and `current_best` paths on `model`.
@@ -243,6 +338,11 @@ def run_matched_model(
     if transcript_sink is not None and not callable(transcript_sink):
         raise ValueError("transcript_sink must be callable or None")
     resolved_prompt_mode = _validate_prompt_mode(prompt_mode)
+    reused_no_tool_index = (
+        None
+        if reuse_no_tool_cases is None
+        else _index_reusable_no_tool_cases(tasks, reuse_no_tool_cases, budgets)
+    )
     best_languages = (
         (current_best_language,)
         if current_best_languages is None
@@ -290,8 +390,10 @@ def run_matched_model(
 
         return _factory
 
-    runners: dict[EvalPath, EvaluationHarness] = {
-        "no_tool": EvaluationHarness(
+    no_tool_runner: EvaluationHarness = (
+        _ReusedNoToolHarness(budgets, reused_no_tool_index, transcript_sink)  # type: ignore[assignment]
+        if reused_no_tool_index is not None
+        else EvaluationHarness(
             tokenizer,
             make_factory(None),
             sync,
@@ -299,7 +401,10 @@ def run_matched_model(
             executor=py_exec,
             prompt_mode=resolved_prompt_mode,
             transcript_sink=transcript_sink,
-        ),
+        )
+    )
+    runners: dict[EvalPath, EvaluationHarness] = {
+        "no_tool": no_tool_runner,
         "python_tool": EvaluationHarness(
             tokenizer,
             make_factory(tool_logit_processor),

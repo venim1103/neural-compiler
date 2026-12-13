@@ -836,4 +836,223 @@ def test_cli_dump_transcripts_guard_validation_and_verbatim_capture(
     assert by_path["current_best"]["calls"][0]["returncode"] == 1
 
 
+def test_cli_reuse_no_tool_cases_validation_and_inference_skip(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.eval.runner as runner_mod
+    from neural_compiler.bridge.session import LiveSession
+    from neural_compiler.eval import dump_case_results, load_tasks, validate_references
+    from neural_compiler.eval.harness import (
+        CaseResult,
+        IntegerChecker,
+        _task_text_digest,
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--reuse-no-tool-cases", str(tmp_path / "prev.json")])
+    assert exc.value.code == 2
+    assert "--reuse-no-tool-cases requires --run-eval" in capsys.readouterr().err
+
+    tasks_file = tmp_path / "tasks.json"
+    export_task_cohort(
+        tasks_file, families=("modular_exponentiation",), per_family=1, seed=1
+    )
+    with tasks_file.open(encoding="utf-8") as handle:
+        tasks = load_tasks(handle)
+    task = tasks[0]
+    assert isinstance(task.checker, IntegerChecker)
+
+    budgets = Budgets(
+        generated_tokens=256,
+        turn_tokens=256,
+        calls=2,
+        wall_seconds=30.0,
+        execution_seconds=20.0,
+    )
+    valid_prev_no_tool = CaseResult(
+        case_id=task.case_id,
+        family=task.family,
+        path="no_tool",
+        outcome="budget_exhausted",
+        diagnostic="Response turn ended at the generation-token limit",
+        answer="partial work",
+        elapsed_seconds=12.5,
+        generated_tokens=256,
+        injected_tokens=0,
+        calls=(),
+        prompt_tokens=40,
+        task_text_sha256=_task_text_digest(task),
+        budgets=budgets,
+    )
+    prev_file = tmp_path / "prev_cases.json"
+    with prev_file.open("w", encoding="utf-8") as handle:
+        dump_case_results((valid_prev_no_tool,), handle)
+
+    def forbid_load(*args, **kwargs):
+        raise AssertionError("Model must not load for invalid --reuse-no-tool-cases")
+
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", forbid_load)
+
+    # Missing file fails before model load.
+    with pytest.raises(FileNotFoundError, match="--reuse-no-tool-cases"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(tmp_path / "out.json"),
+                "--reuse-no-tool-cases",
+                str(tmp_path / "missing.json"),
+            ]
+        )
+
+    # Mismatched budgets fail before model load.
+    with pytest.raises(ValueError, match="budgets differ"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(tmp_path / "out.json"),
+                "--reuse-no-tool-cases",
+                str(prev_file),
+                "--max-generated-tokens",
+                "64",
+                "--max-calls",
+                "2",
+                "--wall-seconds",
+                "30",
+            ]
+        )
+
+    # Tampered task_text_sha256 fails before model load.
+    bad_digest_file = tmp_path / "bad_digest.json"
+    bad_case = CaseResult(
+        case_id=task.case_id,
+        family=task.family,
+        path="no_tool",
+        outcome="budget_exhausted",
+        diagnostic="x",
+        answer="",
+        elapsed_seconds=1.0,
+        generated_tokens=1,
+        injected_tokens=0,
+        calls=(),
+        prompt_tokens=10,
+        task_text_sha256="0" * 64,
+        budgets=budgets,
+    )
+    with bad_digest_file.open("w", encoding="utf-8") as handle:
+        dump_case_results((bad_case,), handle)
+    with pytest.raises(ValueError, match="task_text_sha256 mismatch"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(tmp_path / "out.json"),
+                "--reuse-no-tool-cases",
+                str(bad_digest_file),
+                "--max-generated-tokens",
+                "256",
+                "--max-calls",
+                "2",
+                "--wall-seconds",
+                "30",
+            ]
+        )
+
+    # Valid reuse skips no_tool LiveSession completely (only 2 sessions for python_tool + current_best).
+    expected_val = task.checker.expected
+    py_script = (
+        f"<tool_call>\n<function=run>\n<parameter=code>\nprint({expected_val})\n"
+        f"</parameter>\n</function>\n</tool_call>Final answer: {expected_val}<|im_end|>"
+    )
+    dsl_script = (
+        f"<tool_call>\n<function=run>\n<parameter=language>dsl</parameter>\n"
+        f"<parameter=code>\ndef solve():\n    return {expected_val}\n"
+        f"</parameter>\n</function>\n</tool_call>Final answer: {expected_val}<|im_end|>"
+    )
+    streams = iter(
+        [
+            iter(tokenizer.encode(py_script, add_special_tokens=False)),
+            iter(tokenizer.encode(dsl_script, add_special_tokens=False)),
+        ]
+    )
+    session_count = 0
+    active_stream = None
+    orig_init = LiveSession.__init__
+
+    def tracked_init(self, model, prompt_ids, **kwargs):
+        nonlocal session_count, active_stream
+        session_count += 1
+        active_stream = next(streams)
+        orig_init(self, model, prompt_ids, **kwargs)
+
+    fake_loader = lambda ref, **kw: (tokenizer, hybrid_model)  # noqa: E731
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", fake_loader)
+    monkeypatch.setattr(runner_mod, "load_local_causal_lm", fake_loader)
+    monkeypatch.setattr(
+        runner_mod,
+        "execute_program",
+        lambda lang, code, policy, *, timeout=None: ExecutionResult(
+            "ok", f"{expected_val}\n", "", 0
+        ),
+    )
+    monkeypatch.setattr(LiveSession, "__init__", tracked_init)
+    monkeypatch.setattr(LiveSession, "_next_token", lambda _: next(active_stream))
+
+    out_file = tmp_path / "dsl_cases.json"
+    transcript_file = tmp_path / "dsl_transcripts.json"
+    rc = main(
+        [
+            "--run-eval",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--current-best-lang",
+            "dsl",
+            "--reuse-no-tool-cases",
+            str(prev_file),
+            "--dump-transcripts",
+            str(transcript_file),
+            "--output",
+            str(out_file),
+            "--max-generated-tokens",
+            "256",
+            "--max-calls",
+            "2",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc == 0
+    assert session_count == 2
+    capsys.readouterr()
+
+    with out_file.open(encoding="utf-8") as handle:
+        reloaded = load_case_results(handle)
+    assert len(reloaded) == 3
+    by_path = {row.path: row for row in reloaded}
+    assert by_path["no_tool"] == valid_prev_no_tool
+    assert by_path["python_tool"].outcome == "correct"
+    assert by_path["current_best"].outcome == "correct"
+    validate_references(tasks, reloaded)
+
+    transcripts = json.loads(transcript_file.read_text(encoding="utf-8"))[
+        "transcripts"
+    ]
+    t_by_path = {entry["path"]: entry for entry in transcripts}
+    assert t_by_path["no_tool"]["reused"] is True
+    assert t_by_path["no_tool"]["elapsed_seconds"] == 12.5
+    assert "reused" not in t_by_path["current_best"]
+
+
 
