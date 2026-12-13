@@ -188,6 +188,88 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Require at least one tool call when filtering with --sft-only",
     )
+    parser.add_argument(
+        "--lora",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Optional LoRA safetensors adapter to load for eval, rollout collection, or continued training",
+    )
+    parser.add_argument(
+        "--no-merge-lora",
+        action="store_true",
+        help="Keep LoRA adapters unmerged during --run-eval or --collect-trajectories",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Training epochs for --train-sft or --train-grpo (default: 1)",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Microbatch size for --train-sft or --train-grpo (default: 4)",
+    )
+    parser.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Gradient accumulation steps for --train-sft or --train-grpo (default: 1)",
+    )
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=None,
+        help="Learning rate for --train-sft or --train-grpo (default: 1e-4)",
+    )
+    parser.add_argument(
+        "--weight-decay",
+        type=float,
+        default=None,
+        help="AdamW weight decay for --train-sft or --train-grpo (default: 0.0)",
+    )
+    parser.add_argument(
+        "--max-grad-norm",
+        type=float,
+        default=None,
+        help="Gradient clipping norm for --train-sft or --train-grpo (default: 1.0)",
+    )
+    parser.add_argument(
+        "--lora-rank",
+        type=int,
+        default=None,
+        metavar="RANK",
+        help="LoRA rank for --train-sft or --train-grpo (default: 16)",
+    )
+    parser.add_argument(
+        "--lora-alpha",
+        type=float,
+        default=None,
+        help="LoRA scaling alpha for --train-sft or --train-grpo (default: 32.0)",
+    )
+    parser.add_argument(
+        "--lora-dropout",
+        type=float,
+        default=None,
+        help="LoRA input dropout for --train-sft or --train-grpo (default: 0.0)",
+    )
+    parser.add_argument(
+        "--clip-eps",
+        type=float,
+        default=None,
+        help="GRPO policy-ratio clipping epsilon for --train-grpo (default: 0.2)",
+    )
+    parser.add_argument(
+        "--kl-beta",
+        type=float,
+        default=None,
+        help="GRPO reference KL penalty weight for --train-grpo (default: 0.0)",
+    )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--version", action="store_true", help="Print package version")
     action.add_argument(
@@ -256,7 +338,26 @@ def main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="Collect verified masked trajectories (JSONL) on a schema-v1 tasks file",
     )
+    action.add_argument(
+        "--train-sft",
+        type=Path,
+        metavar="FILE",
+        help="Run offline masked-SFT LoRA training from a trajectory JSONL file",
+    )
+    action.add_argument(
+        "--train-grpo",
+        type=Path,
+        metavar="FILE",
+        help="Run offline masked-GRPO LoRA training from a trajectory JSONL file",
+    )
     args = parser.parse_args(argv)
+    model_action = bool(
+        args.run_eval
+        or args.collect_trajectories
+        or args.train_sft
+        or args.train_grpo
+    )
+    train_action = bool(args.train_sft or args.train_grpo)
     if args.eval_tasks is not None and not (args.eval_report or args.serving_report):
         parser.error("--eval-tasks requires --eval-report or --serving-report")
     if args.check_serving_logits and args.serving_report is None:
@@ -270,13 +371,30 @@ def main(argv: list[str] | None = None) -> int:
     ):
         if value is not None and args.export_tasks is None:
             parser.error(f"{flag} requires --export-tasks")
-    if args.seed is not None and not (args.export_tasks or args.collect_trajectories):
-        parser.error("--seed requires --export-tasks or --collect-trajectories")
+    if args.seed is not None and not (
+        args.export_tasks or args.collect_trajectories or train_action
+    ):
+        parser.error(
+            "--seed requires --export-tasks, --collect-trajectories, --train-sft, or --train-grpo"
+        )
     for flag, value in (
         ("--model", args.model),
         ("--output", args.output),
         ("--dtype", args.dtype),
         ("--device-map", args.device_map),
+        ("--lora", args.lora),
+    ):
+        if value is not None and not model_action:
+            parser.error(
+                f"{flag} requires --run-eval, --collect-trajectories, --train-sft, or --train-grpo"
+            )
+    if args.allow_download and not model_action:
+        parser.error(
+            "--allow-download requires --run-eval, --collect-trajectories, --train-sft, or --train-grpo"
+        )
+    if args.no_merge_lora and not (args.run_eval or args.collect_trajectories):
+        parser.error("--no-merge-lora requires --run-eval or --collect-trajectories")
+    for flag, value in (
         ("--max-generated-tokens", args.max_generated_tokens),
         ("--max-calls", args.max_calls),
         ("--wall-seconds", args.wall_seconds),
@@ -285,8 +403,6 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"{flag} requires --run-eval or --collect-trajectories")
     if args.current_best_lang is not None and args.run_eval is None:
         parser.error("--current-best-lang requires --run-eval")
-    if args.allow_download and not (args.run_eval or args.collect_trajectories):
-        parser.error("--allow-download requires --run-eval or --collect-trajectories")
     for flag, value in (
         ("--num-rollouts", args.num_rollouts),
         ("--temperature", args.temperature),
@@ -300,16 +416,36 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--sft-only requires --collect-trajectories")
     if args.require_tool_call and not args.sft_only:
         parser.error("--require-tool-call requires --sft-only")
-    if args.run_eval is not None:
-        if args.model is None:
-            parser.error("--run-eval requires --model")
-        if args.output is None:
-            parser.error("--run-eval requires --output")
-    if args.collect_trajectories is not None:
-        if args.model is None:
-            parser.error("--collect-trajectories requires --model")
-        if args.output is None:
-            parser.error("--collect-trajectories requires --output")
+    for flag, value in (
+        ("--epochs", args.epochs),
+        ("--batch-size", args.batch_size),
+        ("--grad-accum-steps", args.grad_accum_steps),
+        ("--lr", args.lr),
+        ("--weight-decay", args.weight_decay),
+        ("--max-grad-norm", args.max_grad_norm),
+        ("--lora-rank", args.lora_rank),
+        ("--lora-alpha", args.lora_alpha),
+        ("--lora-dropout", args.lora_dropout),
+    ):
+        if value is not None and not train_action:
+            parser.error(f"{flag} requires --train-sft or --train-grpo")
+    for flag, value in (
+        ("--clip-eps", args.clip_eps),
+        ("--kl-beta", args.kl_beta),
+    ):
+        if value is not None and args.train_grpo is None:
+            parser.error(f"{flag} requires --train-grpo")
+    for name, action_val in (
+        ("--run-eval", args.run_eval),
+        ("--collect-trajectories", args.collect_trajectories),
+        ("--train-sft", args.train_sft),
+        ("--train-grpo", args.train_grpo),
+    ):
+        if action_val is not None:
+            if args.model is None:
+                parser.error(f"{name} requires --model")
+            if args.output is None:
+                parser.error(f"{name} requires --output")
     for flag, limit, source, language in (
         ("--wat-fuel", args.wat_fuel, args.run_wat, "wat"),
         ("--hex-max-insns", args.hex_max_insns, args.run_hex, "hex"),
@@ -383,6 +519,8 @@ def main(argv: list[str] | None = None) -> int:
             device_map=args.device_map,
             dtype="auto" if args.dtype is None else args.dtype,
             local_files_only=not args.allow_download,
+            lora_path=args.lora,
+            merge_adapter=not args.no_merge_lora,
         )
         results = run_matched_model(
             tasks,
@@ -444,6 +582,8 @@ def main(argv: list[str] | None = None) -> int:
             device_map=args.device_map,
             dtype="auto" if args.dtype is None else args.dtype,
             local_files_only=not args.allow_download,
+            lora_path=args.lora,
+            merge_adapter=not args.no_merge_lora,
         )
         records = collect_trajectories(
             tasks,
@@ -475,6 +615,92 @@ def main(argv: list[str] | None = None) -> int:
             ),
         }
         print(json.dumps(summary, allow_nan=False))
+        return 0
+    if args.train_sft is not None or args.train_grpo is not None:
+        import copy
+
+        from neural_compiler.eval import load_local_causal_lm, load_trajectories
+        from neural_compiler.train import (
+            GRPOConfig,
+            LoRAConfig,
+            TrainConfig,
+            run_grpo_training,
+            run_sft_training,
+        )
+
+        if args.output.exists() and args.output.is_dir():
+            raise ValueError(
+                f"--output must be a file path, not a directory: {args.output}"
+            )
+        if not args.output.parent.is_dir():
+            raise FileNotFoundError(
+                f"Output directory does not exist: {args.output.parent}"
+            )
+        lora_cfg = LoRAConfig(
+            rank=16 if args.lora_rank is None else args.lora_rank,
+            alpha=32.0 if args.lora_alpha is None else args.lora_alpha,
+            dropout=0.0 if args.lora_dropout is None else args.lora_dropout,
+        )
+        train_cfg = TrainConfig(
+            epochs=1 if args.epochs is None else args.epochs,
+            batch_size=4 if args.batch_size is None else args.batch_size,
+            grad_accum_steps=(
+                1 if args.grad_accum_steps is None else args.grad_accum_steps
+            ),
+            learning_rate=1e-4 if args.lr is None else args.lr,
+            weight_decay=0.0 if args.weight_decay is None else args.weight_decay,
+            max_grad_norm=(
+                1.0 if args.max_grad_norm is None else args.max_grad_norm
+            ),
+            seed=0 if args.seed is None else args.seed,
+            lora=lora_cfg,
+        )
+        grpo_cfg = (
+            GRPOConfig(
+                clip_eps=0.2 if args.clip_eps is None else args.clip_eps,
+                kl_beta=0.0 if args.kl_beta is None else args.kl_beta,
+            )
+            if args.train_grpo is not None
+            else None
+        )
+        source_path = args.train_sft if args.train_sft is not None else args.train_grpo
+        with source_path.open(encoding="utf-8") as source:
+            records = load_trajectories(source)
+        _, model = load_local_causal_lm(
+            args.model,
+            device_map=args.device_map,
+            dtype="auto" if args.dtype is None else args.dtype,
+            local_files_only=not args.allow_download,
+        )
+        if args.train_sft is not None:
+            train_summary = run_sft_training(
+                model,
+                records,
+                train_cfg,
+                init_lora_path=args.lora,
+                output_path=args.output,
+            )
+        else:
+            assert grpo_cfg is not None
+            ref_model = None
+            if grpo_cfg.kl_beta > 0.0:
+                ref_model = copy.deepcopy(model).eval()
+                if args.lora is not None:
+                    from neural_compiler.train.lora import load_lora_weights, merge_lora
+
+                    load_lora_weights(ref_model, args.lora, inject_if_needed=True)
+                    merge_lora(ref_model)
+                    ref_model.eval()
+            train_summary = run_grpo_training(
+                model,
+                records,
+                train_cfg,
+                grpo_cfg,
+                ref_model=ref_model,
+                init_lora_path=args.lora,
+                output_path=args.output,
+            )
+        print(json.dumps(asdict(train_summary), allow_nan=False))
         return 0
     if args.eval_report or args.serving_report:
         from neural_compiler.eval import (

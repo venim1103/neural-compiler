@@ -2875,3 +2875,25 @@ CLI entry point, verified on Python 3.10/3.12 Pytest & Ruff and zero-skip Linux
   `--require-tool-call`, and output-path preflight prior to model loading.
 
 [ci-train-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49049296272
+
+### 2026-12-13: bounded LoRA SFT/GRPO training loops and `--lora` CLI integration
+
+Completed the end-to-end offline P2/P3 training and adapter-evaluation loop,
+verified green across Python 3.10/3.12 Pytest & Ruff and zero-skip Linux
+`cgroup2` containment CI ([mcp-ci-test #49049943433][ci-loops-2026-12-13]):
+
+- **Training loops (`train/loops.py`, `train/__init__.py`):**
+  Added `TrainConfig`, `TrainStepMetrics`, `TrainSummary`, `run_sft_training`,
+  and `run_grpo_training` with deterministic epoch shuffling, complete
+  `case_id` group preservation for GRPO microbatches, gradient accumulation,
+  gradient-norm clipping, optional `ref_model` KL penalty, and safetensors
+  adapter persistence (returning models cleanly to `eval()` mode).
+- **Adapter loading & CLI (`eval/runner.py`, `cli.py`, `tests/test_training.py`):**
+  Extended `load_local_causal_lm` with `lora_path` and `merge_adapter=True`
+  for zero-overhead merged inference; exposed `--train-sft`, `--train-grpo`,
+  `--lora`, and `--no-merge-lora` in `cli.py` with strict flag guards and
+  output preflight. Verified SFT convergence, SFT-to-GRPO adapter chaining with
+  KL > 0, and exact merged vs. unmerged LoRA logit parity on the tiny CPU
+  hybrid model.
+
+[ci-loops-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49049943433

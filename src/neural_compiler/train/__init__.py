@@ -1,5 +1,13 @@
-"""P2/P3 training primitives: masked SFT, GRPO, and pure-PyTorch LoRA adapters."""
+"""P2/P3 training primitives: masked SFT, GRPO, pure-PyTorch LoRA, and training loops."""
 
+from .loops import (
+    TrainConfig,
+    TrainMode,
+    TrainStepMetrics,
+    TrainSummary,
+    run_grpo_training,
+    run_sft_training,
+)
 from .lora import (
     DEFAULT_LORA_TARGETS,
     LORA_METADATA_KEY,
@@ -30,6 +38,10 @@ __all__ = [
     "LoRAConfig",
     "LoRALinear",
     "SFTLossOutput",
+    "TrainConfig",
+    "TrainMode",
+    "TrainStepMetrics",
+    "TrainSummary",
     "compute_group_advantages",
     "count_trainable_parameters",
     "grpo_loss",
@@ -39,5 +51,7 @@ __all__ = [
     "lora_state_dict",
     "masked_sft_loss",
     "merge_lora",
+    "run_grpo_training",
+    "run_sft_training",
     "save_lora_weights",
 ]

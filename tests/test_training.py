@@ -14,13 +14,16 @@ from neural_compiler.cli import main
 from neural_compiler.eval import (
     CallRecord,
     TrajectoryRecord,
+    dump_trajectories,
     export_task_cohort,
+    load_local_causal_lm,
     load_trajectories,
 )
 from neural_compiler.train import (
     GRPOConfig,
     LoRAConfig,
     LoRALinear,
+    TrainConfig,
     compute_group_advantages,
     count_trainable_parameters,
     grpo_loss,
@@ -29,6 +32,8 @@ from neural_compiler.train import (
     lora_parameters,
     masked_sft_loss,
     merge_lora,
+    run_grpo_training,
+    run_sft_training,
     save_lora_weights,
 )
 
@@ -329,6 +334,256 @@ def test_cli_collect_trajectories_round_trip_and_guards(
             ["--collect-trajectories", str(tasks_file), "--model", "/m"],
             "--collect-trajectories requires --output",
         ),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+        assert exc.value.code == 2
+        assert expected in capsys.readouterr().err
+
+
+def test_run_sft_training_loop_converges_and_saves_adapter(hybrid_model, tmp_path: Path):
+    model = copy.deepcopy(hybrid_model).eval()
+    records = [
+        _make_record(
+            case_id="s1",
+            rollout_index=0,
+            token_ids=(5, 6, 7, 8, 9, 10),
+            loss_mask=(0, 0, 1, 1, 0, 1),
+            reward=1.0,
+        ),
+        _make_record(
+            case_id="s2",
+            rollout_index=0,
+            token_ids=(5, 6, 11, 12, 13, 14),
+            loss_mask=(0, 0, 1, 1, 0, 1),
+            reward=1.0,
+        ),
+    ]
+    out_adapter = tmp_path / "sft_lora.safetensors"
+    cfg = TrainConfig(
+        epochs=4,
+        batch_size=1,
+        grad_accum_steps=2,
+        learning_rate=5e-2,
+        max_grad_norm=1.0,
+        seed=7,
+        lora=LoRAConfig(rank=4, alpha=8.0),
+    )
+    summary = run_sft_training(model, records, cfg, output_path=out_adapter)
+    assert summary.mode == "sft"
+    assert summary.steps == 4
+    assert summary.total_active_tokens == 4 * 6
+    assert summary.final_loss < summary.initial_loss
+    assert out_adapter.is_file()
+    assert not model.training
+
+    # Reload into a fresh model and verify identical logits.
+    reloaded = copy.deepcopy(hybrid_model).eval()
+    loaded_cfg = load_lora_weights(reloaded, out_adapter, inject_if_needed=True)
+    assert loaded_cfg == cfg.lora
+    probe = torch.tensor([[5, 6, 7, 8]], dtype=torch.long)
+    with torch.no_grad():
+        assert torch.allclose(
+            model(input_ids=probe, use_cache=False).logits,
+            reloaded(input_ids=probe, use_cache=False).logits,
+            atol=1e-6,
+            rtol=1e-5,
+        )
+
+
+def test_run_grpo_training_preserves_groups_and_runs_kl(hybrid_model, tmp_path: Path):
+    model = copy.deepcopy(hybrid_model).eval()
+    ref_model = copy.deepcopy(hybrid_model).eval()
+
+    def build_on_policy(case_id: str, rollout: int, tids: tuple[int, ...], reward: float):
+        mask = (0, 0, 1, 1)
+        with torch.no_grad():
+            ids = torch.tensor([tids], dtype=torch.long)
+            lps = torch.log_softmax(
+                model(input_ids=ids[:, :-1], use_cache=False).logits[0].float(),
+                dim=-1,
+            )
+            gathered = lps.gather(-1, ids[0, 1:].unsqueeze(-1)).squeeze(-1).tolist()
+        token_lps = tuple(
+            gathered[i - 1] if i > 0 and mask[i] == 1 else None
+            for i in range(len(tids))
+        )
+        return _make_record(
+            case_id=case_id,
+            rollout_index=rollout,
+            token_ids=tids,
+            loss_mask=mask,
+            reward=reward,
+            token_logprobs=token_lps,
+        )
+
+    records = [
+        build_on_policy("g1", 0, (5, 6, 7, 8), 1.0),
+        build_on_policy("g1", 1, (5, 6, 9, 10), 0.0),
+        build_on_policy("g2", 0, (5, 6, 11, 12), 1.0),
+        build_on_policy("g2", 1, (5, 6, 13, 14), 0.0),
+    ]
+    out_adapter = tmp_path / "grpo_lora.safetensors"
+    # Even with batch_size=1, complete case_id groups (2 records each) stay intact.
+    train_cfg = TrainConfig(
+        epochs=2,
+        batch_size=1,
+        grad_accum_steps=1,
+        learning_rate=2e-2,
+        seed=3,
+        lora=LoRAConfig(rank=4, alpha=8.0),
+    )
+    grpo_cfg = GRPOConfig(clip_eps=0.2, kl_beta=0.05)
+    summary = run_grpo_training(
+        model,
+        records,
+        train_cfg,
+        grpo_cfg,
+        ref_model=ref_model,
+        output_path=out_adapter,
+    )
+    assert summary.mode == "grpo"
+    assert summary.steps == 4
+    assert out_adapter.is_file()
+    assert summary.history[0].mean_kl is not None
+    assert math.isclose(summary.history[0].mean_kl, 0.0, abs_tol=1e-5)
+    assert summary.history[-1].mean_kl is not None and summary.history[-1].mean_kl >= 0.0
+
+
+def test_load_local_causal_lm_with_lora_and_cli_training_round_trip(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.eval.runner as runner_mod
+
+    traj_path = tmp_path / "train.jsonl"
+    sft_out = tmp_path / "sft.safetensors"
+    grpo_out = tmp_path / "grpo.safetensors"
+
+    # Build 2 valid on-policy records for one case_id so both SFT and GRPO CLI work.
+    def make_on_policy(rollout: int, tids: tuple[int, ...], reward: float):
+        mask = (0, 0, 1, 1)
+        with torch.no_grad():
+            ids = torch.tensor([tids], dtype=torch.long)
+            lps = torch.log_softmax(
+                hybrid_model(input_ids=ids[:, :-1], use_cache=False).logits[0].float(),
+                dim=-1,
+            )
+            gathered = lps.gather(-1, ids[0, 1:].unsqueeze(-1)).squeeze(-1).tolist()
+        token_lps = tuple(
+            gathered[i - 1] if i > 0 and mask[i] == 1 else None
+            for i in range(len(tids))
+        )
+        return _make_record(
+            case_id="cli-case",
+            rollout_index=rollout,
+            token_ids=tids,
+            loss_mask=mask,
+            reward=reward,
+            token_logprobs=token_lps,
+        )
+
+    recs = [
+        make_on_policy(0, (5, 6, 7, 8), 1.0),
+        make_on_policy(1, (5, 6, 9, 10), 0.0),
+    ]
+    with traj_path.open("w", encoding="utf-8") as handle:
+        dump_trajectories(recs, handle)
+
+    monkeypatch.setattr(
+        eval_pkg,
+        "load_local_causal_lm",
+        lambda ref, **kw: (tokenizer, copy.deepcopy(hybrid_model).eval()),
+    )
+
+    rc_sft = main(
+        [
+            "--train-sft",
+            str(traj_path),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(sft_out),
+            "--epochs",
+            "2",
+            "--batch-size",
+            "2",
+            "--lr",
+            "0.05",
+            "--lora-rank",
+            "4",
+            "--lora-alpha",
+            "8",
+        ]
+    )
+    assert rc_sft == 0
+    sft_summary = json.loads(capsys.readouterr().out)
+    assert sft_summary["mode"] == "sft" and sft_summary["steps"] == 2
+    assert sft_out.is_file()
+
+    # Continue into GRPO initialized from the saved SFT LoRA adapter with KL > 0.
+    rc_grpo = main(
+        [
+            "--train-grpo",
+            str(traj_path),
+            "--model",
+            "/fake/qwen",
+            "--lora",
+            str(sft_out),
+            "--output",
+            str(grpo_out),
+            "--epochs",
+            "1",
+            "--batch-size",
+            "2",
+            "--lr",
+            "0.01",
+            "--clip-eps",
+            "0.2",
+            "--kl-beta",
+            "0.05",
+        ]
+    )
+    assert rc_grpo == 0
+    grpo_summary = json.loads(capsys.readouterr().out)
+    assert grpo_summary["mode"] == "grpo" and grpo_summary["steps"] == 1
+    assert grpo_out.is_file()
+
+    # Verify load_local_causal_lm loads and merges LoRA when lora_path is passed.
+    monkeypatch.setattr(
+        runner_mod.AutoTokenizer,
+        "from_pretrained",
+        staticmethod(lambda ref, **kw: tokenizer),
+    )
+    monkeypatch.setattr(
+        runner_mod.AutoModelForCausalLM,
+        "from_pretrained",
+        staticmethod(lambda ref, **kw: copy.deepcopy(hybrid_model).eval()),
+    )
+    _, merged_model = load_local_causal_lm(
+        "/fake/qwen", lora_path=sft_out, merge_adapter=True
+    )
+    _, unmerged_model = load_local_causal_lm(
+        "/fake/qwen", lora_path=sft_out, merge_adapter=False
+    )
+    assert not any(isinstance(m, LoRALinear) for m in merged_model.modules())
+    assert any(isinstance(m, LoRALinear) for m in unmerged_model.modules())
+    probe = torch.tensor([[5, 6, 7, 8]], dtype=torch.long)
+    with torch.no_grad():
+        assert torch.allclose(
+            merged_model(input_ids=probe, use_cache=False).logits,
+            unmerged_model(input_ids=probe, use_cache=False).logits,
+            atol=1e-5,
+            rtol=1e-4,
+        )
+
+    # CLI flag guards for training options.
+    for argv, expected in (
+        (["--epochs", "2"], "--epochs requires --train-sft or --train-grpo"),
+        (["--kl-beta", "0.1"], "--kl-beta requires --train-grpo"),
+        (["--no-merge-lora"], "--no-merge-lora requires --run-eval or --collect-trajectories"),
+        (["--train-sft", str(traj_path), "--output", str(sft_out)], "--train-sft requires --model"),
+        (["--train-grpo", str(traj_path), "--model", "/m"], "--train-grpo requires --output"),
     ):
         with pytest.raises(SystemExit) as exc:
             main(argv)

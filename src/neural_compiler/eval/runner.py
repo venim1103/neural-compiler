@@ -59,11 +59,15 @@ def load_local_causal_lm(
     device_map: str | None = None,
     dtype: str = "auto",
     local_files_only: bool = True,
+    lora_path: str | Path | None = None,
+    merge_adapter: bool = True,
 ) -> tuple[PreTrainedTokenizerBase, PreTrainedModel]:
     """Load a causal LM and tokenizer with `trust_remote_code=False`.
 
     Defaults to `local_files_only=True` so offline/CI environments never trigger
-    accidental network downloads unless callers explicitly opt in.
+    accidental network downloads unless callers explicitly opt in. When
+    `lora_path` is supplied, loads the safetensors LoRA adapter and optionally
+    merges it into the base linear layers for zero-overhead inference.
     """
     model_ref = str(model_path).strip()
     if not model_ref:
@@ -74,6 +78,8 @@ def load_local_causal_lm(
         )
     if type(local_files_only) is not bool:
         raise ValueError("local_files_only must be a boolean")
+    if type(merge_adapter) is not bool:
+        raise ValueError("merge_adapter must be a boolean")
     tokenizer = AutoTokenizer.from_pretrained(
         model_ref,
         local_files_only=local_files_only,
@@ -87,6 +93,13 @@ def load_local_causal_lm(
     if device_map is not None:
         load_kwargs["device_map"] = device_map
     model = AutoModelForCausalLM.from_pretrained(model_ref, **load_kwargs).eval()
+    if lora_path is not None:
+        from neural_compiler.train.lora import load_lora_weights, merge_lora
+
+        load_lora_weights(model, lora_path, inject_if_needed=True)
+        if merge_adapter:
+            merge_lora(model)
+        model.eval()
     return tokenizer, model
 
 
