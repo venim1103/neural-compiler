@@ -378,12 +378,14 @@ PY
         printf 'powmod(2, 10, 1000)\n' > "${PROBE_DIR}/probe.dsl"
 
         if ! "$PYTHON_BIN" -m neural_compiler.cli --run-python "${PROBE_DIR}/probe.py" > "${LOG_DIR}/preflight_python.json"; then
-            printf 'Error: jailed Python probe failed. Inspect %s\n' "${LOG_DIR}/preflight_python.json" >&2
+            printf 'Error: jailed Python probe failed. Output from %s:\n' "${LOG_DIR}/preflight_python.json" >&2
+            cat "${LOG_DIR}/preflight_python.json" >&2 || true
             printf 'Hint: on Ubuntu 24.04/Colab, verify bubblewrap user namespaces (AppArmor bwrap profile).\n' >&2
             exit 1
         fi
         if ! "$PYTHON_BIN" -m neural_compiler.cli --run-dsl "${PROBE_DIR}/probe.dsl" > "${LOG_DIR}/preflight_dsl.json"; then
-            printf 'Error: jailed R1 DSL (Wasmtime) probe failed. Inspect %s\n' "${LOG_DIR}/preflight_dsl.json" >&2
+            printf 'Error: jailed R1 DSL (Wasmtime) probe failed. Output from %s:\n' "${LOG_DIR}/preflight_dsl.json" >&2
+            cat "${LOG_DIR}/preflight_dsl.json" >&2 || true
             printf 'Hint: install wasmtime (pip install wasmtime) or run with --setup-colab.\n' >&2
             exit 1
         fi
