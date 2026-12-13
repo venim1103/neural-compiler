@@ -618,6 +618,13 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
             assert cell.get("outputs") == []
             assert cell.get("execution_count") is None
             ast.parse(source, filename=f"{nb_path.name}#{cell.get('id', '?')}")
+            for line in source.splitlines():
+                if '#@param {type:"string"}' in line:
+                    stmt = ast.parse(line).body[0]
+                    assert isinstance(stmt, ast.Assign)
+                    assert isinstance(stmt.value, ast.Constant) and isinstance(
+                        stmt.value.value, str
+                    ), f"Colab string param must be a plain string literal: {line}"
             code_sources.append(source)
 
     combined = "\n".join(code_sources)
