@@ -564,3 +564,108 @@ def test_cli_prompt_mode_flag_guard_and_forwarding(
     assert rc == 0
     assert seen_modes == ["compiler"]
 
+
+def test_cli_length_penalty_flag_guard_validation_and_forwarding(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.train as train_pkg
+    from neural_compiler.train import OnlineGRPOSummary
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--length-penalty", "0.001"])
+    assert exc.value.code == 2
+    assert "--length-penalty requires" in capsys.readouterr().err
+
+    tasks_file = tmp_path / "tasks.json"
+    export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=1)
+
+    # Negative --length-penalty must fail before loading the model.
+    def forbid_load(*args, **kwargs):
+        raise AssertionError("Model must not load for invalid --length-penalty")
+
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", forbid_load)
+    with pytest.raises(ValueError, match="length_penalty_per_token"):
+        main(
+            [
+                "--collect-trajectories",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(tmp_path / "traj.jsonl"),
+                "--length-penalty",
+                "-0.01",
+            ]
+        )
+
+    fake_loader = lambda ref, **kw: (tokenizer, hybrid_model)  # noqa: E731
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", fake_loader)
+
+    seen_collect: list[float] = []
+
+    def spy_collect(*args, **kwargs):
+        seen_collect.append(kwargs["reward_config"].length_penalty_per_token)
+        return ()
+
+    monkeypatch.setattr(eval_pkg, "collect_trajectories", spy_collect)
+    rc_collect = main(
+        [
+            "--collect-trajectories",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(tmp_path / "traj.jsonl"),
+            "--length-penalty",
+            "0.0005",
+        ]
+    )
+    assert rc_collect == 0
+    assert seen_collect == [0.0005]
+    capsys.readouterr()
+
+    seen_grpo: list[tuple[float, tuple[str, ...], str]] = []
+
+    def spy_online_grpo(tasks, tok, model, config, **kwargs):
+        seen_grpo.append(
+            (
+                config.reward.length_penalty_per_token,
+                tuple(kwargs["allowed_languages"]),
+                config.path,
+            )
+        )
+        return OnlineGRPOSummary(
+            iterations=1,
+            total_rollouts=0,
+            total_steps=0,
+            total_active_tokens=0,
+            trainable_params=0,
+            total_params=0,
+            initial_mean_reward=0.0,
+            final_mean_reward=0.0,
+            lora_modules=(),
+            history=(),
+        )
+
+    monkeypatch.setattr(train_pkg, "run_online_grpo", spy_online_grpo)
+    rc_grpo = main(
+        [
+            "--train-online-grpo",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(tmp_path / "grpo.safetensors"),
+            "--languages",
+            "c",
+            "--path",
+            "current_best",
+            "--length-penalty",
+            "0.0005",
+        ]
+    )
+    assert rc_grpo == 0
+    assert seen_grpo == [(0.0005, ("c",), "current_best")]
+
+

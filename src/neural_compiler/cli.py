@@ -201,6 +201,12 @@ def main(argv: list[str] | None = None) -> int:
         help="System prompt style for --run-eval, --collect-trajectories, or --train-online-grpo (default: neutral)",
     )
     parser.add_argument(
+        "--length-penalty",
+        type=float,
+        default=None,
+        help="Per-generated-token reward penalty for --collect-trajectories or --train-online-grpo (default: 0.0)",
+    )
+    parser.add_argument(
         "--sft-only",
         action="store_true",
         help="Filter saved rollouts with filter_sft_trajectories in --collect-trajectories",
@@ -490,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--top-p", args.top_p),
         ("--top-k", args.top_k),
         ("--path", args.path),
+        ("--length-penalty", args.length_penalty),
     ):
         if value is not None and not rollout_action:
             parser.error(
@@ -658,6 +665,7 @@ def main(argv: list[str] | None = None) -> int:
         from neural_compiler.bridge import BridgePolicy, SamplingConfig
         from neural_compiler.eval import (
             Budgets,
+            RewardConfig,
             collect_trajectories,
             dump_trajectories,
             filter_sft_trajectories,
@@ -680,6 +688,11 @@ def main(argv: list[str] | None = None) -> int:
             top_p=1.0 if args.top_p is None else args.top_p,
             top_k=args.top_k,
             seed=args.seed,
+        )
+        reward_cfg = RewardConfig(
+            length_penalty_per_token=(
+                0.0 if args.length_penalty is None else args.length_penalty
+            )
         )
         from neural_compiler.bridge.protocol import _validate_allowed_languages
 
@@ -725,6 +738,7 @@ def main(argv: list[str] | None = None) -> int:
             budgets=budgets,
             policy=policy,
             allowed_languages=allowed_langs,
+            reward_config=reward_cfg,
             logit_processor=constraint,
             prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
         )
@@ -826,7 +840,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.train_online_grpo is not None:
         from neural_compiler.bridge import BridgePolicy, SamplingConfig
-        from neural_compiler.eval import Budgets, load_local_causal_lm, load_tasks
+        from neural_compiler.eval import (
+            Budgets,
+            RewardConfig,
+            load_local_causal_lm,
+            load_tasks,
+        )
         from neural_compiler.train import (
             GRPOConfig,
             LoRAConfig,
@@ -891,6 +910,11 @@ def main(argv: list[str] | None = None) -> int:
             clip_eps=0.2 if args.clip_eps is None else args.clip_eps,
             kl_beta=0.0 if args.kl_beta is None else args.kl_beta,
         )
+        reward_cfg = RewardConfig(
+            length_penalty_per_token=(
+                0.0 if args.length_penalty is None else args.length_penalty
+            )
+        )
         online_cfg = OnlineGRPOConfig(
             iterations=1 if args.iterations is None else args.iterations,
             tasks_per_iter=args.tasks_per_iter,
@@ -898,6 +922,7 @@ def main(argv: list[str] | None = None) -> int:
             path="python_tool" if args.path is None else args.path,
             sampling=sampling,
             budgets=budgets,
+            reward=reward_cfg,
             train=train_cfg,
             grpo=grpo_cfg,
             prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,

@@ -596,6 +596,49 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert compiler_dry.returncode == 0, compiler_dry.stderr
     assert "--prompt-mode compiler" in compiler_dry.stdout
 
+    bad_grpo_lang = subprocess.run(
+        [bash, str(script), "--dry-run", "--grpo-languages", "rust"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert bad_grpo_lang.returncode == 2
+    assert "unsupported language" in bad_grpo_lang.stderr
+
+    bad_penalty = subprocess.run(
+        [bash, str(script), "--dry-run", "--length-penalty", "-0.01"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert bad_penalty.returncode == 2
+    assert "unsupported --length-penalty" in bad_penalty.stderr
+
+    grpo_custom_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--grpo-languages",
+            "c",
+            "--length-penalty",
+            "0.0005",
+            "--stages",
+            "collect,grpo",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert grpo_custom_dry.returncode == 0, grpo_custom_dry.stderr
+    assert "--languages c" in grpo_custom_dry.stdout
+    assert "--path current_best" in grpo_custom_dry.stdout
+    assert "--compiler tcc" in grpo_custom_dry.stdout
+    assert "--length-penalty 0.0005" in grpo_custom_dry.stdout
+
     # 4. Real offline execution of the `cohorts` stage exports disjoint schema-v1 JSON.
     cohort_dir = tmp_path / "cohort_run"
     cohort_proc = subprocess.run(
@@ -666,6 +709,10 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         "get_device_capability",
         "PROMPT_MODE",
         "--prompt-mode",
+        "GRPO_LANGUAGES",
+        "--grpo-languages",
+        "LENGTH_PENALTY",
+        "--length-penalty",
         "--no-gradient-checkpointing",
         "scripts/run_qwen35_pipeline.sh",
         "scripts/benchmark_tiers.py",
