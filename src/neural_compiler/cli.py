@@ -268,7 +268,28 @@ def main(argv: list[str] | None = None) -> int:
         "--kl-beta",
         type=float,
         default=None,
-        help="GRPO reference KL penalty weight for --train-grpo (default: 0.0)",
+        help="GRPO reference KL penalty weight for --train-grpo or --train-online-grpo (default: 0.0)",
+    )
+    parser.add_argument(
+        "--iterations",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Outer rollout-and-update iterations for --train-online-grpo (default: 1)",
+    )
+    parser.add_argument(
+        "--tasks-per-iter",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Tasks sampled per iteration for --train-online-grpo (default: all tasks)",
+    )
+    parser.add_argument(
+        "--rollout-log",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Optional JSONL path to save collected rollouts during --train-online-grpo",
     )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--version", action="store_true", help="Print package version")
@@ -350,14 +371,23 @@ def main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="Run offline masked-GRPO LoRA training from a trajectory JSONL file",
     )
+    action.add_argument(
+        "--train-online-grpo",
+        type=Path,
+        metavar="FILE",
+        help="Run iterative online GRPO (`rollout -> score -> update`) on a schema-v1 tasks file",
+    )
     args = parser.parse_args(argv)
     model_action = bool(
         args.run_eval
         or args.collect_trajectories
         or args.train_sft
         or args.train_grpo
+        or args.train_online_grpo
     )
-    train_action = bool(args.train_sft or args.train_grpo)
+    train_action = bool(args.train_sft or args.train_grpo or args.train_online_grpo)
+    rollout_action = bool(args.collect_trajectories or args.train_online_grpo)
+    grpo_action = bool(args.train_grpo or args.train_online_grpo)
     if args.eval_tasks is not None and not (args.eval_report or args.serving_report):
         parser.error("--eval-tasks requires --eval-report or --serving-report")
     if args.check_serving_logits and args.serving_report is None:
@@ -372,10 +402,10 @@ def main(argv: list[str] | None = None) -> int:
         if value is not None and args.export_tasks is None:
             parser.error(f"{flag} requires --export-tasks")
     if args.seed is not None and not (
-        args.export_tasks or args.collect_trajectories or train_action
+        args.export_tasks or rollout_action or train_action
     ):
         parser.error(
-            "--seed requires --export-tasks, --collect-trajectories, --train-sft, or --train-grpo"
+            "--seed requires --export-tasks, --collect-trajectories, --train-sft, --train-grpo, or --train-online-grpo"
         )
     for flag, value in (
         ("--model", args.model),
@@ -386,11 +416,11 @@ def main(argv: list[str] | None = None) -> int:
     ):
         if value is not None and not model_action:
             parser.error(
-                f"{flag} requires --run-eval, --collect-trajectories, --train-sft, or --train-grpo"
+                f"{flag} requires --run-eval, --collect-trajectories, --train-sft, --train-grpo, or --train-online-grpo"
             )
     if args.allow_download and not model_action:
         parser.error(
-            "--allow-download requires --run-eval, --collect-trajectories, --train-sft, or --train-grpo"
+            "--allow-download requires --run-eval, --collect-trajectories, --train-sft, --train-grpo, or --train-online-grpo"
         )
     if args.no_merge_lora and not (args.run_eval or args.collect_trajectories):
         parser.error("--no-merge-lora requires --run-eval or --collect-trajectories")
@@ -399,8 +429,10 @@ def main(argv: list[str] | None = None) -> int:
         ("--max-calls", args.max_calls),
         ("--wall-seconds", args.wall_seconds),
     ):
-        if value is not None and not (args.run_eval or args.collect_trajectories):
-            parser.error(f"{flag} requires --run-eval or --collect-trajectories")
+        if value is not None and not (args.run_eval or rollout_action):
+            parser.error(
+                f"{flag} requires --run-eval, --collect-trajectories, or --train-online-grpo"
+            )
     if args.current_best_lang is not None and args.run_eval is None:
         parser.error("--current-best-lang requires --run-eval")
     for flag, value in (
@@ -410,8 +442,10 @@ def main(argv: list[str] | None = None) -> int:
         ("--top-k", args.top_k),
         ("--path", args.path),
     ):
-        if value is not None and args.collect_trajectories is None:
-            parser.error(f"{flag} requires --collect-trajectories")
+        if value is not None and not rollout_action:
+            parser.error(
+                f"{flag} requires --collect-trajectories or --train-online-grpo"
+            )
     if args.sft_only and args.collect_trajectories is None:
         parser.error("--sft-only requires --collect-trajectories")
     if args.require_tool_call and not args.sft_only:
@@ -428,18 +462,28 @@ def main(argv: list[str] | None = None) -> int:
         ("--lora-dropout", args.lora_dropout),
     ):
         if value is not None and not train_action:
-            parser.error(f"{flag} requires --train-sft or --train-grpo")
+            parser.error(
+                f"{flag} requires --train-sft or --train-grpo (or --train-online-grpo)"
+            )
     for flag, value in (
         ("--clip-eps", args.clip_eps),
         ("--kl-beta", args.kl_beta),
     ):
-        if value is not None and args.train_grpo is None:
-            parser.error(f"{flag} requires --train-grpo")
+        if value is not None and not grpo_action:
+            parser.error(f"{flag} requires --train-grpo or --train-online-grpo")
+    for flag, value in (
+        ("--iterations", args.iterations),
+        ("--tasks-per-iter", args.tasks_per_iter),
+        ("--rollout-log", args.rollout_log),
+    ):
+        if value is not None and args.train_online_grpo is None:
+            parser.error(f"{flag} requires --train-online-grpo")
     for name, action_val in (
         ("--run-eval", args.run_eval),
         ("--collect-trajectories", args.collect_trajectories),
         ("--train-sft", args.train_sft),
         ("--train-grpo", args.train_grpo),
+        ("--train-online-grpo", args.train_online_grpo),
     ):
         if action_val is not None:
             if args.model is None:
@@ -701,6 +745,114 @@ def main(argv: list[str] | None = None) -> int:
                 output_path=args.output,
             )
         print(json.dumps(asdict(train_summary), allow_nan=False))
+        return 0
+    if args.train_online_grpo is not None:
+        import copy
+
+        from neural_compiler.bridge import BridgePolicy, SamplingConfig
+        from neural_compiler.eval import Budgets, load_local_causal_lm, load_tasks
+        from neural_compiler.train import (
+            GRPOConfig,
+            LoRAConfig,
+            OnlineGRPOConfig,
+            TrainConfig,
+            run_online_grpo,
+        )
+
+        for dest, label in (
+            (args.output, "--output"),
+            (args.rollout_log, "--rollout-log"),
+        ):
+            if dest is None:
+                continue
+            if dest.exists() and dest.is_dir():
+                raise ValueError(
+                    f"{label} must be a file path, not a directory: {dest}"
+                )
+            if not dest.parent.is_dir():
+                raise FileNotFoundError(
+                    f"Output directory does not exist: {dest.parent}"
+                )
+
+        budget_kwargs = {"execution_seconds": args.timeout}
+        if args.max_generated_tokens is not None:
+            budget_kwargs["generated_tokens"] = args.max_generated_tokens
+            budget_kwargs["turn_tokens"] = args.max_generated_tokens
+        if args.max_calls is not None:
+            budget_kwargs["calls"] = args.max_calls
+        if args.wall_seconds is not None:
+            budget_kwargs["wall_seconds"] = args.wall_seconds
+        budgets = Budgets(**budget_kwargs)  # type: ignore[arg-type]
+        policy = BridgePolicy(timeout=args.timeout, c_compiler=args.compiler)
+        seed = 0 if args.seed is None else args.seed
+        sampling = SamplingConfig(
+            temperature=0.7 if args.temperature is None else args.temperature,
+            top_p=0.95 if args.top_p is None else args.top_p,
+            top_k=args.top_k,
+            seed=seed,
+        )
+        lora_cfg = LoRAConfig(
+            rank=16 if args.lora_rank is None else args.lora_rank,
+            alpha=32.0 if args.lora_alpha is None else args.lora_alpha,
+            dropout=0.0 if args.lora_dropout is None else args.lora_dropout,
+        )
+        train_cfg = TrainConfig(
+            epochs=1 if args.epochs is None else args.epochs,
+            batch_size=4 if args.batch_size is None else args.batch_size,
+            grad_accum_steps=(
+                1 if args.grad_accum_steps is None else args.grad_accum_steps
+            ),
+            learning_rate=1e-4 if args.lr is None else args.lr,
+            weight_decay=0.0 if args.weight_decay is None else args.weight_decay,
+            max_grad_norm=(
+                1.0 if args.max_grad_norm is None else args.max_grad_norm
+            ),
+            seed=seed,
+            lora=lora_cfg,
+        )
+        grpo_cfg = GRPOConfig(
+            clip_eps=0.2 if args.clip_eps is None else args.clip_eps,
+            kl_beta=0.0 if args.kl_beta is None else args.kl_beta,
+        )
+        online_cfg = OnlineGRPOConfig(
+            iterations=1 if args.iterations is None else args.iterations,
+            tasks_per_iter=args.tasks_per_iter,
+            num_rollouts=4 if args.num_rollouts is None else args.num_rollouts,
+            path="python_tool" if args.path is None else args.path,
+            sampling=sampling,
+            budgets=budgets,
+            train=train_cfg,
+            grpo=grpo_cfg,
+        )
+        with args.train_online_grpo.open(encoding="utf-8") as source:
+            tasks = load_tasks(source)
+        tokenizer, model = load_local_causal_lm(
+            args.model,
+            device_map=args.device_map,
+            dtype="auto" if args.dtype is None else args.dtype,
+            local_files_only=not args.allow_download,
+        )
+        ref_model = None
+        if grpo_cfg.kl_beta > 0.0:
+            ref_model = copy.deepcopy(model).eval()
+            if args.lora is not None:
+                from neural_compiler.train.lora import load_lora_weights, merge_lora
+
+                load_lora_weights(ref_model, args.lora, inject_if_needed=True)
+                merge_lora(ref_model)
+                ref_model.eval()
+        online_summary = run_online_grpo(
+            tasks,
+            tokenizer,
+            model,
+            online_cfg,
+            policy=policy,
+            ref_model=ref_model,
+            init_lora_path=args.lora,
+            output_path=args.output,
+            rollout_log_path=args.rollout_log,
+        )
+        print(json.dumps(asdict(online_summary), allow_nan=False))
         return 0
     if args.eval_report or args.serving_report:
         from neural_compiler.eval import (

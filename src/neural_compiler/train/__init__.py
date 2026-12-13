@@ -29,6 +29,12 @@ from .objectives import (
     grpo_loss,
     masked_sft_loss,
 )
+from .online import (
+    OnlineGRPOConfig,
+    OnlineGRPOIterationMetrics,
+    OnlineGRPOSummary,
+    run_online_grpo,
+)
 
 __all__ = [
     "DEFAULT_LORA_TARGETS",
@@ -37,6 +43,9 @@ __all__ = [
     "LORA_METADATA_KEY",
     "LoRAConfig",
     "LoRALinear",
+    "OnlineGRPOConfig",
+    "OnlineGRPOIterationMetrics",
+    "OnlineGRPOSummary",
     "SFTLossOutput",
     "TrainConfig",
     "TrainMode",
@@ -52,6 +61,7 @@ __all__ = [
     "masked_sft_loss",
     "merge_lora",
     "run_grpo_training",
+    "run_online_grpo",
     "run_sft_training",
     "save_lora_weights",
 ]

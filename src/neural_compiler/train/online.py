@@ -1,0 +1,321 @@
+"""Iterative online GRPO driver (`rollout -> score -> masked update`) for P3."""
+
+from __future__ import annotations
+
+import random
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import torch
+from transformers import PreTrainedModel, PreTrainedTokenizerBase
+
+from neural_compiler.bridge.execution import ExecutionResult
+from neural_compiler.bridge.native import BridgePolicy, Language
+from neural_compiler.bridge.protocol import _validate_allowed_languages
+from neural_compiler.bridge.session import SamplingConfig
+from neural_compiler.eval.harness import (
+    Budgets,
+    Executor,
+    Path as EvalPath,
+    Task,
+    _PATHS,
+)
+from neural_compiler.eval.trajectories import (
+    RewardConfig,
+    TrajectoryRecord,
+    collect_trajectories,
+    dump_trajectories,
+)
+
+from .loops import (
+    TrainConfig,
+    _group_batches,
+    _preflight_output,
+    _prepare_trainable_model,
+    _step_optimizer,
+)
+from .lora import count_trainable_parameters, save_lora_weights
+from .objectives import GRPOConfig, grpo_loss
+
+
+@dataclass(frozen=True)
+class OnlineGRPOConfig:
+    """Configuration for bounded iterative online GRPO rollouts and updates."""
+
+    iterations: int = 1
+    tasks_per_iter: int | None = None
+    num_rollouts: int = 4
+    path: EvalPath = "python_tool"
+    sampling: SamplingConfig = SamplingConfig(temperature=0.7, top_p=0.95, seed=0)
+    budgets: Budgets = Budgets()
+    reward: RewardConfig = RewardConfig()
+    train: TrainConfig = TrainConfig()
+    grpo: GRPOConfig = GRPOConfig()
+
+    def __post_init__(self) -> None:
+        if type(self.iterations) is not int or self.iterations <= 0:
+            raise ValueError("iterations must be a positive integer")
+        if self.tasks_per_iter is not None and (
+            type(self.tasks_per_iter) is not int or self.tasks_per_iter <= 0
+        ):
+            raise ValueError("tasks_per_iter must be a positive integer or None")
+        if type(self.num_rollouts) is not int or self.num_rollouts <= 0:
+            raise ValueError("num_rollouts must be a positive integer")
+        if self.path not in _PATHS:
+            raise ValueError(f"Unknown evaluation path: {self.path}")
+        if not isinstance(self.sampling, SamplingConfig):
+            raise TypeError("sampling must be a SamplingConfig instance")
+        if not isinstance(self.budgets, Budgets):
+            raise TypeError("budgets must be a Budgets instance")
+        if not isinstance(self.reward, RewardConfig):
+            raise TypeError("reward must be a RewardConfig instance")
+        if not isinstance(self.train, TrainConfig):
+            raise TypeError("train must be a TrainConfig instance")
+        if not isinstance(self.grpo, GRPOConfig):
+            raise TypeError("grpo must be a GRPOConfig instance")
+
+
+@dataclass(frozen=True)
+class OnlineGRPOIterationMetrics:
+    """Per-iteration rollout and policy-update summary."""
+
+    iteration: int
+    tasks: int
+    rollouts: int
+    correct: int
+    mean_reward: float
+    steps: int
+    active_tokens: int
+    mean_loss: float | None
+    mean_kl: float | None
+    skipped_update: bool
+
+
+@dataclass(frozen=True)
+class OnlineGRPOSummary:
+    """Bounded summary returned after an online iterative GRPO run."""
+
+    iterations: int
+    total_rollouts: int
+    total_steps: int
+    total_active_tokens: int
+    trainable_params: int
+    total_params: int
+    initial_mean_reward: float
+    final_mean_reward: float
+    lora_modules: tuple[str, ...]
+    history: tuple[OnlineGRPOIterationMetrics, ...]
+    output_path: str | None = None
+    rollout_log_path: str | None = None
+
+
+def _select_iteration_tasks(
+    tasks: Sequence[Task],
+    tasks_per_iter: int | None,
+    iteration: int,
+    seed: int,
+) -> tuple[Task, ...]:
+    if tasks_per_iter is None or tasks_per_iter >= len(tasks):
+        return tuple(tasks)
+    rng = random.Random(seed + iteration * 1009)
+    indices = list(range(len(tasks)))
+    rng.shuffle(indices)
+    return tuple(tasks[idx] for idx in indices[:tasks_per_iter])
+
+
+def run_online_grpo(
+    tasks: Sequence[Task],
+    tokenizer: PreTrainedTokenizerBase,
+    model: PreTrainedModel,
+    config: OnlineGRPOConfig = OnlineGRPOConfig(),
+    *,
+    policy: BridgePolicy = BridgePolicy(),
+    allowed_languages: Sequence[Language] = ("python",),
+    executor: Executor | None = None,
+    language_executor: Callable[[Language, str, float], ExecutionResult] | None = None,
+    tool_description: str | None = None,
+    ref_model: PreTrainedModel | None = None,
+    init_lora_path: Path | str | None = None,
+    output_path: Path | str | None = None,
+    rollout_log_path: Path | str | None = None,
+    synchronize: Callable[[], None] | None = None,
+) -> OnlineGRPOSummary:
+    """Run bounded online GRPO: collect live rollouts, score via bridge, update LoRA."""
+    if not tasks:
+        raise ValueError("run_online_grpo requires at least one task")
+    if not isinstance(config, OnlineGRPOConfig):
+        raise TypeError("config must be an OnlineGRPOConfig instance")
+    if not isinstance(policy, BridgePolicy):
+        raise TypeError("policy must be a BridgePolicy instance")
+    if config.grpo.kl_beta > 0.0 and ref_model is None:
+        raise ValueError("kl_beta > 0 requires a reference model (`ref_model`)")
+    languages = _validate_allowed_languages(allowed_languages)
+
+    adapter_dest = _preflight_output(output_path)
+    log_dest = _preflight_output(rollout_log_path)
+
+    params, active_lora_cfg, lora_names = _prepare_trainable_model(
+        model,
+        config.train,
+        init_lora_path=init_lora_path,
+        require_lora=adapter_dest is not None,
+    )
+    trainable, total = count_trainable_parameters(model)
+    optimizer = torch.optim.AdamW(
+        params,
+        lr=config.train.learning_rate,
+        weight_decay=config.train.weight_decay,
+    )
+
+    history: list[OnlineGRPOIterationMetrics] = []
+    all_rollouts: list[TrajectoryRecord] = []
+    total_rollouts = 0
+    total_steps = 0
+    total_active_tokens = 0
+
+    try:
+        if ref_model is not None:
+            ref_model.eval()
+        for iteration in range(config.iterations):
+            iter_tasks = _select_iteration_tasks(
+                tasks, config.tasks_per_iter, iteration, config.train.seed
+            )
+            iter_sampling = (
+                config.sampling
+                if config.sampling.seed is None
+                else replace(
+                    config.sampling,
+                    seed=config.sampling.seed + iteration * 1_000_000,
+                )
+            )
+
+            model.eval()
+            records = collect_trajectories(
+                iter_tasks,
+                tokenizer,
+                model,
+                path=config.path,
+                num_rollouts=config.num_rollouts,
+                sampling=iter_sampling,
+                budgets=config.budgets,
+                policy=policy,
+                allowed_languages=languages,
+                executor=executor,
+                language_executor=language_executor,
+                tool_description=tool_description,
+                record_logprobs=True,
+                reward_config=config.reward,
+                synchronize=synchronize,
+            )
+            if log_dest is not None:
+                all_rollouts.extend(records)
+
+            total_rollouts += len(records)
+            correct_count = sum(1 for r in records if r.outcome == "correct")
+            mean_reward = (
+                sum(r.reward for r in records) / len(records) if records else 0.0
+            )
+            trainable_records = [
+                r
+                for r in records
+                if len(r.token_ids) >= 2 and sum(r.loss_mask[1:]) > 0
+            ]
+
+            iter_steps = 0
+            iter_tokens = 0
+            loss_sum = 0.0
+            kl_sum = 0.0
+            skipped_update = not trainable_records
+
+            if trainable_records:
+                model.train()
+                optimizer.zero_grad(set_to_none=True)
+                for epoch in range(config.train.epochs):
+                    rng = random.Random(
+                        config.train.seed + iteration * 100 + epoch
+                    )
+                    microbatches = _group_batches(
+                        trainable_records, config.train.batch_size, rng
+                    )
+                    for start in range(
+                        0, len(microbatches), config.train.grad_accum_steps
+                    ):
+                        chunk = microbatches[
+                            start : start + config.train.grad_accum_steps
+                        ]
+                        divisor = float(len(chunk))
+                        chunk_loss = 0.0
+                        chunk_kl = 0.0
+                        chunk_tokens = 0
+                        for microbatch in chunk:
+                            out = grpo_loss(
+                                model,
+                                microbatch,
+                                config.grpo,
+                                ref_model=ref_model,
+                            )
+                            (out.loss / divisor).backward()
+                            chunk_loss += float(out.loss.detach().item()) / divisor
+                            chunk_kl += out.mean_kl / divisor
+                            chunk_tokens += out.active_tokens
+                        _step_optimizer(
+                            optimizer, params, config.train.max_grad_norm
+                        )
+                        iter_steps += 1
+                        iter_tokens += chunk_tokens
+                        loss_sum += chunk_loss
+                        kl_sum += chunk_kl
+
+            total_steps += iter_steps
+            total_active_tokens += iter_tokens
+            history.append(
+                OnlineGRPOIterationMetrics(
+                    iteration=iteration + 1,
+                    tasks=len(iter_tasks),
+                    rollouts=len(records),
+                    correct=correct_count,
+                    mean_reward=mean_reward,
+                    steps=iter_steps,
+                    active_tokens=iter_tokens,
+                    mean_loss=None if iter_steps == 0 else loss_sum / iter_steps,
+                    mean_kl=None if iter_steps == 0 else kl_sum / iter_steps,
+                    skipped_update=skipped_update,
+                )
+            )
+    finally:
+        model.eval()
+
+    saved_adapter: str | None = None
+    if adapter_dest is not None and active_lora_cfg is not None:
+        save_lora_weights(model, adapter_dest, active_lora_cfg)
+        saved_adapter = str(adapter_dest)
+
+    saved_log: str | None = None
+    if log_dest is not None:
+        with log_dest.open("w", encoding="utf-8") as handle:
+            dump_trajectories(all_rollouts, handle)
+        saved_log = str(log_dest)
+
+    return OnlineGRPOSummary(
+        iterations=config.iterations,
+        total_rollouts=total_rollouts,
+        total_steps=total_steps,
+        total_active_tokens=total_active_tokens,
+        trainable_params=trainable,
+        total_params=total,
+        initial_mean_reward=history[0].mean_reward,
+        final_mean_reward=history[-1].mean_reward,
+        lora_modules=lora_names,
+        history=tuple(history),
+        output_path=saved_adapter,
+        rollout_log_path=saved_log,
+    )
+
+
+__all__ = [
+    "OnlineGRPOConfig",
+    "OnlineGRPOIterationMetrics",
+    "OnlineGRPOSummary",
+    "run_online_grpo",
+]

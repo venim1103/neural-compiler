@@ -233,3 +233,45 @@ The native experiment allows up to five serial calls, including error-repair tur
 execution status, result-token/prefill costs, prompt prefill, and end-to-end inference time.
 Malformed calls and exhausted call budgets are explicit failures. Model loading happens only
 when the script is run; importing it or requesting `--help` does not load/download weights.
+
+### GPU / Colab P2–P3 End-to-End CLI Pipeline
+
+Once a local `Qwen/Qwen3.5-4B` checkpoint is cached (or with `--allow-download` on an authorized GPU/Colab host), the full cohort-export, baseline-evaluation, SFT cold-start, online GRPO, and adapter-evaluation loop runs via the CLI:
+
+```bash
+mkdir -p .runs
+
+# 1. Export disjoint development and held-out task cohorts (schema v1)
+neural-compiler --export-tasks .runs/dev_tasks.json --families core --per-family 20 --seed 0
+neural-compiler --export-tasks .runs/eval_tasks.json --families held_out --per-family 20 --seed 1 \
+  --check-overlap .runs/dev_tasks.json
+
+# 2. Baseline matched evaluation (no_tool vs python_tool vs current_best)
+neural-compiler --run-eval .runs/eval_tasks.json \
+  --model Qwen/Qwen3.5-4B --dtype bfloat16 --device-map cuda \
+  --output .runs/baseline_cases.json
+
+# 3. Collect verified SFT trajectories on the dev cohort
+neural-compiler --collect-trajectories .runs/dev_tasks.json \
+  --model Qwen/Qwen3.5-4B --dtype bfloat16 --device-map cuda \
+  --num-rollouts 4 --temperature 0.7 --top-p 0.95 --seed 42 \
+  --sft-only --require-tool-call --output .runs/sft_trajectories.jsonl
+
+# 4. Masked LoRA SFT cold start (loss_mask == 0 on prompt & <tool_response>)
+neural-compiler --train-sft .runs/sft_trajectories.jsonl \
+  --model Qwen/Qwen3.5-4B --dtype bfloat16 --device-map cuda \
+  --epochs 2 --batch-size 4 --grad-accum-steps 4 --lr 1e-4 \
+  --output .runs/sft_lora.safetensors
+
+# 5. Iterative online GRPO (rollout -> jailed execution reward -> clipped LoRA update)
+neural-compiler --train-online-grpo .runs/dev_tasks.json \
+  --model Qwen/Qwen3.5-4B --dtype bfloat16 --device-map cuda \
+  --lora .runs/sft_lora.safetensors --iterations 5 --tasks-per-iter 8 \
+  --num-rollouts 4 --temperature 0.7 --top-p 0.95 --kl-beta 0.02 --lr 2e-5 \
+  --rollout-log .runs/grpo_rollouts.jsonl --output .runs/grpo_lora.safetensors
+
+# 6. Evaluate the trained adapter (merged automatically into base linears at load)
+neural-compiler --run-eval .runs/eval_tasks.json \
+  --model Qwen/Qwen3.5-4B --dtype bfloat16 --device-map cuda \
+  --lora .runs/grpo_lora.safetensors --output .runs/grpo_cases.json
+```

@@ -2897,3 +2897,25 @@ verified green across Python 3.10/3.12 Pytest & Ruff and zero-skip Linux
   hybrid model.
 
 [ci-loops-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49049943433
+
+### 2026-12-13: online iterative GRPO driver and GPU/Colab CLI runbook
+
+Added the P3 online iterative GRPO driver and end-to-end GPU/Colab CLI
+documentation, verified across Python 3.10/3.12 Ruff, Pytest, Shellcheck, and
+zero-skip Linux `cgroup2` containment CI ([mcp-ci-test #49051086225][ci-online-2026-12-13]):
+
+- **Online GRPO driver (`train/online.py`, `train/__init__.py`):**
+  Added `OnlineGRPOConfig`, `OnlineGRPOIterationMetrics`, `OnlineGRPOSummary`,
+  and `run_online_grpo` running deterministic per-iteration task sampling,
+  `collect_trajectories(..., record_logprobs=True)` in `eval()` mode, group-preserving
+  masked `grpo_loss` updates with one persistent `AdamW` across rounds (skipping
+  zero-active-token rounds safely), optional frozen `ref_model` KL, safetensors
+  LoRA export, and optional JSONL rollout logging.
+- **CLI & runbook (`cli.py`, `README.md`, `tests/test_training.py`):**
+  Exposed `--train-online-grpo` with `--iterations`, `--tasks-per-iter`, and
+  `--rollout-log` plus strict flag guards and output preflight; added the
+  6-step GPU/Colab CLI workflow to `README.md`. Verified multi-iteration online
+  GRPO with `kl_beta > 0`, JSONL rollout round-trip, and CLI guards on the tiny
+  CPU hybrid model.
+
+[ci-online-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49051086225

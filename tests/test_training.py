@@ -23,6 +23,7 @@ from neural_compiler.train import (
     GRPOConfig,
     LoRAConfig,
     LoRALinear,
+    OnlineGRPOConfig,
     TrainConfig,
     compute_group_advantages,
     count_trainable_parameters,
@@ -33,6 +34,7 @@ from neural_compiler.train import (
     masked_sft_loss,
     merge_lora,
     run_grpo_training,
+    run_online_grpo,
     run_sft_training,
     save_lora_weights,
 )
@@ -584,6 +586,158 @@ def test_load_local_causal_lm_with_lora_and_cli_training_round_trip(
         (["--no-merge-lora"], "--no-merge-lora requires --run-eval or --collect-trajectories"),
         (["--train-sft", str(traj_path), "--output", str(sft_out)], "--train-sft requires --model"),
         (["--train-grpo", str(traj_path), "--model", "/m"], "--train-grpo requires --output"),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+        assert exc.value.code == 2
+        assert expected in capsys.readouterr().err
+
+
+def test_run_online_grpo_multi_iteration_kl_and_rollout_log(
+    tokenizer, hybrid_model, tmp_path: Path
+):
+    from neural_compiler.bridge import ExecutionResult, SamplingConfig
+    from neural_compiler.eval import Budgets, generate_family_tasks
+
+    tasks = generate_family_tasks("gcd_lcm_pair", count=2, seed=5)
+    model = copy.deepcopy(hybrid_model).eval()
+    ref_model = copy.deepcopy(hybrid_model).eval()
+    out_adapter = tmp_path / "online_grpo.safetensors"
+    rollout_log = tmp_path / "online_rollouts.jsonl"
+
+    cfg = OnlineGRPOConfig(
+        iterations=2,
+        tasks_per_iter=1,
+        num_rollouts=2,
+        sampling=SamplingConfig(temperature=0.8, top_p=0.95, top_k=16, seed=19),
+        budgets=Budgets(
+            generated_tokens=4,
+            turn_tokens=4,
+            calls=1,
+            wall_seconds=30.0,
+            execution_seconds=5.0,
+        ),
+        train=TrainConfig(
+            epochs=1,
+            batch_size=2,
+            grad_accum_steps=1,
+            learning_rate=1e-2,
+            seed=3,
+            lora=LoRAConfig(rank=4, alpha=8.0),
+        ),
+        grpo=GRPOConfig(clip_eps=0.2, kl_beta=0.05),
+    )
+
+    summary = run_online_grpo(
+        tasks,
+        tokenizer,
+        model,
+        cfg,
+        executor=lambda code, timeout=20: ExecutionResult("ok", "42\n", "", 0),
+        ref_model=ref_model,
+        output_path=out_adapter,
+        rollout_log_path=rollout_log,
+    )
+    assert summary.iterations == 2
+    assert summary.total_rollouts == 4
+    assert summary.total_steps == 2
+    assert summary.total_active_tokens > 0
+    assert not model.training
+    assert out_adapter.is_file()
+    assert rollout_log.is_file()
+    assert all(not entry.skipped_update for entry in summary.history)
+    assert all(
+        entry.mean_kl is not None and entry.mean_kl >= 0.0
+        for entry in summary.history
+    )
+
+    with rollout_log.open(encoding="utf-8") as handle:
+        logged = load_trajectories(handle)
+    assert len(logged) == 4
+    assert all(
+        all(lp is not None for bit, lp in zip(r.loss_mask, r.token_logprobs) if bit == 1)
+        for r in logged
+    )
+
+    reloaded = copy.deepcopy(hybrid_model).eval()
+    assert load_lora_weights(reloaded, out_adapter, inject_if_needed=True) == cfg.train.lora
+
+
+def test_cli_train_online_grpo_round_trip_and_guards(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+
+    tasks_file = tmp_path / "tasks.json"
+    out_adapter = tmp_path / "cli_online.safetensors"
+    log_file = tmp_path / "cli_rollouts.jsonl"
+    export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=4)
+
+    monkeypatch.setattr(
+        eval_pkg,
+        "load_local_causal_lm",
+        lambda ref, **kw: (tokenizer, copy.deepcopy(hybrid_model).eval()),
+    )
+
+    rc = main(
+        [
+            "--train-online-grpo",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(out_adapter),
+            "--rollout-log",
+            str(log_file),
+            "--iterations",
+            "2",
+            "--tasks-per-iter",
+            "1",
+            "--num-rollouts",
+            "2",
+            "--temperature",
+            "0.7",
+            "--top-p",
+            "0.95",
+            "--max-generated-tokens",
+            "4",
+            "--max-calls",
+            "1",
+            "--wall-seconds",
+            "30",
+            "--lr",
+            "0.01",
+            "--lora-rank",
+            "4",
+            "--lora-alpha",
+            "8",
+            "--kl-beta",
+            "0.05",
+            "--seed",
+            "9",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["iterations"] == 2
+    assert payload["total_rollouts"] == 4
+    assert payload["total_steps"] == 2
+    assert out_adapter.is_file()
+    assert log_file.is_file()
+
+    # Flag guards for --train-online-grpo.
+    for argv, expected in (
+        (["--iterations", "2"], "--iterations requires --train-online-grpo"),
+        (["--tasks-per-iter", "2"], "--tasks-per-iter requires --train-online-grpo"),
+        (["--rollout-log", str(log_file)], "--rollout-log requires --train-online-grpo"),
+        (
+            ["--train-online-grpo", str(tasks_file), "--output", str(out_adapter)],
+            "--train-online-grpo requires --model",
+        ),
+        (
+            ["--train-online-grpo", str(tasks_file), "--model", "/m"],
+            "--train-online-grpo requires --output",
+        ),
     ):
         with pytest.raises(SystemExit) as exc:
             main(argv)
