@@ -257,6 +257,21 @@ def _group_batches(
     return batches
 
 
+def _filter_trainable_records(
+    records: Sequence[TrajectoryRecord],
+) -> list[TrajectoryRecord]:
+    """Filter out failed 0-generated-token or <2-token rollouts before batching."""
+    trainable: list[TrajectoryRecord] = []
+    for record in records:
+        if not isinstance(record, TrajectoryRecord):
+            raise TypeError("Expected TrajectoryRecord instances")
+        if len(record.token_ids) >= 2 and sum(record.loss_mask[1:]) > 0:
+            trainable.append(record)
+    if not trainable:
+        raise ValueError("Batch contains zero unmasked tokens (`loss_mask == 1`)")
+    return trainable
+
+
 def run_sft_training(
     model: PreTrainedModel,
     records: Sequence[TrajectoryRecord],
@@ -271,6 +286,7 @@ def run_sft_training(
     if not isinstance(config, TrainConfig):
         raise TypeError("config must be a TrainConfig instance")
     destination = _preflight_output(output_path)
+    trainable_records = _filter_trainable_records(records)
 
     params, active_lora_cfg, lora_names = _prepare_trainable_model(
         model,
@@ -293,7 +309,7 @@ def run_sft_training(
             optimizer.zero_grad(set_to_none=True)
             for epoch in range(config.epochs):
                 rng = random.Random(config.seed + epoch)
-                order = list(records)
+                order = list(trainable_records)
                 rng.shuffle(order)
                 microbatches = [
                     order[idx : idx + config.batch_size]
@@ -336,7 +352,7 @@ def run_sft_training(
         mode="sft",
         steps=step_index,
         epochs=config.epochs,
-        records=len(records),
+        records=len(trainable_records),
         trainable_params=trainable,
         total_params=total,
         initial_loss=history[0].loss,
@@ -366,6 +382,7 @@ def run_grpo_training(
     if not isinstance(grpo_config, GRPOConfig):
         raise TypeError("grpo_config must be a GRPOConfig instance")
     destination = _preflight_output(output_path)
+    trainable_records = _filter_trainable_records(records)
 
     params, active_lora_cfg, lora_names = _prepare_trainable_model(
         model,
@@ -397,7 +414,9 @@ def run_grpo_training(
             optimizer.zero_grad(set_to_none=True)
             for epoch in range(config.epochs):
                 rng = random.Random(config.seed + epoch)
-                microbatches = _group_batches(records, config.batch_size, rng)
+                microbatches = _group_batches(
+                    trainable_records, config.batch_size, rng
+                )
                 for start in range(0, len(microbatches), config.grad_accum_steps):
                     chunk = microbatches[start : start + config.grad_accum_steps]
                     divisor = float(len(chunk))
@@ -453,7 +472,7 @@ def run_grpo_training(
         mode="grpo",
         steps=step_index,
         epochs=config.epochs,
-        records=len(records),
+        records=len(trainable_records),
         trainable_params=trainable,
         total_params=total,
         initial_loss=history[0].loss,

@@ -302,3 +302,44 @@ def test_trajectory_jsonl_rejects_corrupt_records():
             diagnostic="",
             elapsed_seconds=0.1,
         )
+
+
+def test_live_session_record_logprobs_handles_masked_raw_neg_inf(
+    tokenizer, hybrid_model
+):
+    prompt = tokenizer.encode("Hello", add_special_tokens=False)
+
+    # 1. If raw logits have -inf at token 0 and a custom logit_processor unmasks
+    # token 0 as the sole valid option, decode_until records the finite processed
+    # logprob (0.0) rather than poisoning _token_logprobs with -inf.
+    def unmask_zero(_tokens, logits):
+        out = torch.full_like(logits, float("-inf"))
+        out[:, 0] = 0.0
+        return out
+
+    session = LiveSession(
+        hybrid_model,
+        prompt,
+        record_logprobs=True,
+        logit_processor=unmask_zero,
+    )
+    session.logits = session.logits.clone()
+    session.logits[:, 0] = float("-inf")
+    res = session.decode_until(1)
+    assert res.token_ids == (0,)
+    lp = session.token_logprobs[-1]
+    assert lp is not None and math.isfinite(lp) and math.isclose(lp, 0.0, abs_tol=1e-6)
+
+    # 2. If a custom sampler selects a -inf raw logit with no finite fallback,
+    # decode_until fails explicitly before mutating session state.
+    bad_session = LiveSession(hybrid_model, prompt, record_logprobs=True)
+    bad_session.logits = bad_session.logits.clone()
+    bad_session.logits[:, 0] = float("-inf")
+    bad_session._sampler_override = lambda _s: 0
+    before_tokens = bad_session.tokens
+    with pytest.raises(RuntimeError, match="must be finite"):
+        bad_session.decode_until(1)
+    assert bad_session.tokens == before_tokens
+    assert len(bad_session.loss_mask) == len(before_tokens)
+    assert len(bad_session.token_logprobs) == len(before_tokens)
+

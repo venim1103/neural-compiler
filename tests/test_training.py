@@ -1036,3 +1036,80 @@ def test_active_target_logprobs_respects_embedding_and_logit_devices():
     assert lps.dtype == torch.float32
     assert torch.isfinite(lps).all().item()
 
+
+def test_offline_sft_and_grpo_loops_filter_zero_token_failed_rollouts(hybrid_model):
+    # Prompt-overflow (empty token_ids) and 0-generated-token failed rollouts
+    # mixed into raw trajectory JSONL must be skipped cleanly instead of crashing.
+    empty_overflow = TrajectoryRecord(
+        case_id="overflow-1",
+        family="unit",
+        path="python_tool",
+        rollout_index=0,
+        outcome="budget_exhausted",
+        reward=0.0,
+        token_ids=(),
+        loss_mask=(),
+        token_logprobs=(),
+        prompt_tokens=10,
+        generated_tokens=0,
+        injected_tokens=0,
+        calls=(),
+        answer="",
+        diagnostic="Prompt-token budget exhausted",
+        elapsed_seconds=0.01,
+    )
+    zero_gen = _make_record(
+        case_id="zero-gen-1",
+        rollout_index=0,
+        token_ids=(5, 6, 7),
+        loss_mask=(0, 0, 0),
+        reward=0.0,
+    )
+    valid_hi = _make_record(
+        case_id="g1",
+        rollout_index=0,
+        token_ids=(5, 6, 7, 8),
+        loss_mask=(0, 0, 1, 1),
+        reward=1.0,
+    )
+    valid_lo = _make_record(
+        case_id="g1",
+        rollout_index=1,
+        token_ids=(5, 6, 9, 10),
+        loss_mask=(0, 0, 1, 1),
+        reward=0.0,
+    )
+
+    sft_model = copy.deepcopy(hybrid_model).eval()
+    sft_summary = run_sft_training(
+        sft_model,
+        [empty_overflow, zero_gen, valid_hi, valid_lo],
+        TrainConfig(epochs=1, batch_size=1, lora=LoRAConfig(rank=4, alpha=8.0)),
+    )
+    assert sft_summary.records == 2
+    assert sft_summary.steps == 2
+
+    grpo_model = copy.deepcopy(hybrid_model).eval()
+    grpo_summary = run_grpo_training(
+        grpo_model,
+        [empty_overflow, zero_gen, valid_hi, valid_lo],
+        TrainConfig(epochs=1, batch_size=2, lora=LoRAConfig(rank=4, alpha=8.0)),
+        GRPOConfig(clip_eps=0.2, kl_beta=0.0),
+    )
+    assert grpo_summary.records == 2
+    assert grpo_summary.steps == 1
+
+    with pytest.raises(ValueError, match="zero unmasked tokens"):
+        run_sft_training(
+            copy.deepcopy(hybrid_model).eval(),
+            [empty_overflow, zero_gen],
+            TrainConfig(lora=LoRAConfig(rank=4, alpha=8.0)),
+        )
+    with pytest.raises(ValueError, match="zero unmasked tokens"):
+        run_grpo_training(
+            copy.deepcopy(hybrid_model).eval(),
+            [empty_overflow, zero_gen],
+            TrainConfig(lora=LoRAConfig(rank=4, alpha=8.0)),
+        )
+
+

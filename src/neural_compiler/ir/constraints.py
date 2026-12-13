@@ -83,8 +83,12 @@ class ToolCallSyntaxConstraint:
         tokenizer: PreTrainedTokenizerBase,
         *,
         allowed_languages: Sequence[Language] = ("python",),
+        start_index: int = 0,
     ) -> None:
+        if type(start_index) is not int or start_index < 0:
+            raise ValueError("start_index must be a nonnegative integer")
         self.allowed_languages = _validate_allowed_languages(allowed_languages)
+        self.start_index = start_index
         markers: dict[str, int] = {}
         for marker in (
             "<tool_call>",
@@ -100,6 +104,18 @@ class ToolCallSyntaxConstraint:
             markers[marker] = ids[0]
         self._start = markers["<tool_call>"]
         self._end = markers["</tool_call>"]
+        # Any turn or tool-response delimiter resets tool-call state so literal
+        # `<tool_call>` tokens inside system/user prompts or tool responses never
+        # leak into assistant generation.
+        self._reset_tokens = frozenset(
+            (
+                markers["</tool_call>"],
+                markers["<tool_response>"],
+                markers["</tool_response>"],
+                markers["<|im_start|>"],
+                markers["<|im_end|>"],
+            )
+        )
         self._outside_forbidden = (
             markers["</tool_call>"],
             markers["<tool_response>"],
@@ -125,11 +141,12 @@ class ToolCallSyntaxConstraint:
     def _inside_call_offset(self, tokens: tuple[int, ...]) -> int | None:
         in_call = False
         start_pos = -1
-        for idx, tid in enumerate(tokens):
+        for idx in range(self.start_index, len(tokens)):
+            tid = tokens[idx]
             if tid == self._start:
                 in_call = True
                 start_pos = idx
-            elif tid == self._end:
+            elif tid in self._reset_tokens:
                 in_call = False
                 start_pos = -1
         if not in_call:

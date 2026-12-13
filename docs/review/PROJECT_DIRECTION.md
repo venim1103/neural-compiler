@@ -925,6 +925,35 @@ Shellcheck, and zero-skip Linux `cgroup2` containment CI
 
 [ci-gpu-fixes-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49055866040
 
+### 2026-12-13: close 5 remaining pre-GPU audit edge cases (constraints, DSL, offline loops, logprobs)
+
+Resolved the five remaining edge cases from the pre-GPU code audit, verified
+green across Python 3.10/3.12 Ruff, Pytest, Shellcheck, and zero-skip Linux
+`cgroup2` containment CI ([mcp-ci-test #49056595243][ci-edge-fixes-2026-12-13]):
+
+- **Prompt-safe tool syntax constraints (`ir/constraints.py`, `cli.py`, `tests/test_ir_dsl.py`):**
+  `ToolCallSyntaxConstraint` now resets tool-call state on any chat/tool-response
+  delimiter (`<|im_start|>`, `<|im_end|>`, `<tool_response>`, `</tool_response>`,
+  `</tool_call>`) and accepts an optional `start_index` so literal `<tool_call>`
+  tokens inside prompts never leak into assistant generation; `cli.py` rejects
+  `--constrain-tool-syntax` paired with `--path no_tool`.
+- **Offline loop 0-token rollout filtering (`train/loops.py`, `tests/test_training.py`):**
+  Added `_filter_trainable_records()` to `run_sft_training` and
+  `run_grpo_training` so prompt-overflow or 0-generated-token failed rollouts in
+  raw trajectory JSONL are skipped cleanly rather than crashing mid-epoch.
+- **`run_dsl` strict budget preflight & R1 compiler edges (`ir/dsl.py`, `tests/test_ir_dsl.py`):**
+  Validated `timeout`, `output_limit`, and `fuel` before AST compilation (charging
+  compile time to the wall deadline), added direct `INT64_MIN`
+  (`-9223372036854775808`) literal support, fixed `ast.Or` to preserve exact
+  short-circuit operand values via `local.tee`, and enforced ASCII-only /
+  non-`__`-prefixed identifiers.
+- **Constrained `-inf` logprob guard (`bridge/session.py`, `tests/test_trajectories.py`):**
+  When `record_logprobs=True` and a custom `logit_processor` unmasks a `-inf`
+  raw logit, `LiveSession.decode_until` records the finite processed logprob and
+  raises before mutating session state if the resulting logprob is still nonfinite.
+
+[ci-edge-fixes-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49056595243
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints

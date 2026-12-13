@@ -470,6 +470,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--constrain-tool-syntax requires --run-eval, --collect-trajectories, or --train-online-grpo"
         )
+    if args.constrain_tool_syntax and args.path == "no_tool":
+        parser.error(
+            "--constrain-tool-syntax cannot be combined with --path no_tool"
+        )
     for flag, value in (
         ("--num-rollouts", args.num_rollouts),
         ("--temperature", args.temperature),

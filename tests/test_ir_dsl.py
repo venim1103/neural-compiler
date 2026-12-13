@@ -344,8 +344,108 @@ def test_dsl_tier_and_constrained_decoding_in_matched_eval_and_cli(
     for argv, expected in (
         (["--languages", "dsl"], "--languages requires --collect-trajectories"),
         (["--constrain-tool-syntax"], "--constrain-tool-syntax requires --run-eval"),
+        (
+            [
+                "--collect-trajectories",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(traj_out),
+                "--path",
+                "no_tool",
+                "--constrain-tool-syntax",
+            ],
+            "--constrain-tool-syntax cannot be combined with --path no_tool",
+        ),
     ):
         with pytest.raises(SystemExit) as exc:
             main(argv)
         assert exc.value.code == 2
         assert expected in capsys.readouterr().err
+
+
+def test_r1_dsl_budget_preflight_int64_min_or_value_and_reserved_identifiers() -> None:
+    # 1. Budget/fuel preflight runs BEFORE DSL AST compilation (bad syntax still raises ValueError).
+    with pytest.raises(ValueError, match="timeout"):
+        run_dsl("def broken(:", timeout=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="timeout"):
+        run_dsl("def broken(:", timeout=0)
+    with pytest.raises(ValueError, match="output_limit"):
+        run_dsl("def broken(:", output_limit=0)
+    with pytest.raises(ValueError, match="fuel"):
+        run_dsl("def broken(:", fuel=0)
+    with pytest.raises(ValueError, match="fuel"):
+        run_dsl("def broken(:", fuel=1 << 64)
+
+    # 2. Reserved '__'-prefixed and non-ASCII identifiers are rejected cleanly.
+    for bad_ident_code in (
+        "__tmp_1 = 1\n__tmp_1\n",
+        "def __powmod():\n    return 1\ndef solve():\n    return __powmod()\n",
+        "def helper(__x):\n    return __x\ndef solve():\n    return helper(1)\n",
+        "α = 1\nα\n",
+        "def f(β):\n    return β\ndef solve():\n    return f(1)\n",
+    ):
+        with pytest.raises(DSLCompileError):
+            compile_dsl_to_wat(bad_ident_code)
+        res = run_dsl(bad_ident_code, timeout=5)
+        assert res.status == "compile_error", (bad_ident_code, res)
+
+    # 3. INT64_MIN literal and Python value-preserving short-circuit `or`.
+    _require_jail_and_wasmtime()
+    min_res = run_dsl("-9223372036854775808", timeout=10)
+    assert min_res.status == "ok" and int(min_res.stdout.strip()) == -(1 << 63), min_res
+
+    with pytest.raises(DSLCompileError):
+        compile_dsl_to_wat("-9223372036854775809")
+
+    or_res = run_dsl(
+        """
+def solve():
+    a = 5 or (1 // 0)
+    b = 0 or 7 or (1 // 0)
+    c = 0 or 0
+    return a * 100 + b * 10 + c
+""",
+        timeout=10,
+    )
+    assert or_res.status == "ok" and int(or_res.stdout.strip()) == 570, or_res
+
+
+def test_tool_call_syntax_constraint_ignores_prompt_tool_call_tokens(
+    tokenizer, hybrid_model
+) -> None:
+    # A literal `<tool_call>` inside the user prompt is separated from assistant
+    # generation by `<|im_end|>` / `<|im_start|>`, so the constraint must NOT
+    # force `<function=run>` at token 0 of the assistant reply.
+    prompt_with_literal_tag = tokenizer.apply_chat_template(
+        [
+            {"role": "system", "content": "Solve the task."},
+            {"role": "user", "content": "Explain what <tool_call> does."},
+        ],
+        tokenize=True,
+        return_dict=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    tc_constraint = ToolCallSyntaxConstraint(tokenizer)
+    tc_end = tokenizer.encode("</tool_call>", add_special_tokens=False)[0]
+
+    session = LiveSession(hybrid_model, prompt_with_literal_tag)
+    masked = tc_constraint(tuple(prompt_with_literal_tag), session.logits)
+    # Outside-call mode: `</tool_call>` is masked, but ordinary tokens remain finite.
+    assert masked[0, tc_end].item() == float("-inf")
+    finite_count = int(torch.isfinite(masked[0]).sum().item())
+    assert finite_count > 10
+
+    # Explicit `start_index` also ignores any unclosed `<tool_call>` in raw prompts.
+    tc_start = tokenizer.encode("<tool_call>", add_special_tokens=False)[0]
+    raw_prompt = [*tokenizer.encode("Raw:", add_special_tokens=False), tc_start]
+    scoped_constraint = ToolCallSyntaxConstraint(
+        tokenizer, start_index=len(raw_prompt)
+    )
+    masked_scoped = scoped_constraint(tuple(raw_prompt), session.logits)
+    assert int(torch.isfinite(masked_scoped[0]).sum().item()) > 10
+    with pytest.raises(ValueError, match="start_index"):
+        ToolCallSyntaxConstraint(tokenizer, start_index=-1)
+

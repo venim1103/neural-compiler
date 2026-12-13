@@ -251,6 +251,7 @@ class LiveSession:
         self._sampling = SamplingConfig() if sampling is None else sampling
         self._record_logprobs = record_logprobs
         self._logit_processor = logit_processor
+        self._last_processed_logits: torch.Tensor | None = None
         self._generator: torch.Generator | None = None
         if self._sampling.seed is not None:
             self._generator = torch.Generator(device="cpu")
@@ -353,6 +354,7 @@ class LiveSession:
                 raise RuntimeError(
                     "logit_processor must return a tensor matching logits shape"
                 )
+            self._last_processed_logits = processed
             logits = processed
         return _sample_from_logits(logits, self._sampling, self._generator)
 
@@ -371,7 +373,10 @@ class LiveSession:
         sampled = []
         for _ in range(max_new_tokens):
             vocab_size = self.logits.shape[-1]
+            self._last_processed_logits = None
             token = self._next_token()
+            processed_logits = self._last_processed_logits
+            self._last_processed_logits = None
             _validate_token_ids((token,))
             if token < 0 or token >= vocab_size:
                 raise ValueError(
@@ -382,7 +387,17 @@ class LiveSession:
                 log_probs = torch.log_softmax(
                     self.logits[0].detach().to(dtype=torch.float32), dim=-1
                 )
-                token_logprob = float(log_probs[token].item())
+                lp = float(log_probs[token].item())
+                if not math.isfinite(lp) and processed_logits is not None:
+                    proc_lps = torch.log_softmax(
+                        processed_logits[0].detach().to(dtype=torch.float32), dim=-1
+                    )
+                    lp = float(proc_lps[token].item())
+                if not math.isfinite(lp):
+                    raise RuntimeError(
+                        "Recorded log-probability for sampled token must be finite"
+                    )
+                token_logprob = lp
             sampled.append(token)
             self._tokens.append(token)
             self._loss_mask.append(1)
@@ -468,6 +483,7 @@ class LiveSession:
         resumed._sampling = SamplingConfig()
         resumed._record_logprobs = False
         resumed._logit_processor = None
+        resumed._last_processed_logits = None
         resumed._generator = None
         resumed._pending = checkpoint.pending_token
         resumed._eos = set(checkpoint._eos)

@@ -10,19 +10,23 @@ sandbox (`bwrap` + `wasmtime` Cranelift + fuel limits).
 from __future__ import annotations
 
 import ast
+import re
+import time
 from dataclasses import dataclass
 
 from neural_compiler.bridge.cgroups import CgroupLimits
 from neural_compiler.bridge.execution import (
     MAX_OUTPUT_BYTES,
     ExecutionResult,
+    _validate_execution_budget,
     validate_code,
 )
-from neural_compiler.bridge.native import run_wat
+from neural_compiler.bridge.native import _validate_runtime_budget, run_wat
 from neural_compiler.bridge.seccomp import SeccompPolicy
 
 _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
+_VALID_DSL_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 DSL_INTRINSICS: tuple[str, ...] = (
     "abs",
@@ -40,6 +44,17 @@ DSL_INTRINSICS: tuple[str, ...] = (
 
 class DSLCompileError(ValueError):
     """Invalid syntax, unsupported construct, or type error in the R1 surface DSL."""
+
+
+def _validate_identifier(name: str, kind: str) -> None:
+    if not _VALID_DSL_IDENT.fullmatch(name):
+        raise DSLCompileError(
+            f"Invalid {kind} name {name!r}: only ASCII letters, digits, and '_' are supported"
+        )
+    if name.startswith("__"):
+        raise DSLCompileError(
+            f"Invalid {kind} name {name!r}: names starting with '__' are reserved"
+        )
 
 
 _HELPER_WAT: dict[str, tuple[tuple[str, ...], str]] = {
@@ -341,6 +356,7 @@ class _FunctionCompiler:
         return f"${helper}"
 
     def _ensure_local(self, var: str) -> str:
+        _validate_identifier(var, "variable")
         if var not in self.defined_vars:
             self.defined_vars.add(var)
             self.locals_order.append(var)
@@ -374,6 +390,13 @@ class _FunctionCompiler:
                 raise DSLCompileError(f"Undefined variable: {node.id!r}")
             return f"(local.get ${node.id})"
         if isinstance(node, ast.UnaryOp):
+            if (
+                isinstance(node.op, ast.USub)
+                and isinstance(node.operand, ast.Constant)
+                and type(node.operand.value) is int
+                and node.operand.value == -_I64_MIN
+            ):
+                return f"(i64.const {_I64_MIN})"
             operand = self._emit_expr(node.operand)
             if isinstance(node.op, ast.UAdd):
                 return operand
@@ -427,9 +450,10 @@ class _FunctionCompiler:
             if isinstance(node.op, ast.Or):
                 acc = values[-1]
                 for expr in reversed(values[:-1]):
+                    tmp = self._fresh_temp("__or")
                     acc = (
-                        f"(if (result i64) (i64.ne {expr} (i64.const 0)) "
-                        f"(then (i64.const 1)) (else {acc}))"
+                        f"(if (result i64) (i64.ne (local.tee {tmp} {expr}) (i64.const 0)) "
+                        f"(then (local.get {tmp})) (else {acc}))"
                     )
                 return acc
             raise DSLCompileError(f"Unsupported boolean op: {type(node.op).__name__}")
@@ -779,6 +803,7 @@ def compile_dsl_to_wat(code: str) -> str:
     funcs = _extract_functions(tree)
     user_funcs: dict[str, int] = {}
     for fn in funcs:
+        _validate_identifier(fn.name, "function")
         if fn.decorator_list:
             raise DSLCompileError("Decorators are not supported in the R1 DSL")
         if (
@@ -791,6 +816,8 @@ def compile_dsl_to_wat(code: str) -> str:
             raise DSLCompileError(
                 f"Function {fn.name!r} only supports plain positional parameters"
             )
+        for arg in fn.args.args:
+            _validate_identifier(arg.arg, "parameter")
         if fn.name in DSL_INTRINSICS:
             raise DSLCompileError(
                 f"Function {fn.name!r} shadows built-in DSL intrinsic"
@@ -825,14 +852,22 @@ def run_dsl(
 ) -> ExecutionResult:
     """Compile R1 typed DSL to WAT and execute in the jailed Wasmtime worker."""
     validate_code(code)
+    _validate_execution_budget(timeout, output_limit)
+    _validate_runtime_budget("wat", fuel, "fuel")
+    deadline = time.monotonic() + timeout
     try:
         wat = compile_dsl_to_wat(code)
     except DSLCompileError as exc:
         return ExecutionResult("compile_error", stderr=str(exc))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return ExecutionResult(
+            "timeout", stderr="DSL compilation exhausted the wall-clock deadline"
+        )
     return run_wat(
         wat,
         fuel=fuel,
-        timeout=timeout,
+        timeout=remaining,
         output_limit=output_limit,
         seccomp=seccomp,
         cgroup=cgroup,
