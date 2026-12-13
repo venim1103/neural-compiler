@@ -498,3 +498,98 @@ def test_cli_invalid_development_tasks_never_print_a_report(tmp_path: Path, caps
             ]
         )
     assert capsys.readouterr().out == ""
+
+
+def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash unavailable on runner")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "run_qwen35_pipeline.sh"
+    assert script.is_file()
+
+    env = {**os.environ, "PYTHON_BIN": sys.executable}
+
+    # 1. --help succeeds without touching disk or models.
+    help_proc = subprocess.run(
+        [bash, str(script), "--help"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert help_proc.returncode == 0, help_proc.stderr
+    assert "--stages" in help_proc.stdout
+    assert "--gradient-checkpointing" in help_proc.stdout
+
+    # 2. --dry-run prints all expected CLI stages and stays offline by default.
+    run_dir = tmp_path / "dry_run"
+    dry_proc = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--run-dir",
+            str(run_dir),
+            "--model",
+            "/local/qwen35-4b",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert dry_proc.returncode == 0, dry_proc.stderr
+    out = dry_proc.stdout
+    assert "--export-tasks" in out
+    assert "--run-eval" in out
+    assert "--collect-trajectories" in out
+    assert "--train-sft" in out
+    assert "--train-online-grpo" in out
+    assert "--gradient-checkpointing" in out
+    assert "--current-best-lang dsl" in out
+    assert "--constrain-tool-syntax" in out
+    assert "--eval-report" in out
+    assert "--allow-download" not in out
+    assert not run_dir.exists()
+
+    # 3. Unknown stage or option fails cleanly with exit code 2.
+    bad_stage = subprocess.run(
+        [bash, str(script), "--dry-run", "--stages", "bogus"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert bad_stage.returncode == 2
+    assert "unknown stage" in bad_stage.stderr
+
+    # 4. Real offline execution of the `cohorts` stage exports disjoint schema-v1 JSON.
+    cohort_dir = tmp_path / "cohort_run"
+    cohort_proc = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--run-dir",
+            str(cohort_dir),
+            "--stages",
+            "cohorts",
+            "--per-family",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert cohort_proc.returncode == 0, cohort_proc.stderr
+    assert (cohort_dir / "dev_tasks.json").is_file()
+    assert (cohort_dir / "eval_tasks.json").is_file()
+    eval_log = json.loads((cohort_dir / "logs" / "export_eval.json").read_text(encoding="utf-8"))
+    assert eval_log["tasks"] == 10
+    assert eval_log["task_overlap"]["overlapping_families"] == []
+

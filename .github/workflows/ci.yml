@@ -76,7 +76,7 @@ jobs:
       - name: Pytest (Core + Real Jail + Seccomp)
         run: python -m pytest -q -rs
       - name: Shellcheck
-        run: shellcheck .devcontainer/prepare-build.sh
+        run: shellcheck .devcontainer/prepare-build.sh scripts/run_qwen35_pipeline.sh
       - name: Whitepaper Numerical Audit
         if: matrix.python == '3.12'
         run: python docs/review/verify_whitepaper.py

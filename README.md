@@ -234,9 +234,32 @@ execution status, result-token/prefill costs, prompt prefill, and end-to-end inf
 Malformed calls and exhausted call budgets are explicit failures. Model loading happens only
 when the script is run; importing it or requesting `--help` does not load/download weights.
 
-### GPU / Colab P2–P3 End-to-End CLI Pipeline
+### GPU / Colab P2–P4 End-to-End Pipeline
 
-Once a local `Qwen/Qwen3.5-4B` checkpoint is cached (or with `--allow-download` on an authorized GPU/Colab host), the full cohort-export, baseline-evaluation, SFT cold-start, online GRPO, and adapter-evaluation loop runs via the CLI:
+Once a local `Qwen/Qwen3.5-4B` checkpoint is cached (or with `--allow-download` on an authorized GPU/Colab host), you can run the full cohort-export, matched baseline, SFT cold-start, online GRPO (`--gradient-checkpointing` + zero-copy LoRA KL), and R1 DSL evaluation pipeline with the reproducible runner script:
+
+```bash
+# Inspect all commands first without running inference or downloads
+bash scripts/run_qwen35_pipeline.sh --dry-run
+
+# On a fresh Google Colab / Linux GPU host (opt-in toolchain setup + HF download)
+bash scripts/run_qwen35_pipeline.sh \
+  --setup-colab \
+  --allow-download \
+  --model Qwen/Qwen3.5-4B \
+  --dtype bfloat16 \
+  --device-map cuda \
+  --run-dir .runs/qwen35_4b
+
+# Resume after a disconnect, or run specific stages only
+bash scripts/run_qwen35_pipeline.sh \
+  --allow-download \
+  --resume \
+  --stages grpo,eval,dsl_eval,summary \
+  --run-dir .runs/qwen35_4b
+```
+
+Each stage invokes the underlying `neural-compiler` CLI directly and writes schema-v1 artifacts and JSON logs under `.runs/qwen35_4b/`:
 
 ```bash
 mkdir -p .runs
@@ -246,9 +269,10 @@ neural-compiler --export-tasks .runs/dev_tasks.json --families core --per-family
 neural-compiler --export-tasks .runs/eval_tasks.json --families held_out --per-family 20 --seed 1 \
   --check-overlap .runs/dev_tasks.json
 
-# 2. Baseline matched evaluation (no_tool vs python_tool vs current_best)
+# 2. Baseline matched evaluation (no_tool vs python_tool vs current_best C/tcc)
 neural-compiler --run-eval .runs/eval_tasks.json \
   --model Qwen/Qwen3.5-4B --dtype bfloat16 --device-map cuda \
+  --current-best-lang c --compiler tcc \
   --output .runs/baseline_cases.json
 
 # 3. Collect verified SFT trajectories on the dev cohort
@@ -257,21 +281,27 @@ neural-compiler --collect-trajectories .runs/dev_tasks.json \
   --num-rollouts 4 --temperature 0.7 --top-p 0.95 --seed 42 \
   --sft-only --require-tool-call --output .runs/sft_trajectories.jsonl
 
-# 4. Masked LoRA SFT cold start (loss_mask == 0 on prompt & <tool_response>)
+# 4. Masked LoRA SFT cold start (fp32 LoRA over bf16 base + gradient checkpointing)
 neural-compiler --train-sft .runs/sft_trajectories.jsonl \
   --model Qwen/Qwen3.5-4B --dtype bfloat16 --device-map cuda \
-  --epochs 2 --batch-size 4 --grad-accum-steps 4 --lr 1e-4 \
+  --gradient-checkpointing --epochs 2 --batch-size 4 --grad-accum-steps 4 --lr 1e-4 \
   --output .runs/sft_lora.safetensors
 
-# 5. Iterative online GRPO (rollout -> jailed execution reward -> clipped LoRA update)
+# 5. Iterative online GRPO (zero-copy LoRA reference KL + gradient checkpointing)
 neural-compiler --train-online-grpo .runs/dev_tasks.json \
   --model Qwen/Qwen3.5-4B --dtype bfloat16 --device-map cuda \
-  --lora .runs/sft_lora.safetensors --iterations 5 --tasks-per-iter 8 \
-  --num-rollouts 4 --temperature 0.7 --top-p 0.95 --kl-beta 0.02 --lr 2e-5 \
+  --lora .runs/sft_lora.safetensors --gradient-checkpointing \
+  --iterations 5 --tasks-per-iter 8 --num-rollouts 4 \
+  --temperature 0.7 --top-p 0.95 --kl-beta 0.02 --lr 2e-5 \
   --rollout-log .runs/grpo_rollouts.jsonl --output .runs/grpo_lora.safetensors
 
-# 6. Evaluate the trained adapter (merged automatically into base linears at load)
+# 6. Evaluate trained adapter + R1 Typed Surface DSL head-to-head
 neural-compiler --run-eval .runs/eval_tasks.json \
   --model Qwen/Qwen3.5-4B --dtype bfloat16 --device-map cuda \
-  --lora .runs/grpo_lora.safetensors --output .runs/grpo_cases.json
+  --lora .runs/grpo_lora.safetensors --current-best-lang c --compiler tcc \
+  --output .runs/grpo_cases.json
+neural-compiler --run-eval .runs/eval_tasks.json \
+  --model Qwen/Qwen3.5-4B --dtype bfloat16 --device-map cuda \
+  --lora .runs/grpo_lora.safetensors --current-best-lang dsl --constrain-tool-syntax \
+  --output .runs/dsl_eval_cases.json
 ```

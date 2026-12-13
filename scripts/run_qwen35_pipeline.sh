@@ -1,0 +1,571 @@
+#!/usr/bin/env bash
+# Reproducible Colab / GPU pipeline for Qwen/Qwen3.5-4B:
+#   0. preflight  - Record environment manifest and verify jailed Python + R1 DSL
+#   1. cohorts    - Export disjoint core (dev) and held_out (eval) schema-v1 tasks
+#   2. baseline   - Matched baseline eval (no_tool vs python_tool vs C/tcc)
+#   3. collect    - Collect verified SFT trajectories on dev_tasks.json
+#   4. sft        - Masked LoRA SFT cold start (--gradient-checkpointing)
+#   5. grpo       - Online iterative GRPO (--gradient-checkpointing + zero-copy KL)
+#   6. eval       - Evaluate trained GRPO LoRA adapter on held_out eval_tasks.json
+#   7. dsl_eval   - Head-to-head R1 Typed Surface DSL eval (--current-best-lang dsl)
+#   8. summary    - Offline replay & comparison table across all saved case files
+#
+# Safety defaults:
+#   - Offline-by-default: never downloads HuggingFace weights unless --allow-download
+#   - Never installs system/Python packages unless --setup-colab is explicitly passed
+#   - Use --dry-run to inspect every command without executing model or jail work
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || command -v python || true)}"
+
+MODEL="Qwen/Qwen3.5-4B"
+RUN_DIR="${REPO_ROOT}/.runs/qwen35_4b"
+DTYPE="bfloat16"
+DEVICE_MAP="cuda"
+PER_FAMILY=20
+DEV_SEED=0
+EVAL_SEED=1
+TRAIN_SEED=42
+
+MAX_GENERATED_TOKENS=1024
+MAX_CALLS=5
+WALL_SECONDS=60
+EXEC_TIMEOUT=20
+BASELINE_BEST_LANG="c"
+C_COMPILER="tcc"
+
+NUM_ROLLOUTS=4
+TEMPERATURE="0.7"
+TOP_P="0.95"
+
+SFT_EPOCHS=2
+SFT_BATCH_SIZE=4
+SFT_GRAD_ACCUM=4
+SFT_LR="1e-4"
+
+GRPO_ITERATIONS=5
+GRPO_TASKS_PER_ITER=8
+GRPO_BATCH_SIZE=4
+GRPO_GRAD_ACCUM=2
+GRPO_LR="2e-5"
+KL_BETA="0.02"
+CLIP_EPS="0.2"
+
+LORA_RANK=16
+LORA_ALPHA="32.0"
+INIT_LORA=""
+
+GRADIENT_CHECKPOINTING=1
+CONSTRAIN_TOOL_SYNTAX=0
+ALLOW_DOWNLOAD=0
+SETUP_COLAB=0
+DRY_RUN=0
+RESUME=0
+STAGES="all"
+
+ALL_STAGES=(preflight cohorts baseline collect sft grpo eval dsl_eval summary)
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/run_qwen35_pipeline.sh [OPTIONS]
+
+Run the reproducible Qwen/Qwen3.5-4B matched baseline, SFT cold start, online
+GRPO (with --gradient-checkpointing and zero-copy LoRA KL), and R1 DSL
+evaluation pipeline on a Linux GPU host or Google Colab.
+
+Core options:
+  --model MODEL                 HF model ID or local path (default: Qwen/Qwen3.5-4B)
+  --run-dir DIR                 Output directory for artifacts/logs (default: .runs/qwen35_4b)
+  --dtype DTYPE                 auto|bfloat16|float16|float32 (default: bfloat16)
+  --device-map MAP              HF device_map, e.g. cuda or auto (default: cuda)
+  --allow-download              Allow HuggingFace Hub downloads (default: local cache only)
+  --setup-colab                 Opt-in: install bwrap/tcc/wabt/libseccomp2/wasmtime + editable pkg
+  --stages LIST                 'all' or comma list of:
+                                preflight,cohorts,baseline,collect,sft,grpo,eval,dsl_eval,summary
+  --resume                      Skip stages whose primary output file already exists
+  --dry-run                     Print commands without executing them
+  -h, --help                    Show this help message and exit
+
+Cohort & budget options:
+  --per-family N                Tasks per synthetic family (default: 20 => 100 dev + 100 eval)
+  --dev-seed N                  Seed for core dev cohort (default: 0)
+  --eval-seed N                 Seed for held_out eval cohort (default: 1)
+  --train-seed N                Seed for sampling/training (default: 42)
+  --max-generated-tokens N      Per-case/turn token budget (default: 1024)
+  --max-calls N                 Max serial tool calls per case (default: 5)
+  --wall-seconds SEC            Per-case wall-clock budget (default: 60)
+  --timeout SEC                 Per-tool execution timeout (default: 20)
+  --baseline-best-lang LANG     current_best language for baseline/eval (default: c)
+  --compiler COMPILER           C compiler inside jail: gcc|tcc (default: tcc)
+  --constrain-tool-syntax       Enable ToolCallSyntaxConstraint during baseline/collect/grpo/eval
+
+Training options:
+  --num-rollouts N              Rollouts per task for collect & online GRPO (default: 4)
+  --temperature FLOAT           Sampling temperature (default: 0.7)
+  --top-p FLOAT                 Nucleus top-p (default: 0.95)
+  --sft-epochs N                SFT epochs (default: 2)
+  --sft-batch-size N            SFT microbatch size (default: 4)
+  --sft-grad-accum N            SFT gradient accumulation steps (default: 4)
+  --sft-lr FLOAT                SFT learning rate (default: 1e-4)
+  --grpo-iterations N           Online GRPO outer iterations (default: 5)
+  --grpo-tasks-per-iter N       Tasks sampled per GRPO iteration (default: 8)
+  --grpo-batch-size N           GRPO microbatch size (default: 4)
+  --grpo-grad-accum N           GRPO gradient accumulation steps (default: 2)
+  --grpo-lr FLOAT               GRPO learning rate (default: 2e-5)
+  --kl-beta FLOAT               GRPO reference KL weight (default: 0.02)
+  --clip-eps FLOAT              GRPO clip epsilon (default: 0.2)
+  --lora-rank N                 LoRA rank (default: 16)
+  --lora-alpha FLOAT            LoRA alpha (default: 32.0)
+  --init-lora FILE              Optional starting LoRA adapter for grpo/eval/dsl_eval
+  --no-gradient-checkpointing   Disable --gradient-checkpointing during SFT/GRPO
+EOF
+}
+
+require_value() {
+    local flag="$1"
+    local remaining="$2"
+    if [[ "$remaining" -lt 2 ]]; then
+        printf 'Error: %s requires a value.\n' "$flag" >&2
+        exit 2
+    fi
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --model) require_value "$1" "$#"; MODEL="$2"; shift 2 ;;
+        --run-dir) require_value "$1" "$#"; RUN_DIR="$2"; shift 2 ;;
+        --dtype) require_value "$1" "$#"; DTYPE="$2"; shift 2 ;;
+        --device-map) require_value "$1" "$#"; DEVICE_MAP="$2"; shift 2 ;;
+        --per-family) require_value "$1" "$#"; PER_FAMILY="$2"; shift 2 ;;
+        --dev-seed) require_value "$1" "$#"; DEV_SEED="$2"; shift 2 ;;
+        --eval-seed) require_value "$1" "$#"; EVAL_SEED="$2"; shift 2 ;;
+        --train-seed) require_value "$1" "$#"; TRAIN_SEED="$2"; shift 2 ;;
+        --max-generated-tokens) require_value "$1" "$#"; MAX_GENERATED_TOKENS="$2"; shift 2 ;;
+        --max-calls) require_value "$1" "$#"; MAX_CALLS="$2"; shift 2 ;;
+        --wall-seconds) require_value "$1" "$#"; WALL_SECONDS="$2"; shift 2 ;;
+        --timeout) require_value "$1" "$#"; EXEC_TIMEOUT="$2"; shift 2 ;;
+        --baseline-best-lang) require_value "$1" "$#"; BASELINE_BEST_LANG="$2"; shift 2 ;;
+        --compiler) require_value "$1" "$#"; C_COMPILER="$2"; shift 2 ;;
+        --num-rollouts) require_value "$1" "$#"; NUM_ROLLOUTS="$2"; shift 2 ;;
+        --temperature) require_value "$1" "$#"; TEMPERATURE="$2"; shift 2 ;;
+        --top-p) require_value "$1" "$#"; TOP_P="$2"; shift 2 ;;
+        --sft-epochs) require_value "$1" "$#"; SFT_EPOCHS="$2"; shift 2 ;;
+        --sft-batch-size) require_value "$1" "$#"; SFT_BATCH_SIZE="$2"; shift 2 ;;
+        --sft-grad-accum) require_value "$1" "$#"; SFT_GRAD_ACCUM="$2"; shift 2 ;;
+        --sft-lr) require_value "$1" "$#"; SFT_LR="$2"; shift 2 ;;
+        --grpo-iterations) require_value "$1" "$#"; GRPO_ITERATIONS="$2"; shift 2 ;;
+        --grpo-tasks-per-iter) require_value "$1" "$#"; GRPO_TASKS_PER_ITER="$2"; shift 2 ;;
+        --grpo-batch-size) require_value "$1" "$#"; GRPO_BATCH_SIZE="$2"; shift 2 ;;
+        --grpo-grad-accum) require_value "$1" "$#"; GRPO_GRAD_ACCUM="$2"; shift 2 ;;
+        --grpo-lr) require_value "$1" "$#"; GRPO_LR="$2"; shift 2 ;;
+        --kl-beta) require_value "$1" "$#"; KL_BETA="$2"; shift 2 ;;
+        --clip-eps) require_value "$1" "$#"; CLIP_EPS="$2"; shift 2 ;;
+        --lora-rank) require_value "$1" "$#"; LORA_RANK="$2"; shift 2 ;;
+        --lora-alpha) require_value "$1" "$#"; LORA_ALPHA="$2"; shift 2 ;;
+        --init-lora) require_value "$1" "$#"; INIT_LORA="$2"; shift 2 ;;
+        --stages) require_value "$1" "$#"; STAGES="$2"; shift 2 ;;
+        --allow-download) ALLOW_DOWNLOAD=1; shift ;;
+        --constrain-tool-syntax) CONSTRAIN_TOOL_SYNTAX=1; shift ;;
+        --no-gradient-checkpointing) GRADIENT_CHECKPOINTING=0; shift ;;
+        --setup-colab) SETUP_COLAB=1; shift ;;
+        --resume) RESUME=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *)
+            printf 'Error: unknown option: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ -z "$PYTHON_BIN" ]]; then
+    printf 'Error: python3/python not found on PATH.\n' >&2
+    exit 1
+fi
+
+is_valid_stage() {
+    local candidate="$1"
+    local known
+    for known in "${ALL_STAGES[@]}"; do
+        if [[ "$known" == "$candidate" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+SELECTED_STAGES=()
+if [[ "$STAGES" == "all" ]]; then
+    SELECTED_STAGES=("${ALL_STAGES[@]}")
+else
+    IFS=',' read -r -a raw_stages <<< "$STAGES"
+    if [[ ${#raw_stages[@]} -eq 0 ]]; then
+        printf 'Error: --stages must not be empty.\n' >&2
+        exit 2
+    fi
+    for stage in "${raw_stages[@]}"; do
+        if ! is_valid_stage "$stage"; then
+            printf 'Error: unknown stage %s (valid: %s)\n' "$stage" "${ALL_STAGES[*]}" >&2
+            exit 2
+        fi
+        SELECTED_STAGES+=("$stage")
+    done
+fi
+
+stage_enabled() {
+    local target="$1"
+    local item
+    for item in "${SELECTED_STAGES[@]}"; do
+        if [[ "$item" == "$target" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+log_section() {
+    printf '\n=== [%s] %s ===\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1"
+}
+
+run_cmd() {
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        printf '[dry-run]'
+        printf ' %q' "$@"
+        printf '\n'
+        return 0
+    fi
+    "$@"
+}
+
+run_cli_logged() {
+    local log_file="$1"
+    shift
+    local cmd=("$PYTHON_BIN" -m neural_compiler.cli "$@")
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        printf '[dry-run]'
+        printf ' %q' "${cmd[@]}"
+        printf ' > %q\n' "$log_file"
+        return 0
+    fi
+    "${cmd[@]}" | tee "$log_file"
+}
+
+COMMON_MODEL_FLAGS=(--model "$MODEL" --dtype "$DTYPE" --device-map "$DEVICE_MAP")
+if [[ "$ALLOW_DOWNLOAD" -eq 1 ]]; then
+    COMMON_MODEL_FLAGS+=(--allow-download)
+fi
+
+COMMON_BUDGET_FLAGS=(
+    --max-generated-tokens "$MAX_GENERATED_TOKENS"
+    --max-calls "$MAX_CALLS"
+    --wall-seconds "$WALL_SECONDS"
+    --timeout "$EXEC_TIMEOUT"
+)
+
+CONSTRAIN_FLAGS=()
+if [[ "$CONSTRAIN_TOOL_SYNTAX" -eq 1 ]]; then
+    CONSTRAIN_FLAGS+=(--constrain-tool-syntax)
+fi
+
+GC_FLAGS=()
+if [[ "$GRADIENT_CHECKPOINTING" -eq 1 ]]; then
+    GC_FLAGS+=(--gradient-checkpointing)
+fi
+
+DEV_TASKS="${RUN_DIR}/dev_tasks.json"
+EVAL_TASKS="${RUN_DIR}/eval_tasks.json"
+BASELINE_CASES="${RUN_DIR}/baseline_cases.json"
+SFT_TRAJ="${RUN_DIR}/sft_trajectories.jsonl"
+SFT_LORA="${RUN_DIR}/sft_lora.safetensors"
+GRPO_ROLLOUTS="${RUN_DIR}/grpo_rollouts.jsonl"
+GRPO_LORA="${RUN_DIR}/grpo_lora.safetensors"
+GRPO_CASES="${RUN_DIR}/grpo_cases.json"
+DSL_EVAL_CASES="${RUN_DIR}/dsl_eval_cases.json"
+LOG_DIR="${RUN_DIR}/logs"
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+    mkdir -p "$RUN_DIR" "$LOG_DIR"
+else
+    printf '[dry-run] mkdir -p %q %q\n' "$RUN_DIR" "$LOG_DIR"
+fi
+
+if [[ "$SETUP_COLAB" -eq 1 ]]; then
+    log_section "Colab / Linux GPU toolchain setup (opt-in)"
+    SUDO_PREFIX=()
+    if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+        SUDO_PREFIX=(sudo)
+    fi
+    run_cmd "${SUDO_PREFIX[@]+"${SUDO_PREFIX[@]}"}" apt-get update
+    run_cmd "${SUDO_PREFIX[@]+"${SUDO_PREFIX[@]}"}" apt-get install -y --no-install-recommends \
+        bubblewrap gcc tcc wabt libseccomp2
+    run_cmd "$PYTHON_BIN" -m pip install --upgrade wasmtime
+    run_cmd "$PYTHON_BIN" -m pip install --no-deps -e "$REPO_ROOT"
+fi
+
+if stage_enabled preflight; then
+    log_section "Stage 0: Environment & jail preflight"
+    MANIFEST_PATH="${RUN_DIR}/run_manifest.json"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        printf '[dry-run] write manifest -> %q\n' "$MANIFEST_PATH"
+        printf '[dry-run] %q -m neural_compiler.cli --run-python <probe.py>\n' "$PYTHON_BIN"
+        printf '[dry-run] %q -m neural_compiler.cli --run-dsl <probe.dsl>\n' "$PYTHON_BIN"
+    else
+        "$PYTHON_BIN" - "$MANIFEST_PATH" "$REPO_ROOT" "$MODEL" "$DTYPE" "$DEVICE_MAP" <<'PY'
+import json
+import platform
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+manifest_path, repo_root, model_ref, dtype, device_map = sys.argv[1:6]
+import torch
+import transformers
+import neural_compiler
+
+git_sha = None
+try:
+    git_sha = subprocess.check_output(
+        ["git", "-C", repo_root, "rev-parse", "HEAD"], text=True
+    ).strip()
+except Exception:
+    pass
+
+gpu_name = None
+gpu_vram_gb = None
+if torch.cuda.is_available():
+    props = torch.cuda.get_device_properties(0)
+    gpu_name = props.name
+    gpu_vram_gb = round(props.total_memory / (1024 ** 3), 2)
+
+manifest = {
+    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    "git_sha": git_sha,
+    "neural_compiler_version": neural_compiler.__version__,
+    "python": platform.python_version(),
+    "torch": torch.__version__,
+    "transformers": transformers.__version__,
+    "cuda_available": torch.cuda.is_available(),
+    "cuda_device_count": torch.cuda.device_count() if torch.cuda.is_available() else 0,
+    "gpu_name": gpu_name,
+    "gpu_vram_gb": gpu_vram_gb,
+    "bf16_supported": bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported()),
+    "bwrap_path": shutil.which("bwrap"),
+    "gcc_path": shutil.which("gcc"),
+    "tcc_path": shutil.which("tcc"),
+    "model": model_ref,
+    "dtype": dtype,
+    "device_map": device_map,
+}
+with open(manifest_path, "w", encoding="utf-8") as handle:
+    json.dump(manifest, handle, indent=2, sort_keys=True)
+    handle.write("\n")
+print(json.dumps(manifest, indent=2, sort_keys=True))
+PY
+
+        PROBE_DIR="$(mktemp -d)"
+        cleanup_probe() {
+            if [[ -n "${PROBE_DIR:-}" && -d "$PROBE_DIR" ]]; then
+                rm -rf "$PROBE_DIR"
+            fi
+        }
+        trap cleanup_probe EXIT
+        printf 'print(6 * 7)\n' > "${PROBE_DIR}/probe.py"
+        printf 'powmod(2, 10, 1000)\n' > "${PROBE_DIR}/probe.dsl"
+
+        if ! "$PYTHON_BIN" -m neural_compiler.cli --run-python "${PROBE_DIR}/probe.py" > "${LOG_DIR}/preflight_python.json"; then
+            printf 'Error: jailed Python probe failed. Inspect %s\n' "${LOG_DIR}/preflight_python.json" >&2
+            printf 'Hint: on Ubuntu 24.04/Colab, verify bubblewrap user namespaces (AppArmor bwrap profile).\n' >&2
+            exit 1
+        fi
+        if ! "$PYTHON_BIN" -m neural_compiler.cli --run-dsl "${PROBE_DIR}/probe.dsl" > "${LOG_DIR}/preflight_dsl.json"; then
+            printf 'Error: jailed R1 DSL (Wasmtime) probe failed. Inspect %s\n' "${LOG_DIR}/preflight_dsl.json" >&2
+            printf 'Hint: install wasmtime (pip install wasmtime) or run with --setup-colab.\n' >&2
+            exit 1
+        fi
+        cleanup_probe
+        trap - EXIT
+    fi
+fi
+
+if stage_enabled cohorts; then
+    log_section "Stage 1: Export disjoint dev (core) and eval (held_out) cohorts"
+    if [[ "$RESUME" -eq 1 && -s "$DEV_TASKS" && -s "$EVAL_TASKS" ]]; then
+        printf 'Skipping cohorts (--resume): %s and %s already exist.\n' "$DEV_TASKS" "$EVAL_TASKS"
+    else
+        run_cli_logged "${LOG_DIR}/export_dev.json" \
+            --export-tasks "$DEV_TASKS" \
+            --families core \
+            --per-family "$PER_FAMILY" \
+            --seed "$DEV_SEED"
+        run_cli_logged "${LOG_DIR}/export_eval.json" \
+            --export-tasks "$EVAL_TASKS" \
+            --families held_out \
+            --per-family "$PER_FAMILY" \
+            --seed "$EVAL_SEED" \
+            --check-overlap "$DEV_TASKS"
+    fi
+fi
+
+if stage_enabled baseline; then
+    log_section "Stage 2: Matched baseline evaluation (no_tool vs python_tool vs ${BASELINE_BEST_LANG})"
+    if [[ "$RESUME" -eq 1 && -s "$BASELINE_CASES" ]]; then
+        printf 'Skipping baseline (--resume): %s already exists.\n' "$BASELINE_CASES"
+    else
+        run_cli_logged "${LOG_DIR}/baseline_report.json" \
+            --run-eval "$EVAL_TASKS" \
+            "${COMMON_MODEL_FLAGS[@]}" \
+            "${COMMON_BUDGET_FLAGS[@]}" \
+            "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+            --current-best-lang "$BASELINE_BEST_LANG" \
+            --compiler "$C_COMPILER" \
+            --output "$BASELINE_CASES"
+    fi
+fi
+
+if stage_enabled collect; then
+    log_section "Stage 3: Collect verified SFT trajectories on dev cohort"
+    if [[ "$RESUME" -eq 1 && -s "$SFT_TRAJ" ]]; then
+        printf 'Skipping collect (--resume): %s already exists.\n' "$SFT_TRAJ"
+    else
+        run_cli_logged "${LOG_DIR}/collect_sft.json" \
+            --collect-trajectories "$DEV_TASKS" \
+            "${COMMON_MODEL_FLAGS[@]}" \
+            "${COMMON_BUDGET_FLAGS[@]}" \
+            "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+            --num-rollouts "$NUM_ROLLOUTS" \
+            --temperature "$TEMPERATURE" \
+            --top-p "$TOP_P" \
+            --seed "$TRAIN_SEED" \
+            --sft-only \
+            --require-tool-call \
+            --output "$SFT_TRAJ"
+    fi
+fi
+
+if stage_enabled sft; then
+    log_section "Stage 4: Masked LoRA SFT cold start"
+    if [[ "$RESUME" -eq 1 && -s "$SFT_LORA" ]]; then
+        printf 'Skipping sft (--resume): %s already exists.\n' "$SFT_LORA"
+    else
+        if [[ "$DRY_RUN" -eq 0 && ! -s "$SFT_TRAJ" ]]; then
+            printf 'Error: %s is missing or empty (zero verified SFT trajectories collected).\n' "$SFT_TRAJ" >&2
+            printf 'Hint: inspect %s or increase --num-rollouts / --per-family.\n' "${LOG_DIR}/collect_sft.json" >&2
+            exit 1
+        fi
+        run_cli_logged "${LOG_DIR}/train_sft.json" \
+            --train-sft "$SFT_TRAJ" \
+            "${COMMON_MODEL_FLAGS[@]}" \
+            "${GC_FLAGS[@]+"${GC_FLAGS[@]}"}" \
+            --epochs "$SFT_EPOCHS" \
+            --batch-size "$SFT_BATCH_SIZE" \
+            --grad-accum-steps "$SFT_GRAD_ACCUM" \
+            --lr "$SFT_LR" \
+            --lora-rank "$LORA_RANK" \
+            --lora-alpha "$LORA_ALPHA" \
+            --seed "$TRAIN_SEED" \
+            --output "$SFT_LORA"
+    fi
+fi
+
+if stage_enabled grpo; then
+    log_section "Stage 5: Iterative online GRPO (zero-copy LoRA KL + gradient checkpointing)"
+    if [[ "$RESUME" -eq 1 && -s "$GRPO_LORA" ]]; then
+        printf 'Skipping grpo (--resume): %s already exists.\n' "$GRPO_LORA"
+    else
+        GRPO_LORA_FLAGS=()
+        if [[ -n "$INIT_LORA" ]]; then
+            GRPO_LORA_FLAGS+=(--lora "$INIT_LORA")
+        elif [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$SFT_LORA" ]]; then
+            GRPO_LORA_FLAGS+=(--lora "$SFT_LORA")
+        fi
+        run_cli_logged "${LOG_DIR}/train_online_grpo.json" \
+            --train-online-grpo "$DEV_TASKS" \
+            "${COMMON_MODEL_FLAGS[@]}" \
+            "${COMMON_BUDGET_FLAGS[@]}" \
+            "${GC_FLAGS[@]+"${GC_FLAGS[@]}"}" \
+            "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+            "${GRPO_LORA_FLAGS[@]+"${GRPO_LORA_FLAGS[@]}"}" \
+            --iterations "$GRPO_ITERATIONS" \
+            --tasks-per-iter "$GRPO_TASKS_PER_ITER" \
+            --num-rollouts "$NUM_ROLLOUTS" \
+            --temperature "$TEMPERATURE" \
+            --top-p "$TOP_P" \
+            --batch-size "$GRPO_BATCH_SIZE" \
+            --grad-accum-steps "$GRPO_GRAD_ACCUM" \
+            --lr "$GRPO_LR" \
+            --clip-eps "$CLIP_EPS" \
+            --kl-beta "$KL_BETA" \
+            --lora-rank "$LORA_RANK" \
+            --lora-alpha "$LORA_ALPHA" \
+            --seed "$TRAIN_SEED" \
+            --rollout-log "$GRPO_ROLLOUTS" \
+            --output "$GRPO_LORA"
+    fi
+fi
+
+if stage_enabled eval; then
+    log_section "Stage 6: Held-out evaluation of trained GRPO LoRA adapter"
+    if [[ "$RESUME" -eq 1 && -s "$GRPO_CASES" ]]; then
+        printf 'Skipping eval (--resume): %s already exists.\n' "$GRPO_CASES"
+    else
+        EVAL_LORA_PATH="$GRPO_LORA"
+        if [[ -n "$INIT_LORA" && ! -s "$GRPO_LORA" ]]; then
+            EVAL_LORA_PATH="$INIT_LORA"
+        fi
+        run_cli_logged "${LOG_DIR}/grpo_eval_report.json" \
+            --run-eval "$EVAL_TASKS" \
+            "${COMMON_MODEL_FLAGS[@]}" \
+            "${COMMON_BUDGET_FLAGS[@]}" \
+            "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+            --lora "$EVAL_LORA_PATH" \
+            --current-best-lang "$BASELINE_BEST_LANG" \
+            --compiler "$C_COMPILER" \
+            --output "$GRPO_CASES"
+    fi
+fi
+
+if stage_enabled dsl_eval; then
+    log_section "Stage 7: Head-to-head R1 Typed Surface DSL evaluation (--current-best-lang dsl)"
+    if [[ "$RESUME" -eq 1 && -s "$DSL_EVAL_CASES" ]]; then
+        printf 'Skipping dsl_eval (--resume): %s already exists.\n' "$DSL_EVAL_CASES"
+    else
+        DSL_LORA_FLAGS=()
+        if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
+            DSL_LORA_FLAGS+=(--lora "$GRPO_LORA")
+        elif [[ -n "$INIT_LORA" ]]; then
+            DSL_LORA_FLAGS+=(--lora "$INIT_LORA")
+        fi
+        run_cli_logged "${LOG_DIR}/dsl_eval_report.json" \
+            --run-eval "$EVAL_TASKS" \
+            "${COMMON_MODEL_FLAGS[@]}" \
+            "${COMMON_BUDGET_FLAGS[@]}" \
+            "${DSL_LORA_FLAGS[@]+"${DSL_LORA_FLAGS[@]}"}" \
+            --current-best-lang dsl \
+            --constrain-tool-syntax \
+            --output "$DSL_EVAL_CASES"
+    fi
+fi
+
+if stage_enabled summary; then
+    log_section "Stage 8: Offline reference-checked report replay"
+    for pair in \
+        "baseline:${BASELINE_CASES}" \
+        "grpo:${GRPO_CASES}" \
+        "dsl_eval:${DSL_EVAL_CASES}"; do
+        label="${pair%%:*}"
+        cases_file="${pair#*:}"
+        if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$cases_file" ]]; then
+            run_cli_logged "${LOG_DIR}/replay_${label}.json" \
+                --eval-report "$cases_file" \
+                --eval-tasks "$EVAL_TASKS" \
+                --eval-development-tasks "$DEV_TASKS"
+        fi
+    done
+fi
+
+printf '\nPipeline finished. Artifacts saved under: %s\n' "$RUN_DIR"
