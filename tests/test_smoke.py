@@ -502,6 +502,7 @@ def test_cli_invalid_development_tasks_never_print_a_report(tmp_path: Path, caps
 
 def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path):
     import os
+    import shlex
     import shutil
     import subprocess
     import sys
@@ -554,6 +555,16 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--current-best-lang dsl" in out
     assert "--constrain-tool-syntax" in out
     assert "--dump-transcripts" in out
+    assert "baseline_transcripts.json" in out
+    assert "grpo_transcripts.json" in out
+    assert "dsl_eval_transcripts.json" in out
+    grpo_lines = [
+        line for line in out.splitlines() if "--train-online-grpo" in line
+    ]
+    assert len(grpo_lines) == 1
+    grpo_tokens = shlex.split(grpo_lines[0])
+    assert grpo_tokens[grpo_tokens.index("--languages") + 1] == "python,c"
+    assert grpo_tokens[grpo_tokens.index("--path") + 1] == "current_best"
     assert "--lr 5e-5" in out
     assert "--eval-report" in out
     assert "--allow-download" not in out
@@ -712,6 +723,7 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         "PROMPT_MODE",
         "--prompt-mode",
         "GRPO_LANGUAGES",
+        'GRPO_LANGUAGES = "python,c"',
         "--grpo-languages",
         "LENGTH_PENALTY",
         "--length-penalty",

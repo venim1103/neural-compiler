@@ -52,7 +52,7 @@ GRPO_TASKS_PER_ITER=8
 GRPO_BATCH_SIZE=4
 GRPO_GRAD_ACCUM=2
 GRPO_LR="2e-5"
-GRPO_LANGUAGES="python"
+GRPO_LANGUAGES="python,c"
 LENGTH_PENALTY="0.0"
 KL_BETA="0.02"
 CLIP_EPS="0.2"
@@ -119,7 +119,7 @@ Training options:
   --grpo-batch-size N           GRPO microbatch size (default: 4)
   --grpo-grad-accum N           GRPO gradient accumulation steps (default: 2)
   --grpo-lr FLOAT               GRPO learning rate (default: 2e-5)
-  --grpo-languages LIST         Comma-separated languages for online GRPO (default: python)
+  --grpo-languages LIST         Comma-separated languages for online GRPO (default: python,c)
   --length-penalty FLOAT        Per-generated-token reward penalty for collect/GRPO (default: 0.0)
   --kl-beta FLOAT               GRPO reference KL weight (default: 0.02)
   --clip-eps FLOAT              GRPO clip epsilon (default: 0.2)
@@ -314,15 +314,15 @@ fi
 DEV_TASKS="${RUN_DIR}/dev_tasks.json"
 EVAL_TASKS="${RUN_DIR}/eval_tasks.json"
 BASELINE_CASES="${RUN_DIR}/baseline_cases.json"
-BASELINE_TRANSCRIPTS="${RUN_DIR}/baseline_transcripts.jsonl"
+BASELINE_TRANSCRIPTS="${RUN_DIR}/baseline_transcripts.json"
 SFT_TRAJ="${RUN_DIR}/sft_trajectories.jsonl"
 SFT_LORA="${RUN_DIR}/sft_lora.safetensors"
 GRPO_ROLLOUTS="${RUN_DIR}/grpo_rollouts.jsonl"
 GRPO_LORA="${RUN_DIR}/grpo_lora.safetensors"
 GRPO_CASES="${RUN_DIR}/grpo_cases.json"
-GRPO_TRANSCRIPTS="${RUN_DIR}/grpo_transcripts.jsonl"
+GRPO_TRANSCRIPTS="${RUN_DIR}/grpo_transcripts.json"
 DSL_EVAL_CASES="${RUN_DIR}/dsl_eval_cases.json"
-DSL_EVAL_TRANSCRIPTS="${RUN_DIR}/dsl_eval_transcripts.jsonl"
+DSL_EVAL_TRANSCRIPTS="${RUN_DIR}/dsl_eval_transcripts.json"
 LOG_DIR="${RUN_DIR}/logs"
 
 if [[ "$DRY_RUN" -eq 0 ]]; then

@@ -669,21 +669,22 @@ def test_cli_length_penalty_flag_guard_validation_and_forwarding(
     assert seen_grpo == [(0.0005, ("c",), "current_best")]
 
 
+@pytest.mark.parametrize("transcript_name", ["transcripts.jsonl", "transcripts.json"])
 def test_cli_dump_transcripts_guard_validation_and_verbatim_capture(
-    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys, transcript_name: str
 ):
     import neural_compiler.eval as eval_pkg
     import neural_compiler.eval.runner as runner_mod
     from neural_compiler.bridge.session import LiveSession
 
     with pytest.raises(SystemExit) as exc:
-        main(["--version", "--dump-transcripts", str(tmp_path / "t.jsonl")])
+        main(["--version", "--dump-transcripts", str(tmp_path / transcript_name)])
     assert exc.value.code == 2
     assert "--dump-transcripts requires --run-eval" in capsys.readouterr().err
 
     tasks_file = tmp_path / "tasks.json"
     out_file = tmp_path / "cases.json"
-    transcript_file = tmp_path / "transcripts.jsonl"
+    transcript_file = tmp_path / transcript_name
     export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=1)
 
     def forbid_load(*args, **kwargs):
@@ -784,11 +785,16 @@ def test_cli_dump_transcripts_guard_validation_and_verbatim_capture(
         reloaded = load_case_results(handle)
     assert len(reloaded) == 3
 
-    # JSONL transcripts capture verbatim code, stdout, stderr, and returncode.
-    lines = [
-        json.loads(line)
-        for line in transcript_file.read_text(encoding="utf-8").splitlines()
-    ]
+    # JSON / JSONL transcripts capture verbatim code, stdout, stderr, and returncode.
+    if transcript_name.endswith(".json"):
+        payload = json.loads(transcript_file.read_text(encoding="utf-8"))
+        assert payload["schema_version"] == 1
+        lines = payload["transcripts"]
+    else:
+        lines = [
+            json.loads(line)
+            for line in transcript_file.read_text(encoding="utf-8").splitlines()
+        ]
     assert len(lines) == 3
     by_path = {entry["path"]: entry for entry in lines}
     assert by_path["no_tool"]["calls"] == []

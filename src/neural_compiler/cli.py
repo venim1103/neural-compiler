@@ -212,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         metavar="FILE",
-        help="Optional JSONL file to record per-case prompts, verbatim tool code, stdout/stderr, and answers during --run-eval",
+        help="Optional JSON (.json) or JSONL (.jsonl) file to record per-case prompts, verbatim tool code, stdout/stderr, and answers during --run-eval",
     )
     parser.add_argument(
         "--sft-only",
@@ -673,14 +673,33 @@ def main(argv: list[str] | None = None) -> int:
                 transcript_handle = stack.enter_context(
                     args.dump_transcripts.open("w", encoding="utf-8")
                 )
+                if args.dump_transcripts.suffix.lower() == ".json":
+                    transcript_records: list[dict[str, object]] = []
 
-                def _write_transcript(record: dict[str, object]) -> None:
-                    transcript_handle.write(
-                        json.dumps(record, sort_keys=True, allow_nan=False) + "\n"
-                    )
-                    transcript_handle.flush()
+                    def _flush_json_transcripts() -> None:
+                        json.dump(
+                            {
+                                "schema_version": 1,
+                                "transcripts": transcript_records,
+                            },
+                            transcript_handle,
+                            sort_keys=True,
+                            allow_nan=False,
+                        )
+                        transcript_handle.write("\n")
+                        transcript_handle.flush()
 
-                transcript_sink = _write_transcript
+                    stack.callback(_flush_json_transcripts)
+                    transcript_sink = transcript_records.append
+                else:
+
+                    def _write_transcript(record: dict[str, object]) -> None:
+                        transcript_handle.write(
+                            json.dumps(record, sort_keys=True, allow_nan=False) + "\n"
+                        )
+                        transcript_handle.flush()
+
+                    transcript_sink = _write_transcript
             results = run_matched_model(
                 tasks,
                 tokenizer,
