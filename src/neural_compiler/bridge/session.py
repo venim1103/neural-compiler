@@ -300,14 +300,20 @@ class LiveSession:
             self.model, self._prefix_tensor_versions, self._prefix_config
         )
 
-    @torch.no_grad()
-    def _forward(self, ids: Sequence[int]) -> None:
-        if not ids:
-            raise ValueError("Cannot prefill an empty token sequence")
-        _validate_token_ids(ids)
+    def _check_model_state(self) -> None:
         if not _is_eval_mode(self.model):
             raise ValueError("LiveSession requires a model in eval mode")
         self._check_prefix_model()
+
+    @torch.no_grad()
+    def _forward(self, ids: Sequence[int], *, check_model: bool = True) -> None:
+        if not ids:
+            raise ValueError("Cannot prefill an empty token sequence")
+        _validate_token_ids(ids)
+        if check_model:
+            self._check_model_state()
+        elif not self._cache_usable:
+            raise RuntimeError("Session is unusable after a failed forward")
         expected_cache_length = (
             0 if self.cache is None else self.cache.get_seq_length()
         ) + len(ids)
@@ -369,11 +375,10 @@ class LiveSession:
         on_token: Callable[[int], bool] | None = None,
     ) -> DecodeResult:
         _validate_decode_request(max_new_tokens, on_token)
-        if not _is_eval_mode(self.model):
-            raise ValueError("LiveSession requires a model in eval mode")
-        self._check_prefix_model()
+        # Validate eval mode, weights, and config once per turn rather than per token.
+        self._check_model_state()
         if self._pending is not None:
-            self._forward([self._pending])
+            self._forward([self._pending], check_model=False)
             self._pending = None
         sampled = []
         for _ in range(max_new_tokens):
@@ -412,7 +417,7 @@ class LiveSession:
                 return DecodeResult(tuple(sampled), "stop")
             if token in self._eos:
                 return DecodeResult(tuple(sampled), "eos")
-            self._forward([token])
+            self._forward([token], check_model=False)
             self._pending = None
         return DecodeResult(tuple(sampled), "length")
 

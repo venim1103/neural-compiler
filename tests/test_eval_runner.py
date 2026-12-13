@@ -190,6 +190,32 @@ def test_load_local_causal_lm_enforces_safe_defaults(monkeypatch):
         load_local_causal_lm("/local/qwen", dtype="fp8")
 
 
+def test_load_local_causal_lm_merges_chat_im_end_into_generation_eos(
+    tokenizer, hybrid_model, monkeypatch
+):
+    import neural_compiler.eval.runner as runner_mod
+
+    # Simulate Qwen/Qwen3.5-4B shipping only <|endoftext|> (id 1) in generation_config
+    # while assistant turns terminate with <|im_end|> (tokenizer.eos_token_id).
+    im_end_id = tokenizer.encode("<|im_end|>", add_special_tokens=False)[0]
+    assert im_end_id != 1
+    hybrid_model.generation_config.eos_token_id = 1
+
+    monkeypatch.setattr(
+        runner_mod.AutoTokenizer,
+        "from_pretrained",
+        staticmethod(lambda ref, **kw: tokenizer),
+    )
+    monkeypatch.setattr(
+        runner_mod.AutoModelForCausalLM,
+        "from_pretrained",
+        staticmethod(lambda ref, **kw: hybrid_model),
+    )
+
+    _, loaded = load_local_causal_lm("/local/qwen35", dtype="float32")
+    assert loaded.generation_config.eos_token_id == [1, im_end_id]
+
+
 def test_run_matched_model_end_to_end_on_tiny_cpu_hybrid(tokenizer, hybrid_model):
     tasks = generate_family_tasks("gcd_lcm_pair", count=1, seed=5)
     budgets = Budgets(

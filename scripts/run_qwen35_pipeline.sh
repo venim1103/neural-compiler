@@ -32,7 +32,7 @@ TRAIN_SEED=42
 
 MAX_GENERATED_TOKENS=1024
 MAX_CALLS=5
-WALL_SECONDS=60
+WALL_SECONDS=120
 EXEC_TIMEOUT=20
 BASELINE_BEST_LANG="c"
 C_COMPILER="tcc"
@@ -96,7 +96,7 @@ Cohort & budget options:
   --train-seed N                Seed for sampling/training (default: 42)
   --max-generated-tokens N      Per-case/turn token budget (default: 1024)
   --max-calls N                 Max serial tool calls per case (default: 5)
-  --wall-seconds SEC            Per-case wall-clock budget (default: 60)
+  --wall-seconds SEC            Per-case wall-clock budget (default: 120)
   --timeout SEC                 Per-tool execution timeout (default: 20)
   --baseline-best-lang LANG     current_best language for baseline/eval (default: c)
   --compiler COMPILER           C compiler inside jail: gcc|tcc (default: tcc)

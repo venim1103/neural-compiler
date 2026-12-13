@@ -84,6 +84,45 @@ def make_device_synchronizer(model: PreTrainedModel) -> Callable[[], None]:
     return lambda: None
 
 
+def _ensure_chat_eos_tokens(
+    tokenizer: PreTrainedTokenizerBase, model: PreTrainedModel
+) -> None:
+    """Ensure `model.generation_config.eos_token_id` includes chat turn-end EOS.
+
+    Models such as `Qwen/Qwen3.5-4B` can ship `generation_config.eos_token_id`
+    with only `<|endoftext|>` while terminating assistant turns with `<|im_end|>`
+    (`tokenizer.eos_token_id`). Merging both lets `LiveSession` stop at the
+    assistant turn boundary without leaving `<|im_end|>` in the final answer.
+    """
+    gen_config = getattr(model, "generation_config", None)
+    if gen_config is None:
+        return
+    raw_eos = getattr(gen_config, "eos_token_id", None)
+    eos_ids: list[int] = []
+    if type(raw_eos) is int:
+        eos_ids.append(raw_eos)
+    elif isinstance(raw_eos, list):
+        if not all(type(item) is int for item in raw_eos):
+            return
+        eos_ids.extend(raw_eos)
+    elif raw_eos is not None:
+        return
+
+    extra_ids: list[int] = []
+    tok_eos = getattr(tokenizer, "eos_token_id", None)
+    if type(tok_eos) is int:
+        extra_ids.append(tok_eos)
+    encode = getattr(tokenizer, "encode", None)
+    if callable(encode):
+        im_end = encode("<|im_end|>", add_special_tokens=False)
+        if isinstance(im_end, list) and len(im_end) == 1 and type(im_end[0]) is int:
+            extra_ids.append(im_end[0])
+
+    merged = list(dict.fromkeys([*eos_ids, *extra_ids]))
+    if merged and merged != eos_ids:
+        gen_config.eos_token_id = merged[0] if len(merged) == 1 else merged
+
+
 def load_local_causal_lm(
     model_path: str | Path,
     *,
@@ -124,6 +163,7 @@ def load_local_causal_lm(
     if device_map is not None:
         load_kwargs["device_map"] = device_map
     model = AutoModelForCausalLM.from_pretrained(model_ref, **load_kwargs).eval()
+    _ensure_chat_eos_tokens(tokenizer, model)
     if lora_path is not None:
         from neural_compiler.train.lora import load_lora_weights, merge_lora
 

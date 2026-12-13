@@ -710,3 +710,23 @@ def test_checkpoint_store_prefix_resumption_preserves_pending_boundary(
     assert prefilled_cold == 3
     assert cold.tokens == (9, 8, 7)
     assert_reference(cold)
+
+
+def test_decode_until_checks_model_state_once_per_turn(hybrid_model, monkeypatch):
+    from neural_compiler.bridge import session as session_mod
+
+    session = LiveSession(hybrid_model, [1, 2, 3])
+    checks = 0
+    original_validate = session_mod._validate_prefix_model
+
+    def counting_validate(*args, **kwargs):
+        nonlocal checks
+        checks += 1
+        return original_validate(*args, **kwargs)
+
+    monkeypatch.setattr(session_mod, "_validate_prefix_model", counting_validate)
+    monkeypatch.setattr(session, "_next_token", lambda: 4)
+    decoded = session.decode_until(5)
+    assert decoded.reason == "length" and len(decoded.token_ids) == 5
+    assert checks == 1
+
