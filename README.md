@@ -320,3 +320,24 @@ python scripts/benchmark_tiers.py --reps 5 --warmup 1 --output .runs/tier_benchm
 # Optional: use a locally cached Qwen3.5 tokenizer for exact BPE token counts
 python scripts/benchmark_tiers.py --tokenizer Qwen/Qwen3.5-4B --tokens-only
 ```
+
+### GPU Serving Continuation Comparison (`live_pause_resume` vs `prefix_cached_resubmission` vs `full_reprefill_resubmission`)
+
+Compare all three P0 serving strategies on `Qwen/Qwen3.5-4B` under identical tasks, prompts, checkers, and token/wall-clock budgets, saving strict schema-v1 `serving_cases` evidence replayable with `--serving-report`:
+
+```bash
+# Preview resolved configuration offline without loading a model
+python scripts/benchmark_serving.py --dry-run
+
+# Run on a GPU host / Colab (use --allow-download if Qwen3.5-4B is not cached yet)
+python scripts/benchmark_serving.py \
+  --model Qwen/Qwen3.5-4B --dtype bfloat16 --device-map cuda \
+  --families held_out --per-family 2 --seed 1 \
+  --tasks-out .runs/serving_tasks.json \
+  --output .runs/serving_cases.json \
+  --summary-out .runs/serving_summary.json
+
+# Replay the saved schema-v1 serving evidence offline via the CLI
+neural-compiler --serving-report .runs/serving_cases.json \
+  --eval-tasks .runs/serving_tasks.json
+```

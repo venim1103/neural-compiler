@@ -109,7 +109,7 @@ class DecodeResult:
 
 @dataclass(frozen=True)
 class SessionCheckpoint:
-    """Process-local CPU snapshot; private tensors are never lent to resumed sessions."""
+    """Process-local hybrid snapshot; private tensors are never lent to resumed sessions."""
 
     model: PreTrainedModel
     tokens: tuple[int, ...]
@@ -125,17 +125,21 @@ class SessionCheckpoint:
 def _snapshot_bytes(cache: Cache, logits: torch.Tensor) -> int:
     if type(cache) is not DynamicCache or cache.offloading:
         raise ValueError("Checkpoints support only non-offloaded DynamicCache")
-    storages = {}
+    storages: dict[tuple[torch.device, int], int] = {}
 
-    def checked_storage(value: torch.Tensor) -> torch.UntypedStorage:
-        if value.device.type != "cpu" or value.requires_grad:
-            raise ValueError("Checkpoints require CPU inference tensors")
-        return value.untyped_storage()
+    def checked_storage(
+        value: torch.Tensor,
+    ) -> tuple[torch.device, torch.UntypedStorage]:
+        if value.device.type not in ("cpu", "cuda", "mps") or value.requires_grad:
+            raise ValueError(
+                "Checkpoints require inference tensors on cpu, cuda, or mps"
+            )
+        return value.device, value.untyped_storage()
 
     def count(value) -> None:
         if isinstance(value, torch.Tensor):
-            storage = checked_storage(value)
-            storages[storage.data_ptr()] = storage.nbytes()
+            device, storage = checked_storage(value)
+            storages[(device, storage.data_ptr())] = storage.nbytes()
         elif isinstance(value, (tuple, list)):
             for item in value:
                 count(item)
@@ -269,10 +273,11 @@ class LiveSession:
         self._eos = set(eos)
         self._forward(self._tokens)
         self._prefix_config = _model_configuration(model)
-        # Other live-model paths remain usable, but cannot supply CPU checkpoints.
+        # Unversioned inference-mode models remain usable, but cannot supply checkpoints.
         tensors = [*model.parameters(), *model.buffers()]
-        if model.device.type == "cpu" and all(
-            not tensor.is_inference() for tensor in tensors
+        if all(
+            tensor.device.type in ("cpu", "cuda", "mps") and not tensor.is_inference()
+            for tensor in tensors
         ):
             self._prefix_tensor_versions = _tensor_versions(model)
 
@@ -444,7 +449,7 @@ class LiveSession:
                 "Cache length does not match the exact sampled-token boundary"
             )
         if self._prefix_tensor_versions is None or self._prefix_config is None:
-            raise RuntimeError("Checkpoints require a version-tracked CPU model")
+            raise RuntimeError("Checkpoints require a version-tracked model")
         return SessionCheckpoint(
             self.model,
             self.tokens,

@@ -998,6 +998,33 @@ Offline Smoke, and zero-skip Linux `cgroup2` containment CI
 
 [ci-bench-tiers-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49058893820
 
+### 2026-12-13: reproducible GPU/CPU serving continuation benchmark and CUDA/MPS hybrid checkpointing
+
+Enabled CUDA/MPS hybrid cache checkpointing and added a reproducible serving
+comparison script emitting strict schema-v1 `serving_cases` evidence, verified
+green across all 3 CI jobs ([mcp-ci-test #49061609687][ci-bench-serving-2026-12-13]):
+
+- **CUDA/MPS hybrid checkpoints (`bridge/session.py`):**
+  Extended `_snapshot_bytes()` and `LiveSession` version-tracking admission from
+  CPU-only to detached inference tensors on `cpu`, `cuda`, or `mps` (keying
+  unique storages by `(device, data_ptr)` while continuing to reject `meta` and
+  `requires_grad` tensors) so `prefix_cached_resubmission` runs natively on GPUs.
+- **Serving comparison script (`scripts/benchmark_serving.py`, `README.md`):**
+  Compares `live_pause_resume`, `prefix_cached_resubmission`, and
+  `full_reprefill_resubmission` under identical tasks, prompts, checkers, and
+  budgets with offline-by-default model loading, `--dry-run`, untimed warmup
+  (`--warmup-cases`), optional `--lora`, 4B-sized store caps (`--max-store-mb`,
+  `--max-checkpoint-mb`), schema-v1 `serving_cases` output (`--output`,
+  `--omit-logits`), non-throwing `logit_diagnostics`, and opt-in strict
+  `validate_serving_logits()` (`--check-logits`).
+- **Verification (`tests/test_benchmark_serving.py`):**
+  Verified `--dry-run`, CLI guards, end-to-end 3-mode comparison with exact
+  boundary parity and `neural-compiler --serving-report --eval-tasks
+  --check-serving-logits` replay, `--omit-logits` round-trip, and
+  `_snapshot_bytes` `meta`/`requires_grad` rejection.
+
+[ci-bench-serving-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49061609687
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints
