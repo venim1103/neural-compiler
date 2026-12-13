@@ -37,11 +37,13 @@ from .harness import (
     EvaluationHarness,
     Executor,
     Path,
+    PromptMode,
     Task,
     _PATHS,
     _pairs_by_family,
     _paired_comparison,
     _paired_observation_coverage,
+    _validate_prompt_mode,
     _validate_tool_description,
     summarize,
 )
@@ -330,6 +332,7 @@ def run_serving_comparison(
     max_store_bytes: int = 256 * 1024 * 1024,
     max_store_entries: int = 32,
     max_checkpoint_bytes: int | None = None,
+    prompt_mode: PromptMode = "neutral",
     on_token_factory: Callable[[Task, ServingMode], Callable[[LiveSession], int]]
     | None = None,
 ) -> tuple[ServingCaseResult, ...]:
@@ -350,6 +353,7 @@ def run_serving_comparison(
     if len({task.case_id for task in tasks}) != len(tasks):
         raise ValueError("Tasks must have unique case IDs")
     _validate_tool_description(tool_description)
+    resolved_prompt_mode = _validate_prompt_mode(prompt_mode)
     _validate_store_limits(max_store_bytes, max_store_entries)
     if on_token_factory is not None and not callable(on_token_factory):
         raise ValueError("on_token_factory must be callable")
@@ -395,6 +399,7 @@ def run_serving_comparison(
             budgets=budgets,
             executor=executor,
             tool_description=tool_description,
+            prompt_mode=resolved_prompt_mode,
         )
         case_result = harness.run(task, path)
         logit_prefix_tokens = None

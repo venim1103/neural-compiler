@@ -28,8 +28,10 @@ from .harness import (
     Executor,
     Outcome,
     Path as EvalPath,
+    PromptMode,
     Task,
     _PATHS,
+    _validate_prompt_mode,
 )
 from .records import _call, _integer, _number, _object, _reject_constant, _string, _unique_object
 from .runner import make_device_synchronizer
@@ -205,6 +207,7 @@ def collect_trajectories(
     record_logprobs: bool = True,
     reward_config: RewardConfig = RewardConfig(),
     logit_processor: Callable[[tuple[int, ...], object], object] | None = None,
+    prompt_mode: PromptMode = "neutral",
     synchronize: Callable[[], None] | None = None,
 ) -> tuple[TrajectoryRecord, ...]:
     """Collect verified masked trajectories across tasks and rollouts."""
@@ -226,6 +229,7 @@ def collect_trajectories(
         raise ValueError("record_logprobs must be a boolean")
     if logit_processor is not None and not callable(logit_processor):
         raise ValueError("logit_processor must be callable or None")
+    resolved_prompt_mode = _validate_prompt_mode(prompt_mode)
     languages = _validate_allowed_languages(allowed_languages)
     sync = make_device_synchronizer(model) if synchronize is None else synchronize
 
@@ -280,6 +284,7 @@ def collect_trajectories(
                 tool_description=tool_description,
                 allowed_languages=languages,
                 language_executor=lang_exec,
+                prompt_mode=resolved_prompt_mode,
             )
             case = harness.run(task, path)
             reward = compute_execution_reward(case, reward_config)

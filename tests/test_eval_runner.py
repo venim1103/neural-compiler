@@ -513,3 +513,54 @@ def test_cli_run_eval_preflights_output_before_loading_model(
             ]
         )
     assert capsys.readouterr().out == ""
+
+
+def test_cli_prompt_mode_flag_guard_and_forwarding(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.eval.runner as runner_mod
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--prompt-mode", "compiler"])
+    assert exc.value.code == 2
+    assert "--prompt-mode requires" in capsys.readouterr().err
+
+    tasks_file = tmp_path / "tasks.json"
+    out_file = tmp_path / "out.json"
+    export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=1)
+
+    seen_modes: list[str] = []
+    orig_run_matched = runner_mod.run_matched_model
+
+    def spy_run_matched(*args, **kwargs):
+        seen_modes.append(kwargs["prompt_mode"])
+        return orig_run_matched(*args, **kwargs)
+
+    fake_loader = lambda ref, **kw: (tokenizer, hybrid_model)  # noqa: E731
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", fake_loader)
+    monkeypatch.setattr(runner_mod, "load_local_causal_lm", fake_loader)
+    monkeypatch.setattr(eval_pkg, "run_matched_model", spy_run_matched)
+    monkeypatch.setattr(runner_mod, "run_matched_model", spy_run_matched)
+
+    rc = main(
+        [
+            "--run-eval",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(out_file),
+            "--prompt-mode",
+            "compiler",
+            "--max-generated-tokens",
+            "4",
+            "--max-calls",
+            "1",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc == 0
+    assert seen_modes == ["compiler"]
+

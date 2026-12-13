@@ -10,12 +10,14 @@ from .families import (
 )
 from .harness import (
     ALL_OUTCOMES,
+    ALL_PROMPT_MODES,
     Budgets,
     CallRecord,
     CaseResult,
     EvaluationHarness,
     IntegerChecker,
     IntegerSequenceChecker,
+    PromptMode,
     RationalChecker,
     Task,
     inspect_task_overlap,
@@ -62,6 +64,7 @@ from .trajectories import (
 
 __all__ = [
     "ALL_OUTCOMES",
+    "ALL_PROMPT_MODES",
     "ALL_SERVING_MODES",
     "ALL_SYNTHETIC_FAMILIES",
     "Budgets",
@@ -74,6 +77,7 @@ __all__ = [
     "IntegerSequenceChecker",
     "LivePauseResumeSession",
     "PrefixCachedSession",
+    "PromptMode",
     "RationalChecker",
     "RewardConfig",
     "SYNTHETIC_FAMILIES",

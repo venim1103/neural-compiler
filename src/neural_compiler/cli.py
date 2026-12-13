@@ -195,6 +195,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Evaluation path for --collect-trajectories (default: python_tool)",
     )
     parser.add_argument(
+        "--prompt-mode",
+        choices=("neutral", "compiler"),
+        default=None,
+        help="System prompt style for --run-eval, --collect-trajectories, or --train-online-grpo (default: neutral)",
+    )
+    parser.add_argument(
         "--sft-only",
         action="store_true",
         help="Filter saved rollouts with filter_sft_trajectories in --collect-trajectories",
@@ -474,6 +480,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--constrain-tool-syntax cannot be combined with --path no_tool"
         )
+    if args.prompt_mode is not None and not (args.run_eval or rollout_action):
+        parser.error(
+            "--prompt-mode requires --run-eval, --collect-trajectories, or --train-online-grpo"
+        )
     for flag, value in (
         ("--num-rollouts", args.num_rollouts),
         ("--temperature", args.temperature),
@@ -636,6 +646,7 @@ def main(argv: list[str] | None = None) -> int:
             current_best_language=best_lang,
             tool_logit_processor=tool_constraint,
             current_best_logit_processor=best_constraint,
+            prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
         )
         with args.output.open("w", encoding="utf-8") as destination:
             dump_case_results(results, destination)
@@ -715,6 +726,7 @@ def main(argv: list[str] | None = None) -> int:
             policy=policy,
             allowed_languages=allowed_langs,
             logit_processor=constraint,
+            prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
         )
         saved = (
             filter_sft_trajectories(
@@ -888,6 +900,7 @@ def main(argv: list[str] | None = None) -> int:
             budgets=budgets,
             train=train_cfg,
             grpo=grpo_cfg,
+            prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
         )
         from neural_compiler.bridge.protocol import _validate_allowed_languages
 

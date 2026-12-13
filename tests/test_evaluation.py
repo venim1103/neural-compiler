@@ -1790,3 +1790,57 @@ def test_summarize_quantiles_wilson_ci_and_paired_deltas():
     assert delta["accuracy_delta"] == pytest.approx(0.5)
     assert delta["elapsed_delta_mean_seconds"] == pytest.approx(-3.75)
     assert delta["elapsed_delta_p50_seconds"] == pytest.approx(-3.0)
+
+
+def test_compiler_prompt_mode_guides_tool_paths_and_validates_mode(
+    tokenizer, hybrid_model, monkeypatch
+):
+    task = Task("prompt-mode", "unit", "Compute 6 * 7.", IntegerChecker(42))
+    seen_prompts: dict[str, str] = {}
+
+    def run_path(path: str, allowed_languages: tuple[str, ...] = ("python",)) -> None:
+        scripted = iter(
+            tokenizer.encode("Final answer: 42<|im_end|>", add_special_tokens=False)
+        )
+        monkeypatch.setattr(LiveSession, "_next_token", lambda _: next(scripted))
+
+        def factory(ids):
+            seen_prompts[f"{path}:{','.join(allowed_languages)}"] = tokenizer.decode(
+                ids, skip_special_tokens=False
+            )
+            return LiveSession(hybrid_model, ids)
+
+        runner = EvaluationHarness(
+            tokenizer,
+            factory,
+            lambda: None,
+            allowed_languages=allowed_languages,  # type: ignore[arg-type]
+            language_executor=(
+                (lambda lang, code, timeout: ExecutionResult("ok", "42\n"))
+                if len(allowed_languages) > 1
+                else None
+            ),
+            prompt_mode="compiler",
+        )
+        res = runner.run(task, path)  # type: ignore[arg-type]
+        assert res.outcome == "correct"
+
+    run_path("no_tool")
+    run_path("python_tool")
+    run_path("current_best", ("c",))
+    run_path("current_best", ("python", "c"))
+
+    assert "Solve the task concisely." in seen_prompts["no_tool:python"]
+    assert "calling the run tool" not in seen_prompts["no_tool:python"]
+    assert "short python program" in seen_prompts["python_tool:python"]
+    assert "short c program" in seen_prompts["current_best:c"]
+    assert "one of (python, c)" in seen_prompts["current_best:python,c"]
+
+    with pytest.raises(ValueError, match="Unsupported prompt_mode"):
+        EvaluationHarness(
+            tokenizer,
+            lambda ids: pytest.fail("Must not prefill"),
+            lambda: None,
+            prompt_mode="bogus",  # type: ignore[arg-type]
+        )
+

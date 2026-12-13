@@ -18,8 +18,10 @@ from neural_compiler.eval.harness import (
     Budgets,
     Executor,
     Path as EvalPath,
+    PromptMode,
     Task,
     _PATHS,
+    _validate_prompt_mode,
 )
 from neural_compiler.eval.trajectories import (
     RewardConfig,
@@ -54,6 +56,7 @@ class OnlineGRPOConfig:
     reward: RewardConfig = RewardConfig()
     train: TrainConfig = TrainConfig()
     grpo: GRPOConfig = GRPOConfig()
+    prompt_mode: PromptMode = "neutral"
 
     def __post_init__(self) -> None:
         if type(self.iterations) is not int or self.iterations <= 0:
@@ -76,6 +79,7 @@ class OnlineGRPOConfig:
             raise TypeError("train must be a TrainConfig instance")
         if not isinstance(self.grpo, GRPOConfig):
             raise TypeError("grpo must be a GRPOConfig instance")
+        _validate_prompt_mode(self.prompt_mode)
 
 
 @dataclass(frozen=True)
@@ -218,6 +222,7 @@ def run_online_grpo(
                 record_logprobs=True,
                 reward_config=config.reward,
                 logit_processor=logit_processor,  # type: ignore[arg-type]
+                prompt_mode=config.prompt_mode,
                 synchronize=synchronize,
             )
             if log_dest is not None:

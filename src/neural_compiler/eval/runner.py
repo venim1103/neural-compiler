@@ -29,7 +29,9 @@ from .harness import (
     EvaluationHarness,
     Executor,
     Path as EvalPath,
+    PromptMode,
     Task,
+    _validate_prompt_mode,
     inspect_task_overlap,
     run_matched,
 )
@@ -211,6 +213,7 @@ def run_matched_model(
         [tuple[int, ...], torch.Tensor], torch.Tensor
     ]
     | None = None,
+    prompt_mode: PromptMode = "neutral",
     synchronize: Callable[[], None] | None = None,
 ) -> tuple[CaseResult, ...]:
     """Run matched `no_tool`, `python_tool`, and `current_best` paths on `model`.
@@ -236,6 +239,7 @@ def run_matched_model(
         current_best_logit_processor
     ):
         raise ValueError("current_best_logit_processor must be callable or None")
+    resolved_prompt_mode = _validate_prompt_mode(prompt_mode)
     best_languages = (
         (current_best_language,)
         if current_best_languages is None
@@ -290,6 +294,7 @@ def run_matched_model(
             sync,
             budgets=budgets,
             executor=py_exec,
+            prompt_mode=resolved_prompt_mode,
         ),
         "python_tool": EvaluationHarness(
             tokenizer,
@@ -297,6 +302,7 @@ def run_matched_model(
             sync,
             budgets=budgets,
             executor=py_exec,
+            prompt_mode=resolved_prompt_mode,
         ),
         "current_best": EvaluationHarness(
             tokenizer,
@@ -307,6 +313,7 @@ def run_matched_model(
             tool_description=current_best_tool_description,
             allowed_languages=best_languages,
             language_executor=best_lang_exec,  # type: ignore[arg-type]
+            prompt_mode=resolved_prompt_mode,
         ),
     }
     return run_matched(tasks, runners)

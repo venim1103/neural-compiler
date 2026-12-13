@@ -102,6 +102,7 @@ def _collect_environment_manifest(
     task_count: int,
     max_store_bytes: int,
     max_checkpoint_bytes: int,
+    prompt_mode: str = "neutral",
 ) -> dict[str, object]:
     repo_root = Path(__file__).resolve().parents[1]
     git_sha: str | None = None
@@ -141,6 +142,7 @@ def _collect_environment_manifest(
         "tasks": task_count,
         "max_store_bytes": max_store_bytes,
         "max_checkpoint_bytes": max_checkpoint_bytes,
+        "prompt_mode": prompt_mode,
     }
 
 
@@ -365,6 +367,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Comma list of serving modes (`live`, `prefix`, `full`, or full names; default: all)",
     )
     parser.add_argument(
+        "--prompt-mode",
+        choices=("neutral", "compiler"),
+        default="neutral",
+        help="System prompt style (`neutral` or `compiler`; default: neutral)",
+    )
+    parser.add_argument(
         "--max-store-mb",
         type=int,
         default=1024,
@@ -511,6 +519,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         task_count=len(tasks),
         max_store_bytes=max_store_bytes,
         max_checkpoint_bytes=max_checkpoint_bytes,
+        prompt_mode=args.prompt_mode,
     )
 
     if args.dry_run:
@@ -565,6 +574,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_store_bytes=max_store_bytes,
             max_store_entries=args.max_store_entries,
             max_checkpoint_bytes=max_checkpoint_bytes,
+            prompt_mode=args.prompt_mode,
         )
 
     results = run_serving_comparison(
@@ -579,6 +589,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_store_bytes=max_store_bytes,
         max_store_entries=args.max_store_entries,
         max_checkpoint_bytes=max_checkpoint_bytes,
+        prompt_mode=args.prompt_mode,
     )
 
     logit_diagnostics = compute_logit_diagnostics(results)

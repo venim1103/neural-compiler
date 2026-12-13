@@ -36,6 +36,7 @@ WALL_SECONDS=120
 EXEC_TIMEOUT=20
 BASELINE_BEST_LANG="c"
 C_COMPILER="tcc"
+PROMPT_MODE="neutral"
 
 NUM_ROLLOUTS=4
 TEMPERATURE="0.7"
@@ -100,6 +101,7 @@ Cohort & budget options:
   --timeout SEC                 Per-tool execution timeout (default: 20)
   --baseline-best-lang LANG     current_best language for baseline/eval (default: c)
   --compiler COMPILER           C compiler inside jail: gcc|tcc (default: tcc)
+  --prompt-mode MODE            System prompt style: neutral|compiler (default: neutral)
   --constrain-tool-syntax       Enable ToolCallSyntaxConstraint during baseline/collect/grpo/eval
 
 Training options:
@@ -149,6 +151,7 @@ while [[ $# -gt 0 ]]; do
         --timeout) require_value "$1" "$#"; EXEC_TIMEOUT="$2"; shift 2 ;;
         --baseline-best-lang) require_value "$1" "$#"; BASELINE_BEST_LANG="$2"; shift 2 ;;
         --compiler) require_value "$1" "$#"; C_COMPILER="$2"; shift 2 ;;
+        --prompt-mode) require_value "$1" "$#"; PROMPT_MODE="$2"; shift 2 ;;
         --num-rollouts) require_value "$1" "$#"; NUM_ROLLOUTS="$2"; shift 2 ;;
         --temperature) require_value "$1" "$#"; TEMPERATURE="$2"; shift 2 ;;
         --top-p) require_value "$1" "$#"; TOP_P="$2"; shift 2 ;;
@@ -185,6 +188,11 @@ done
 if [[ -z "$PYTHON_BIN" ]]; then
     printf 'Error: python3/python not found on PATH.\n' >&2
     exit 1
+fi
+
+if [[ "$PROMPT_MODE" != "neutral" && "$PROMPT_MODE" != "compiler" ]]; then
+    printf 'Error: unsupported --prompt-mode %s (valid: neutral, compiler)\n' "$PROMPT_MODE" >&2
+    exit 2
 fi
 
 is_valid_stage() {
@@ -264,6 +272,7 @@ COMMON_BUDGET_FLAGS=(
     --max-calls "$MAX_CALLS"
     --wall-seconds "$WALL_SECONDS"
     --timeout "$EXEC_TIMEOUT"
+    --prompt-mode "$PROMPT_MODE"
 )
 
 CONSTRAIN_FLAGS=()
@@ -459,13 +468,29 @@ if stage_enabled sft; then
             printf 'Hint: inspect %s or increase --num-rollouts / --per-family.\n' "${LOG_DIR}/collect_sft.json" >&2
             exit 1
         fi
+        EFFECTIVE_SFT_GRAD_ACCUM="$SFT_GRAD_ACCUM"
+        if [[ "$DRY_RUN" -eq 0 && -s "$SFT_TRAJ" ]]; then
+            SFT_RECORDS="$(wc -l < "$SFT_TRAJ" | tr -d '[:space:]')"
+            SFT_MICROBATCHES=$(( (SFT_RECORDS + SFT_BATCH_SIZE - 1) / SFT_BATCH_SIZE ))
+            if [[ "$SFT_MICROBATCHES" -gt 0 && "$EFFECTIVE_SFT_GRAD_ACCUM" -gt 1 ]]; then
+                if [[ "$SFT_MICROBATCHES" -le 4 ]]; then
+                    EFFECTIVE_SFT_GRAD_ACCUM=1
+                elif [[ $(( SFT_MICROBATCHES / EFFECTIVE_SFT_GRAD_ACCUM )) -lt 2 ]]; then
+                    EFFECTIVE_SFT_GRAD_ACCUM=$(( SFT_MICROBATCHES / 2 ))
+                fi
+                if [[ "$EFFECTIVE_SFT_GRAD_ACCUM" -ne "$SFT_GRAD_ACCUM" ]]; then
+                    printf 'Auto-capping SFT grad_accum %d -> %d for %d trajectories (batch_size=%d)\n' \
+                        "$SFT_GRAD_ACCUM" "$EFFECTIVE_SFT_GRAD_ACCUM" "$SFT_RECORDS" "$SFT_BATCH_SIZE"
+                fi
+            fi
+        fi
         run_cli_logged "${LOG_DIR}/train_sft.json" \
             --train-sft "$SFT_TRAJ" \
             "${COMMON_MODEL_FLAGS[@]}" \
             "${GC_FLAGS[@]+"${GC_FLAGS[@]}"}" \
             --epochs "$SFT_EPOCHS" \
             --batch-size "$SFT_BATCH_SIZE" \
-            --grad-accum-steps "$SFT_GRAD_ACCUM" \
+            --grad-accum-steps "$EFFECTIVE_SFT_GRAD_ACCUM" \
             --lr "$SFT_LR" \
             --lora-rank "$LORA_RANK" \
             --lora-alpha "$LORA_ALPHA" \

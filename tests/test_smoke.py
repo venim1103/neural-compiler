@@ -568,6 +568,34 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert bad_stage.returncode == 2
     assert "unknown stage" in bad_stage.stderr
 
+    bad_prompt = subprocess.run(
+        [bash, str(script), "--dry-run", "--prompt-mode", "bogus"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert bad_prompt.returncode == 2
+    assert "unsupported --prompt-mode" in bad_prompt.stderr
+
+    compiler_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--prompt-mode",
+            "compiler",
+            "--stages",
+            "baseline,collect,grpo",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert compiler_dry.returncode == 0, compiler_dry.stderr
+    assert "--prompt-mode compiler" in compiler_dry.stdout
+
     # 4. Real offline execution of the `cohorts` stage exports disjoint schema-v1 JSON.
     cohort_dir = tmp_path / "cohort_run"
     cohort_proc = subprocess.run(
@@ -636,6 +664,8 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         "fla-core==0.6.0",
         "causal-conv1d",
         "get_device_capability",
+        "PROMPT_MODE",
+        "--prompt-mode",
         "--no-gradient-checkpointing",
         "scripts/run_qwen35_pipeline.sh",
         "scripts/benchmark_tiers.py",

@@ -33,6 +33,8 @@ from neural_compiler.bridge.session import (
 
 Path = Literal["no_tool", "python_tool", "current_best"]
 _PATHS: tuple[Path, ...] = ("no_tool", "python_tool", "current_best")
+PromptMode = Literal["neutral", "compiler"]
+ALL_PROMPT_MODES: tuple[PromptMode, ...] = ("neutral", "compiler")
 Outcome = Literal[
     "correct",
     "wrong_answer",
@@ -378,6 +380,40 @@ def _validate_tool_description(description: str | None) -> None:
         raise ValueError("tool_description must be a non-empty string")
 
 
+def _validate_prompt_mode(prompt_mode: str) -> PromptMode:
+    if not isinstance(prompt_mode, str) or prompt_mode not in ALL_PROMPT_MODES:
+        raise ValueError(
+            f"Unsupported prompt_mode {prompt_mode!r}; expected one of {ALL_PROMPT_MODES}"
+        )
+    return prompt_mode  # type: ignore[return-value]
+
+
+def _build_system_prompt(
+    task: Task,
+    path: Path,
+    prompt_mode: PromptMode,
+    allowed_languages: tuple[Language, ...],
+) -> str:
+    if prompt_mode == "neutral":
+        return f"Solve the task. End your response with Final answer: {task.answer_format}."
+    if path == "no_tool":
+        return (
+            "Solve the task concisely. "
+            f"End your response with Final answer: {task.answer_format}."
+        )
+    lang_hint = (
+        allowed_languages[0]
+        if len(allowed_languages) == 1
+        else f"one of ({', '.join(allowed_languages)})"
+    )
+    return (
+        f"Solve the task by immediately calling the run tool with a short {lang_hint} "
+        "program that prints only the final result. Do not do arithmetic by hand or "
+        "write markdown code blocks. After receiving the tool result, immediately "
+        f"respond with Final answer: {task.answer_format}."
+    )
+
+
 class EvaluationHarness:
     """Same tasks, prompts, checker and budgets across caller-labelled paths.
 
@@ -404,8 +440,10 @@ class EvaluationHarness:
         allowed_languages: Sequence[Language] = ("python",),
         language_executor: Callable[[Language, str, float], ExecutionResult]
         | None = None,
+        prompt_mode: PromptMode = "neutral",
     ):
         _validate_tool_description(tool_description)
+        self._prompt_mode: PromptMode = _validate_prompt_mode(prompt_mode)
         self._allowed_languages = _validate_allowed_languages(allowed_languages)
         if len(self._allowed_languages) > 1 and language_executor is None:
             raise ValueError(
@@ -466,7 +504,9 @@ class EvaluationHarness:
             return call is not None
 
         try:
-            system_prompt = f"Solve the task. End your response with Final answer: {task.answer_format}."
+            system_prompt = _build_system_prompt(
+                task, path, self._prompt_mode, self._allowed_languages
+            )
             prompt = self.tokenizer.apply_chat_template(
                 [
                     {"role": "system", "content": system_prompt},

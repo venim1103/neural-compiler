@@ -241,3 +241,20 @@ def test_snapshot_bytes_rejects_meta_and_grad_tensors(hybrid_model) -> None:
     meta_logits = torch.empty((1, 8), device="meta")
     with pytest.raises(ValueError, match="cpu, cuda, or mps"):
         _snapshot_bytes(session.cache, meta_logits)
+
+
+def test_benchmark_serving_dry_run_records_prompt_mode(capsys) -> None:
+    mod = _load_serving_benchmark_module()
+    rc = mod.main(
+        [
+            "--dry-run",
+            "--per-family",
+            "1",
+            "--prompt-mode",
+            "compiler",
+        ]
+    )
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["environment"]["prompt_mode"] == "compiler"
+
