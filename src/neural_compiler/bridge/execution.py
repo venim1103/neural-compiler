@@ -203,6 +203,23 @@ def _supervise(
     return ExecutionResult(status, stdout, stderr, process.returncode)
 
 
+_BWRAP_NO_PROC_ENV = "NEURAL_COMPILER_BWRAP_NO_PROC"
+
+
+def _resolve_jailed_executable(executable: str) -> str:
+    """Resolve symlinks that detour through `/etc/` (e.g. Colab `/etc/alternatives`)."""
+    try:
+        if os.path.islink(executable):
+            target = os.readlink(executable)
+            if target.startswith("/etc/"):
+                resolved = os.path.realpath(executable)
+                if resolved.startswith("/usr/"):
+                    return resolved
+    except OSError:
+        pass
+    return executable
+
+
 def run_jailed(
     command: list[str],
     workdir: Path,
@@ -242,8 +259,10 @@ def run_jailed(
         "--symlink",
         "usr/bin",
         "/bin",
-        "--proc",
-        "/proc",
+    ]
+    if os.environ.get(_BWRAP_NO_PROC_ENV) != "1":
+        args += ["--proc", "/proc"]
+    args += [
         "--dev",
         "/dev",
         "--tmpfs",
@@ -302,7 +321,7 @@ def run_jailed(
                 ]
             else:
                 args += [
-                    "/usr/bin/python3",
+                    _resolve_jailed_executable("/usr/bin/python3"),
                     "-I",
                     "-c",
                     _LAUNCHER,
@@ -432,7 +451,12 @@ def run_python(
                     "timeout", stderr="Python setup exhausted the wall-clock deadline"
                 )
             result = run_jailed(
-                ["/usr/bin/python3", "-I", "-u", "/work/prog.py"],
+                [
+                    _resolve_jailed_executable("/usr/bin/python3"),
+                    "-I",
+                    "-u",
+                    "/work/prog.py",
+                ],
                 work,
                 remaining,
                 output_limit=output_limit,

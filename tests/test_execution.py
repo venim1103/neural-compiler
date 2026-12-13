@@ -574,3 +574,44 @@ def test_run_python_static_import_policy_prefilter(monkeypatch) -> None:
     )
     assert allowed.status == "ok" and allowed.stdout.strip() == "6"
     assert len(launched) == 1
+
+
+def test_bwrap_no_proc_opt_in_and_etc_alternatives_python_resolution(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from neural_compiler.bridge import execution
+
+    recorded: list[list[str]] = []
+
+    def fake_supervise(command, timeout, output_limit, pass_fds=(), *, stdin_fd=None):
+        recorded.append(list(command))
+        assert stdin_fd is not None
+        os.write(stdin_fd, execution._JAIL_READY)
+        return execution.ExecutionResult("ok", "ok\n", returncode=0)
+
+    monkeypatch.setattr(execution.shutil, "which", lambda _: "/usr/bin/bwrap")
+    monkeypatch.setattr(execution, "_supervise", fake_supervise)
+
+    monkeypatch.delenv("NEURAL_COMPILER_BWRAP_NO_PROC", raising=False)
+    res_default = run_jailed(["/usr/bin/true"], tmp_path)
+    assert res_default.status == "ok"
+    assert "--proc" in recorded[-1]
+
+    monkeypatch.setenv("NEURAL_COMPILER_BWRAP_NO_PROC", "1")
+    res_no_proc = run_jailed(["/usr/bin/true"], tmp_path)
+    assert res_no_proc.status == "ok"
+    assert "--proc" not in recorded[-1]
+    assert "--unshare-all" in recorded[-1]
+
+    # /etc/alternatives/python3 -> /usr/bin/python3.13 resolves inside /usr.
+    monkeypatch.setattr(execution.os.path, "islink", lambda p: p == "/usr/bin/python3")
+    monkeypatch.setattr(
+        execution.os, "readlink", lambda p: "/etc/alternatives/python3"
+    )
+    monkeypatch.setattr(
+        execution.os.path, "realpath", lambda p: "/usr/bin/python3.13"
+    )
+    assert execution._resolve_jailed_executable("/usr/bin/python3") == "/usr/bin/python3.13"
+    # Non-symlink or venv executables are preserved verbatim.
+    assert execution._resolve_jailed_executable("/opt/venv/bin/python3") == "/opt/venv/bin/python3"
+

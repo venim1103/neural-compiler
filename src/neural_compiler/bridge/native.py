@@ -21,6 +21,7 @@ from .cgroups import CgroupLimits
 from .execution import (
     MAX_OUTPUT_BYTES,
     ExecutionResult,
+    _resolve_jailed_executable,
     _sandbox_error,
     _validate_execution_budget,
     run_jailed,
@@ -260,7 +261,7 @@ def _run_jailed_runtime(
                 )
             result = run_jailed(
                 [
-                    sys.executable,
+                    _resolve_jailed_executable(sys.executable),
                     "-I",
                     "/work/runtime.py",
                     language,
