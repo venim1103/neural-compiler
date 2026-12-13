@@ -1829,12 +1829,25 @@ def test_compiler_prompt_mode_guides_tool_paths_and_validates_mode(
     run_path("python_tool")
     run_path("current_best", ("c",))
     run_path("current_best", ("python", "c"))
+    run_path("current_best", ("dsl",))
+    run_path("current_best", ("python", "dsl"))
 
     assert "Solve the task concisely." in seen_prompts["no_tool:python"]
     assert "calling the run tool" not in seen_prompts["no_tool:python"]
     assert "short python program" in seen_prompts["python_tool:python"]
     assert "short c program" in seen_prompts["current_best:c"]
     assert "one of (python, c)" in seen_prompts["current_best:python,c"]
+    assert "For dsl," not in seen_prompts["current_best:python,c"]
+
+    dsl_only = seen_prompts["current_best:dsl"]
+    assert "def solve():" in dsl_only
+    assert "powmod" in dsl_only and "fibmod" in dsl_only
+    assert "no imports, lists, or strings" in dsl_only
+    assert "prints only the final result" not in dsl_only
+
+    py_dsl = seen_prompts["current_best:python,dsl"]
+    assert "one of (python, dsl)" in py_dsl
+    assert "For dsl, define def solve():" in py_dsl
 
     with pytest.raises(ValueError, match="Unsupported prompt_mode"):
         EvaluationHarness(

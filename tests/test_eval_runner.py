@@ -577,12 +577,17 @@ def test_cli_length_penalty_flag_guard_validation_and_forwarding(
     assert exc.value.code == 2
     assert "--length-penalty requires" in capsys.readouterr().err
 
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--exec-penalty", "0.05"])
+    assert exc.value.code == 2
+    assert "--exec-penalty requires" in capsys.readouterr().err
+
     tasks_file = tmp_path / "tasks.json"
     export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=1)
 
-    # Negative --length-penalty must fail before loading the model.
+    # Negative --length-penalty / --exec-penalty must fail before loading the model.
     def forbid_load(*args, **kwargs):
-        raise AssertionError("Model must not load for invalid --length-penalty")
+        raise AssertionError("Model must not load for invalid reward penalty")
 
     monkeypatch.setattr(eval_pkg, "load_local_causal_lm", forbid_load)
     with pytest.raises(ValueError, match="length_penalty_per_token"):
@@ -598,14 +603,30 @@ def test_cli_length_penalty_flag_guard_validation_and_forwarding(
                 "-0.01",
             ]
         )
+    with pytest.raises(ValueError, match="execution_penalty_per_second"):
+        main(
+            [
+                "--collect-trajectories",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(tmp_path / "traj.jsonl"),
+                "--exec-penalty",
+                "-0.05",
+            ]
+        )
 
     fake_loader = lambda ref, **kw: (tokenizer, hybrid_model)  # noqa: E731
     monkeypatch.setattr(eval_pkg, "load_local_causal_lm", fake_loader)
 
-    seen_collect: list[float] = []
+    seen_collect: list[tuple[float, float]] = []
 
     def spy_collect(*args, **kwargs):
-        seen_collect.append(kwargs["reward_config"].length_penalty_per_token)
+        rcfg = kwargs["reward_config"]
+        seen_collect.append(
+            (rcfg.length_penalty_per_token, rcfg.execution_penalty_per_second)
+        )
         return ()
 
     monkeypatch.setattr(eval_pkg, "collect_trajectories", spy_collect)
@@ -619,18 +640,21 @@ def test_cli_length_penalty_flag_guard_validation_and_forwarding(
             str(tmp_path / "traj.jsonl"),
             "--length-penalty",
             "0.0005",
+            "--exec-penalty",
+            "0.02",
         ]
     )
     assert rc_collect == 0
-    assert seen_collect == [0.0005]
+    assert seen_collect == [(0.0005, 0.02)]
     capsys.readouterr()
 
-    seen_grpo: list[tuple[float, tuple[str, ...], str]] = []
+    seen_grpo: list[tuple[float, float, tuple[str, ...], str]] = []
 
     def spy_online_grpo(tasks, tok, model, config, **kwargs):
         seen_grpo.append(
             (
                 config.reward.length_penalty_per_token,
+                config.reward.execution_penalty_per_second,
                 tuple(kwargs["allowed_languages"]),
                 config.path,
             )
@@ -663,10 +687,12 @@ def test_cli_length_penalty_flag_guard_validation_and_forwarding(
             "current_best",
             "--length-penalty",
             "0.0005",
+            "--exec-penalty",
+            "0.02",
         ]
     )
     assert rc_grpo == 0
-    assert seen_grpo == [(0.0005, ("c",), "current_best")]
+    assert seen_grpo == [(0.0005, 0.02, ("c",), "current_best")]
 
 
 @pytest.mark.parametrize("transcript_name", ["transcripts.jsonl", "transcripts.json"])

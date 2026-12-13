@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -25,7 +26,6 @@ from neural_compiler.eval.harness import (
 )
 from neural_compiler.eval.trajectories import (
     RewardConfig,
-    TrajectoryRecord,
     collect_trajectories,
     dump_trajectories,
 )
@@ -39,7 +39,7 @@ from .loops import (
     _resolve_grpo_reference,
     _step_optimizer,
 )
-from .lora import count_trainable_parameters, save_lora_weights
+from .lora import LoRAConfig, count_trainable_parameters, save_lora_weights
 from .objectives import GRPOConfig, grpo_backward
 
 
@@ -130,6 +130,20 @@ def _select_iteration_tasks(
     return tuple(tasks[idx] for idx in indices[:tasks_per_iter])
 
 
+def _save_lora_atomic(
+    model: PreTrainedModel,
+    destination: Path,
+    config: LoRAConfig,
+) -> None:
+    tmp_dest = destination.with_name(f".{destination.name}.tmp.{os.getpid()}")
+    try:
+        save_lora_weights(model, tmp_dest, config)
+        os.replace(tmp_dest, destination)
+    except BaseException:
+        tmp_dest.unlink(missing_ok=True)
+        raise
+
+
 def run_online_grpo(
     tasks: Sequence[Task],
     tokenizer: PreTrainedTokenizerBase,
@@ -184,10 +198,11 @@ def run_online_grpo(
     )
 
     history: list[OnlineGRPOIterationMetrics] = []
-    all_rollouts: list[TrajectoryRecord] = []
     total_rollouts = 0
     total_steps = 0
     total_active_tokens = 0
+    saved_adapter: str | None = None
+    saved_log: str | None = None
 
     try:
         if resolved_ref is not None:
@@ -226,7 +241,11 @@ def run_online_grpo(
                 synchronize=synchronize,
             )
             if log_dest is not None:
-                all_rollouts.extend(records)
+                mode = "w" if iteration == 0 else "a"
+                with log_dest.open(mode, encoding="utf-8") as handle:
+                    dump_trajectories(records, handle)
+                    handle.flush()
+                saved_log = str(log_dest)
 
             total_rollouts += len(records)
             correct_count = sum(1 for r in records if r.outcome == "correct")
@@ -305,19 +324,12 @@ def run_online_grpo(
                     skipped_update=skipped_update,
                 )
             )
+            model.eval()
+            if adapter_dest is not None and active_lora_cfg is not None:
+                _save_lora_atomic(model, adapter_dest, active_lora_cfg)
+                saved_adapter = str(adapter_dest)
     finally:
         model.eval()
-
-    saved_adapter: str | None = None
-    if adapter_dest is not None and active_lora_cfg is not None:
-        save_lora_weights(model, adapter_dest, active_lora_cfg)
-        saved_adapter = str(adapter_dest)
-
-    saved_log: str | None = None
-    if log_dest is not None:
-        with log_dest.open("w", encoding="utf-8") as handle:
-            dump_trajectories(all_rollouts, handle)
-        saved_log = str(log_dest)
 
     return OnlineGRPOSummary(
         iterations=config.iterations,

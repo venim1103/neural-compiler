@@ -1113,3 +1113,75 @@ def test_offline_sft_and_grpo_loops_filter_zero_token_failed_rollouts(hybrid_mod
         )
 
 
+def test_online_grpo_flushes_checkpoint_and_rollouts_per_iteration(
+    tokenizer, hybrid_model, tmp_path: Path, monkeypatch
+):
+    import neural_compiler.train.online as online_mod
+    from neural_compiler.bridge import ExecutionResult, SamplingConfig
+    from neural_compiler.eval import Budgets, generate_family_tasks, load_trajectories
+    from neural_compiler.train.lora import load_lora_weights
+
+    model = copy.deepcopy(hybrid_model).eval()
+    tasks = generate_family_tasks("gcd_lcm_pair", count=1, seed=9)
+    adapter_path = tmp_path / "grpo_checkpoint.safetensors"
+    rollout_log = tmp_path / "grpo_rollouts.jsonl"
+
+    orig_collect = online_mod.collect_trajectories
+    calls = 0
+
+    def flaky_collect(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("simulated mid-run disconnect")
+        return orig_collect(*args, **kwargs)
+
+    monkeypatch.setattr(online_mod, "collect_trajectories", flaky_collect)
+
+    cfg = OnlineGRPOConfig(
+        iterations=2,
+        tasks_per_iter=1,
+        num_rollouts=2,
+        sampling=SamplingConfig(temperature=0.7, top_p=0.95, top_k=16, seed=11),
+        budgets=Budgets(
+            generated_tokens=4,
+            turn_tokens=4,
+            calls=1,
+            wall_seconds=30.0,
+            execution_seconds=5.0,
+        ),
+        train=TrainConfig(
+            epochs=1,
+            batch_size=2,
+            grad_accum_steps=1,
+            learning_rate=1e-2,
+            seed=3,
+            lora=LoRAConfig(rank=4, alpha=8.0),
+        ),
+        grpo=GRPOConfig(clip_eps=0.2, kl_beta=0.02),
+    )
+
+    with pytest.raises(RuntimeError, match="simulated mid-run disconnect"):
+        run_online_grpo(
+            tasks,
+            tokenizer,
+            model,
+            cfg,
+            executor=lambda code, timeout=20: ExecutionResult("ok", "42\n", "", 0),
+            output_path=adapter_path,
+            rollout_log_path=rollout_log,
+        )
+
+    assert not model.training
+    assert adapter_path.is_file()
+    assert not list(tmp_path.glob(".*.tmp.*"))
+    reloaded_model = copy.deepcopy(hybrid_model).eval()
+    load_lora_weights(reloaded_model, adapter_path, inject_if_needed=True)
+
+    assert rollout_log.is_file()
+    with rollout_log.open(encoding="utf-8") as handle:
+        saved_records = load_trajectories(handle)
+    assert len(saved_records) == 2
+
+
+

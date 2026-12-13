@@ -208,6 +208,35 @@ def test_reward_scoring_and_sft_filtering():
     assert math.isclose(compute_execution_reward(wrong_case, cfg), 0.08)
     assert math.isclose(compute_execution_reward(proto_case, cfg), -0.26)
 
+    slow_case = CaseResult(
+        "t1-slow",
+        "unit",
+        "python_tool",
+        "correct",
+        "",
+        "Final answer: 42",
+        4.0,
+        20,
+        10,
+        (
+            CallRecord("ok", 1.5, 5, 0.02),
+            CallRecord("ok", 2.0, 5, 0.02),
+        ),
+        prompt_tokens=15,
+    )
+    exec_cfg = RewardConfig(
+        correct_reward=1.0,
+        valid_format_bonus=0.1,
+        length_penalty_per_token=0.001,
+        execution_penalty_per_second=0.05,
+    )
+    # 1.0 + 0.1 - 0.001*20 - 0.05*(1.5 + 2.0) = 0.905
+    assert math.isclose(compute_execution_reward(slow_case, exec_cfg), 0.905)
+    with pytest.raises(ValueError, match="execution_penalty_per_second"):
+        RewardConfig(execution_penalty_per_second=-0.01)
+    with pytest.raises(ValueError, match="execution_penalty_per_second"):
+        RewardConfig(execution_penalty_per_second=float("nan"))
+
     rec_ok = TrajectoryRecord(
         case_id="t1",
         family="unit",

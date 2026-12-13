@@ -401,14 +401,31 @@ def _build_system_prompt(
             "Solve the task concisely. "
             f"End your response with Final answer: {task.answer_format}."
         )
+    if allowed_languages == ("dsl",):
+        return (
+            "Solve the task by immediately calling the run tool with a short dsl "
+            "program that defines def solve(): returning one 64-bit integer (or ends "
+            "with a single integer expression) using only 64-bit integer arithmetic "
+            "and built-in intrinsics (abs, min, max, gcd, lcm, powmod, modinv, "
+            "isqrt, comb, fibmod); no imports, lists, or strings. Do not do "
+            "arithmetic by hand or write markdown code blocks. After receiving the "
+            f"tool result, immediately respond with Final answer: {task.answer_format}."
+        )
     lang_hint = (
         allowed_languages[0]
         if len(allowed_languages) == 1
         else f"one of ({', '.join(allowed_languages)})"
     )
+    dsl_clause = (
+        " For dsl, define def solve(): returning one 64-bit integer using only "
+        "64-bit integer arithmetic and intrinsics (abs, min, max, gcd, lcm, "
+        "powmod, modinv, isqrt, comb, fibmod) with no imports, lists, or strings."
+        if "dsl" in allowed_languages
+        else ""
+    )
     return (
         f"Solve the task by immediately calling the run tool with a short {lang_hint} "
-        "program that prints only the final result. Do not do arithmetic by hand or "
+        f"program that prints only the final result.{dsl_clause} Do not do arithmetic by hand or "
         "write markdown code blocks. After receiving the tool result, immediately "
         f"respond with Final answer: {task.answer_format}."
     )

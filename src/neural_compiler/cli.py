@@ -208,6 +208,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Per-generated-token reward penalty for --collect-trajectories or --train-online-grpo (default: 0.0)",
     )
     parser.add_argument(
+        "--exec-penalty",
+        type=float,
+        default=None,
+        help="Per-second tool execution time reward penalty for --collect-trajectories or --train-online-grpo (default: 0.0)",
+    )
+    parser.add_argument(
         "--dump-transcripts",
         type=Path,
         default=None,
@@ -507,6 +513,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--top-k", args.top_k),
         ("--path", args.path),
         ("--length-penalty", args.length_penalty),
+        ("--exec-penalty", args.exec_penalty),
     ):
         if value is not None and not rollout_action:
             parser.error(
@@ -749,7 +756,10 @@ def main(argv: list[str] | None = None) -> int:
         reward_cfg = RewardConfig(
             length_penalty_per_token=(
                 0.0 if args.length_penalty is None else args.length_penalty
-            )
+            ),
+            execution_penalty_per_second=(
+                0.0 if args.exec_penalty is None else args.exec_penalty
+            ),
         )
         from neural_compiler.bridge.protocol import _validate_allowed_languages
 
@@ -970,7 +980,10 @@ def main(argv: list[str] | None = None) -> int:
         reward_cfg = RewardConfig(
             length_penalty_per_token=(
                 0.0 if args.length_penalty is None else args.length_penalty
-            )
+            ),
+            execution_penalty_per_second=(
+                0.0 if args.exec_penalty is None else args.exec_penalty
+            ),
         )
         online_cfg = OnlineGRPOConfig(
             iterations=1 if args.iterations is None else args.iterations,

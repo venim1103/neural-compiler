@@ -48,6 +48,7 @@ class RewardConfig:
     tool_error_penalty: float = 0.05
     protocol_error_penalty: float = 0.2
     length_penalty_per_token: float = 0.0
+    execution_penalty_per_second: float = 0.0
 
     def __post_init__(self) -> None:
         for name in (
@@ -56,6 +57,7 @@ class RewardConfig:
             "tool_error_penalty",
             "protocol_error_penalty",
             "length_penalty_per_token",
+            "execution_penalty_per_second",
         ):
             value = getattr(self, name)
             if (
@@ -83,8 +85,10 @@ def compute_execution_reward(
     elif case.outcome == "protocol_error":
         reward -= config.protocol_error_penalty
     failed_calls = sum(1 for call in case.calls if call.status != "ok")
+    exec_seconds = sum(call.execution_seconds for call in case.calls)
     reward -= config.tool_error_penalty * failed_calls
     reward -= config.length_penalty_per_token * case.generated_tokens
+    reward -= config.execution_penalty_per_second * exec_seconds
     return float(reward)
 
 

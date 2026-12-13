@@ -629,6 +629,16 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert bad_penalty.returncode == 2
     assert "unsupported --length-penalty" in bad_penalty.stderr
 
+    bad_exec_penalty = subprocess.run(
+        [bash, str(script), "--dry-run", "--exec-penalty", "-0.1"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert bad_exec_penalty.returncode == 2
+    assert "unsupported --exec-penalty" in bad_exec_penalty.stderr
+
     grpo_custom_dry = subprocess.run(
         [
             bash,
@@ -638,6 +648,8 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
             "c",
             "--length-penalty",
             "0.0005",
+            "--exec-penalty",
+            "0.05",
             "--stages",
             "collect,grpo",
         ],
@@ -651,6 +663,7 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--path current_best" in grpo_custom_dry.stdout
     assert "--compiler tcc" in grpo_custom_dry.stdout
     assert "--length-penalty 0.0005" in grpo_custom_dry.stdout
+    assert "--exec-penalty 0.05" in grpo_custom_dry.stdout
 
     # 4. Real offline execution of the `cohorts` stage exports disjoint schema-v1 JSON.
     cohort_dir = tmp_path / "cohort_run"
@@ -727,6 +740,8 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         "--grpo-languages",
         "LENGTH_PENALTY",
         "--length-penalty",
+        "EXEC_PENALTY",
+        "--exec-penalty",
         "--no-gradient-checkpointing",
         "scripts/run_qwen35_pipeline.sh",
         "scripts/benchmark_tiers.py",

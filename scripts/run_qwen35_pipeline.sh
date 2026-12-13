@@ -54,6 +54,7 @@ GRPO_GRAD_ACCUM=2
 GRPO_LR="2e-5"
 GRPO_LANGUAGES="python,c"
 LENGTH_PENALTY="0.0"
+EXEC_PENALTY="0.0"
 KL_BETA="0.02"
 CLIP_EPS="0.2"
 
@@ -121,6 +122,7 @@ Training options:
   --grpo-lr FLOAT               GRPO learning rate (default: 2e-5)
   --grpo-languages LIST         Comma-separated languages for online GRPO (default: python,c)
   --length-penalty FLOAT        Per-generated-token reward penalty for collect/GRPO (default: 0.0)
+  --exec-penalty FLOAT          Per-second tool execution reward penalty for collect/GRPO (default: 0.0)
   --kl-beta FLOAT               GRPO reference KL weight (default: 0.02)
   --clip-eps FLOAT              GRPO clip epsilon (default: 0.2)
   --lora-rank N                 LoRA rank (default: 16)
@@ -170,6 +172,7 @@ while [[ $# -gt 0 ]]; do
         --grpo-lr) require_value "$1" "$#"; GRPO_LR="$2"; shift 2 ;;
         --grpo-languages) require_value "$1" "$#"; GRPO_LANGUAGES="$2"; shift 2 ;;
         --length-penalty) require_value "$1" "$#"; LENGTH_PENALTY="$2"; shift 2 ;;
+        --exec-penalty) require_value "$1" "$#"; EXEC_PENALTY="$2"; shift 2 ;;
         --kl-beta) require_value "$1" "$#"; KL_BETA="$2"; shift 2 ;;
         --clip-eps) require_value "$1" "$#"; CLIP_EPS="$2"; shift 2 ;;
         --lora-rank) require_value "$1" "$#"; LORA_RANK="$2"; shift 2 ;;
@@ -218,6 +221,11 @@ done
 
 if [[ ! "$LENGTH_PENALTY" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]]; then
     printf 'Error: unsupported --length-penalty %s (must be a finite nonnegative number)\n' "$LENGTH_PENALTY" >&2
+    exit 2
+fi
+
+if [[ ! "$EXEC_PENALTY" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]]; then
+    printf 'Error: unsupported --exec-penalty %s (must be a finite nonnegative number)\n' "$EXEC_PENALTY" >&2
     exit 2
 fi
 
@@ -480,6 +488,7 @@ if stage_enabled collect; then
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
             --compiler "$C_COMPILER" \
             --length-penalty "$LENGTH_PENALTY" \
+            --exec-penalty "$EXEC_PENALTY" \
             --num-rollouts "$NUM_ROLLOUTS" \
             --temperature "$TEMPERATURE" \
             --top-p "$TOP_P" \
@@ -557,6 +566,7 @@ if stage_enabled grpo; then
             --languages "$GRPO_LANGUAGES" \
             --compiler "$C_COMPILER" \
             --length-penalty "$LENGTH_PENALTY" \
+            --exec-penalty "$EXEC_PENALTY" \
             --iterations "$GRPO_ITERATIONS" \
             --tasks-per-iter "$GRPO_TASKS_PER_ITER" \
             --num-rollouts "$NUM_ROLLOUTS" \
