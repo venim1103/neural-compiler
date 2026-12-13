@@ -27,10 +27,14 @@ from neural_compiler.train import (
     TrainConfig,
     compute_group_advantages,
     count_trainable_parameters,
+    grpo_backward,
     grpo_loss,
     inject_lora,
     load_lora_weights,
     lora_parameters,
+    lora_reference_context,
+    lora_state_dict,
+    masked_sft_backward,
     masked_sft_loss,
     merge_lora,
     run_grpo_training,
@@ -738,8 +742,297 @@ def test_cli_train_online_grpo_round_trip_and_guards(
             ["--train-online-grpo", str(tasks_file), "--model", "/m"],
             "--train-online-grpo requires --output",
         ),
+        (
+            ["--gradient-checkpointing"],
+            "--gradient-checkpointing requires --train-sft",
+        ),
     ):
         with pytest.raises(SystemExit) as exc:
             main(argv)
         assert exc.value.code == 2
         assert expected in capsys.readouterr().err
+
+
+def test_lora_trains_in_float32_over_bfloat16_base_and_merges_cleanly(hybrid_model):
+    model = copy.deepcopy(hybrid_model).to(dtype=torch.bfloat16).eval()
+    cfg = LoRAConfig(rank=4, alpha=8.0, dropout=0.0)
+    inject_lora(model, cfg)
+
+    adapters = [m for m in model.modules() if isinstance(m, LoRALinear)]
+    assert len(adapters) > 0
+    for adapter in adapters:
+        assert adapter.base.weight.dtype == torch.bfloat16
+        assert adapter.lora_a.dtype == torch.float32
+        assert adapter.lora_b.dtype == torch.float32
+
+    rec = _make_record(
+        case_id="bf16-1",
+        rollout_index=0,
+        token_ids=(5, 6, 7, 8, 9, 10),
+        loss_mask=(0, 0, 1, 1, 0, 1),
+        reward=1.0,
+    )
+    model.train()
+    opt = torch.optim.AdamW(lora_parameters(model), lr=2e-5)
+    for _ in range(3):
+        opt.zero_grad()
+        out = masked_sft_backward(model, [rec])
+        assert math.isfinite(out.mean_nll)
+        opt.step()
+
+    # Small lr=2e-5 updates must actually move fp32 LoRA weights without bf16 underflow.
+    max_b = max(float(a.lora_b.detach().abs().max().item()) for a in adapters)
+    assert max_b > 0.0
+
+    model.eval()
+    probe = torch.tensor([[5, 6, 7, 8]], dtype=torch.long)
+    with torch.no_grad():
+        unmerged_logits = model(input_ids=probe, use_cache=False).logits.clone()
+    merge_lora(model)
+    assert not any(isinstance(m, LoRALinear) for m in model.modules())
+    with torch.no_grad():
+        merged_logits = model(input_ids=probe, use_cache=False).logits
+    assert merged_logits.dtype == torch.bfloat16
+    assert torch.allclose(unmerged_logits.float(), merged_logits.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_per_sequence_backward_matches_batch_loss_and_zero_copy_lora_kl(hybrid_model):
+    # 1. Exact gradient parity between masked_sft_loss and per-sequence masked_sft_backward.
+    recs = [
+        _make_record(
+            case_id="p1",
+            rollout_index=0,
+            token_ids=(5, 6, 7, 8, 9),
+            loss_mask=(0, 0, 1, 1, 1),
+            reward=1.0,
+        ),
+        _make_record(
+            case_id="p2",
+            rollout_index=0,
+            token_ids=(5, 6, 10, 11, 12, 13),
+            loss_mask=(0, 0, 1, 0, 1, 1),
+            reward=0.0,
+        ),
+    ]
+    model_a = copy.deepcopy(hybrid_model).train()
+    model_b = copy.deepcopy(hybrid_model).train()
+    inject_lora(model_a, LoRAConfig(rank=4, alpha=8.0))
+    load_state = lora_state_dict(model_a)
+    inject_lora(model_b, LoRAConfig(rank=4, alpha=8.0))
+    with torch.no_grad():
+        for name, mod in model_b.named_modules():
+            if isinstance(mod, LoRALinear):
+                mod.lora_a.copy_(load_state[f"{name}.lora_a"])
+                mod.lora_b.copy_(load_state[f"{name}.lora_b"])
+
+    out_batch = masked_sft_loss(model_a, recs)
+    (out_batch.loss / 2.0).backward()
+    out_seq = masked_sft_backward(model_b, recs, loss_scale=2.0)
+
+    assert math.isclose(out_batch.mean_nll, out_seq.mean_nll, rel_tol=1e-6, abs_tol=1e-6)
+    assert out_batch.active_tokens == out_seq.active_tokens
+    for pa, pb in zip(lora_parameters(model_a), lora_parameters(model_b)):
+        assert pa.grad is not None and pb.grad is not None
+        assert torch.allclose(pa.grad, pb.grad, atol=1e-6, rtol=1e-5)
+
+    # 2. Zero-copy LoRA reference KL (both base-as-ref and saved SFT-adapter ref)
+    # must match an explicit full-copy ref_model identically without mutating versions.
+    model_zero = copy.deepcopy(hybrid_model).train()
+    inject_lora(model_zero, LoRAConfig(rank=4, alpha=8.0))
+    # Perturb lora_b so model differs from base (non-zero KL).
+    with torch.no_grad():
+        for p in lora_parameters(model_zero):
+            p.add_(0.05)
+    sft_snapshot = lora_state_dict(model_zero)
+    # Perturb further so current policy differs from both base and sft_snapshot.
+    with torch.no_grad():
+        for p in lora_parameters(model_zero):
+            p.add_(0.05)
+
+    ref_base = copy.deepcopy(hybrid_model).eval()
+    ref_sft = copy.deepcopy(hybrid_model).eval()
+    inject_lora(ref_sft, LoRAConfig(rank=4, alpha=8.0))
+    with torch.no_grad():
+        for name, mod in ref_sft.named_modules():
+            if isinstance(mod, LoRALinear):
+                mod.lora_a.copy_(sft_snapshot[f"{name}.lora_a"])
+                mod.lora_b.copy_(sft_snapshot[f"{name}.lora_b"])
+    merge_lora(ref_sft)
+    ref_sft.eval()
+
+    grpo_recs = [
+        _make_record(
+            case_id="z1",
+            rollout_index=0,
+            token_ids=(5, 6, 7, 8),
+            loss_mask=(0, 0, 1, 1),
+            reward=1.0,
+        ),
+        _make_record(
+            case_id="z1",
+            rollout_index=1,
+            token_ids=(5, 6, 9, 10),
+            loss_mask=(0, 0, 1, 1),
+            reward=0.0,
+        ),
+    ]
+    gcfg = GRPOConfig(clip_eps=0.2, kl_beta=0.1)
+
+    # Compare base-as-ref vs explicit ref_base.
+    model_zero.zero_grad()
+    out_ref_base = grpo_loss(model_zero, grpo_recs, gcfg, ref_model=ref_base)
+    out_ref_base.loss.backward()
+    grads_ref_base = [p.grad.detach().clone() for p in lora_parameters(model_zero)]
+
+    model_zero.zero_grad()
+    out_zero_base = grpo_backward(model_zero, grpo_recs, gcfg, use_base_as_ref=True)
+    grads_zero_base = [p.grad.detach().clone() for p in lora_parameters(model_zero)]
+
+    assert out_ref_base.mean_kl > 0.0
+    assert math.isclose(out_ref_base.mean_kl, out_zero_base.mean_kl, rel_tol=1e-5, abs_tol=1e-6)
+    for g1, g2 in zip(grads_ref_base, grads_zero_base):
+        assert torch.allclose(g1, g2, atol=1e-5, rtol=1e-4)
+
+    # Compare ref_lora_state=sft_snapshot vs explicit merged ref_sft.
+    model_zero.zero_grad()
+    out_ref_sft = grpo_loss(model_zero, grpo_recs, gcfg, ref_model=ref_sft)
+    out_ref_sft.loss.backward()
+    grads_ref_sft = [p.grad.detach().clone() for p in lora_parameters(model_zero)]
+
+    model_zero.zero_grad()
+    out_zero_sft = grpo_backward(model_zero, grpo_recs, gcfg, ref_lora_state=sft_snapshot)
+    grads_zero_sft = [p.grad.detach().clone() for p in lora_parameters(model_zero)]
+
+    assert out_ref_sft.mean_kl > 0.0
+    assert math.isclose(out_ref_sft.mean_kl, out_zero_sft.mean_kl, rel_tol=1e-4, abs_tol=1e-5)
+    for g1, g2 in zip(grads_ref_sft, grads_zero_sft):
+        assert torch.allclose(g1, g2, atol=1e-4, rtol=1e-3)
+
+    # Verify lora_reference_context restores training mode cleanly.
+    assert model_zero.training
+    with lora_reference_context(model_zero, None):
+        assert not model_zero.training
+    assert model_zero.training
+
+
+def test_gradient_checkpointing_toggles_cleanly_and_zero_copy_grpo_loops(
+    tokenizer, hybrid_model, tmp_path: Path
+):
+    from neural_compiler.bridge import ExecutionResult, SamplingConfig
+    from neural_compiler.eval import Budgets, generate_family_tasks
+
+    model = copy.deepcopy(hybrid_model).eval()
+    events: list[str] = []
+    orig_enable = model.gradient_checkpointing_enable
+    orig_disable = model.gradient_checkpointing_disable
+
+    def tracked_enable(*args, **kwargs):
+        events.append("enable")
+        return orig_enable(*args, **kwargs)
+
+    def tracked_disable(*args, **kwargs):
+        events.append("disable")
+        return orig_disable(*args, **kwargs)
+
+    model.gradient_checkpointing_enable = tracked_enable  # type: ignore[method-assign]
+    model.gradient_checkpointing_disable = tracked_disable  # type: ignore[method-assign]
+
+    tasks = generate_family_tasks("gcd_lcm_pair", count=1, seed=6)
+    cfg = OnlineGRPOConfig(
+        iterations=1,
+        tasks_per_iter=1,
+        num_rollouts=2,
+        sampling=SamplingConfig(temperature=0.7, top_p=0.95, top_k=16, seed=13),
+        budgets=Budgets(
+            generated_tokens=4,
+            turn_tokens=4,
+            calls=1,
+            wall_seconds=30.0,
+            execution_seconds=5.0,
+        ),
+        train=TrainConfig(
+            epochs=1,
+            batch_size=2,
+            grad_accum_steps=1,
+            learning_rate=1e-2,
+            seed=2,
+            lora=LoRAConfig(rank=4, alpha=8.0),
+            gradient_checkpointing=True,
+        ),
+        # No explicit ref_model passed: must automatically use zero-copy LoRA reference!
+        grpo=GRPOConfig(clip_eps=0.2, kl_beta=0.05),
+    )
+    prev_use_cache = model.config.use_cache
+    summary = run_online_grpo(
+        tasks,
+        tokenizer,
+        model,
+        cfg,
+        executor=lambda code, timeout=20: ExecutionResult("ok", "42\n", "", 0),
+        output_path=tmp_path / "gc_online.safetensors",
+    )
+    assert summary.total_steps == 1
+    assert events == ["enable", "disable"]
+    assert model.config.use_cache == prev_use_cache
+    assert not model.training
+
+    # Without LoRA, kl_beta > 0 still requires an explicit ref_model.
+    plain = copy.deepcopy(hybrid_model).eval()
+    rec = _make_record(
+        case_id="plain-1",
+        rollout_index=0,
+        token_ids=(5, 6, 7, 8),
+        loss_mask=(0, 0, 1, 1),
+        reward=1.0,
+    )
+    with pytest.raises(ValueError, match="ref_model"):
+        run_grpo_training(
+            plain,
+            [rec],
+            TrainConfig(lora=None),
+            GRPOConfig(kl_beta=0.05),
+        )
+
+
+def test_active_target_logprobs_respects_embedding_and_logit_devices():
+    from types import SimpleNamespace
+
+    from neural_compiler.train.objectives import _active_target_logprobs
+
+    seen_input_devices: list[torch.device] = []
+
+    class FakeEmbedding(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(32, 4))
+
+    class SplitDeviceModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = FakeEmbedding()
+            self.head = torch.nn.Linear(4, 32)
+            # Deliberately advertise a bogus top-level `.device` to prove we use
+            # `get_input_embeddings()` and `outputs.logits.device` instead.
+            self.device = torch.device("meta")
+
+        def get_input_embeddings(self):
+            return self.emb
+
+        def forward(self, input_ids: torch.Tensor, use_cache: bool = False):
+            seen_input_devices.append(input_ids.device)
+            hidden = self.emb.weight[input_ids]
+            return SimpleNamespace(logits=self.head(hidden))
+
+    split = SplitDeviceModel()
+    # Exercise chunked path with chunk_tokens=2 across 5 active positions.
+    lps = _active_target_logprobs(
+        split,  # type: ignore[arg-type]
+        (1, 2, 3, 4, 5, 6, 7),
+        [0, 1, 2, 4, 5],
+        chunk_tokens=2,
+    )
+    assert seen_input_devices == [torch.device("cpu")]
+    assert lps.shape == (5,)
+    assert lps.dtype == torch.float32
+    assert torch.isfinite(lps).all().item()
+

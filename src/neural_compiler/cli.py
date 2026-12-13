@@ -275,6 +275,11 @@ def main(argv: list[str] | None = None) -> int:
         help="LoRA input dropout for --train-sft or --train-grpo (default: 0.0)",
     )
     parser.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        help="Enable gradient checkpointing during --train-sft, --train-grpo, or --train-online-grpo",
+    )
+    parser.add_argument(
         "--clip-eps",
         type=float,
         default=None,
@@ -495,6 +500,10 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(
                 f"{flag} requires --train-sft or --train-grpo (or --train-online-grpo)"
             )
+    if args.gradient_checkpointing and not train_action:
+        parser.error(
+            "--gradient-checkpointing requires --train-sft, --train-grpo, or --train-online-grpo"
+        )
     for flag, value in (
         ("--clip-eps", args.clip_eps),
         ("--kl-beta", args.kl_beta),
@@ -725,8 +734,6 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, allow_nan=False))
         return 0
     if args.train_sft is not None or args.train_grpo is not None:
-        import copy
-
         from neural_compiler.eval import load_local_causal_lm, load_trajectories
         from neural_compiler.train import (
             GRPOConfig,
@@ -762,6 +769,7 @@ def main(argv: list[str] | None = None) -> int:
             ),
             seed=0 if args.seed is None else args.seed,
             lora=lora_cfg,
+            gradient_checkpointing=args.gradient_checkpointing,
         )
         grpo_cfg = (
             GRPOConfig(
@@ -790,29 +798,17 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             assert grpo_cfg is not None
-            ref_model = None
-            if grpo_cfg.kl_beta > 0.0:
-                ref_model = copy.deepcopy(model).eval()
-                if args.lora is not None:
-                    from neural_compiler.train.lora import load_lora_weights, merge_lora
-
-                    load_lora_weights(ref_model, args.lora, inject_if_needed=True)
-                    merge_lora(ref_model)
-                    ref_model.eval()
             train_summary = run_grpo_training(
                 model,
                 records,
                 train_cfg,
                 grpo_cfg,
-                ref_model=ref_model,
                 init_lora_path=args.lora,
                 output_path=args.output,
             )
         print(json.dumps(asdict(train_summary), allow_nan=False))
         return 0
     if args.train_online_grpo is not None:
-        import copy
-
         from neural_compiler.bridge import BridgePolicy, SamplingConfig
         from neural_compiler.eval import Budgets, load_local_causal_lm, load_tasks
         from neural_compiler.train import (
@@ -873,6 +869,7 @@ def main(argv: list[str] | None = None) -> int:
             ),
             seed=seed,
             lora=lora_cfg,
+            gradient_checkpointing=args.gradient_checkpointing,
         )
         grpo_cfg = GRPOConfig(
             clip_eps=0.2 if args.clip_eps is None else args.clip_eps,
@@ -912,15 +909,6 @@ def main(argv: list[str] | None = None) -> int:
             constraint = ToolCallSyntaxConstraint(
                 tokenizer, allowed_languages=allowed_langs
             )
-        ref_model = None
-        if grpo_cfg.kl_beta > 0.0:
-            ref_model = copy.deepcopy(model).eval()
-            if args.lora is not None:
-                from neural_compiler.train.lora import load_lora_weights, merge_lora
-
-                load_lora_weights(ref_model, args.lora, inject_if_needed=True)
-                merge_lora(ref_model)
-                ref_model.eval()
         online_summary = run_online_grpo(
             tasks,
             tokenizer,
@@ -929,7 +917,6 @@ def main(argv: list[str] | None = None) -> int:
             policy=policy,
             allowed_languages=allowed_langs,
             logit_processor=constraint,
-            ref_model=ref_model,
             init_lora_path=args.lora,
             output_path=args.output,
             rollout_log_path=args.rollout_log,

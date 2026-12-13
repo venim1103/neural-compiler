@@ -113,6 +113,30 @@ def test_make_device_synchronizer_derives_from_model_device(hybrid_model, monkey
     cuda_sync()
     assert synced == [torch.device("cuda", 0)]
 
+    # Multi-GPU sharded model synchronizes every unique CUDA device in index order.
+    synced.clear()
+
+    class FakeParam:
+        def __init__(self, device: torch.device) -> None:
+            self.device = device
+
+    class FakeMultiGpuModel:
+        device = torch.device("cuda", 0)
+
+        def parameters(self):
+            return [
+                FakeParam(torch.device("cuda", 1)),
+                FakeParam(torch.device("cuda", 0)),
+                FakeParam(torch.device("cuda", 1)),
+            ]
+
+        def buffers(self):
+            return [FakeParam(torch.device("cpu"))]
+
+    multi_sync = make_device_synchronizer(FakeMultiGpuModel())  # type: ignore[arg-type]
+    multi_sync()
+    assert synced == [torch.device("cuda", 0), torch.device("cuda", 1)]
+
 
 def test_load_local_causal_lm_enforces_safe_defaults(monkeypatch):
     import neural_compiler.eval.runner as runner_mod

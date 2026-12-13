@@ -2,13 +2,15 @@
 
 Both objectives operate directly on `TrajectoryRecord` batches and strictly
 zero out loss contributions on prompt tokens and injected `<tool_response>`
-turns (`loss_mask == 0`).
+turns (`loss_mask == 0`). Per-sequence backward helpers (`masked_sft_backward`
+and `grpo_backward`) keep only one sequence's activation graph live at a time
+and compute chunked float32 cross-entropy strictly on unmasked positions.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -16,6 +18,8 @@ import torch.nn.functional as F
 from transformers import PreTrainedModel
 
 from neural_compiler.eval.trajectories import TrajectoryRecord
+
+_LOGIT_CHUNK_TOKENS = 128
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,27 @@ def _model_device(model: PreTrainedModel) -> torch.device:
     return next(model.parameters()).device
 
 
+def _input_device(model: PreTrainedModel) -> torch.device:
+    """Return the embedding device for sharded `device_map=\"auto\"` models."""
+    if hasattr(model, "get_input_embeddings"):
+        emb = model.get_input_embeddings()
+        if emb is not None:
+            for param in emb.parameters():
+                return param.device
+    return _model_device(model)
+
+
+def _validate_loss_scale(loss_scale: float) -> float:
+    if (
+        isinstance(loss_scale, bool)
+        or not isinstance(loss_scale, (int, float))
+        or not math.isfinite(loss_scale)
+        or loss_scale <= 0.0
+    ):
+        raise ValueError("loss_scale must be a finite positive number")
+    return float(loss_scale)
+
+
 def _validate_trainable_record(record: TrajectoryRecord) -> None:
     if not isinstance(record, TrajectoryRecord):
         raise TypeError("Expected TrajectoryRecord instances")
@@ -90,17 +115,51 @@ def _validate_trainable_record(record: TrajectoryRecord) -> None:
         )
 
 
-def _target_logprobs(
+def _active_target_logprobs(
     model: PreTrainedModel,
     token_ids: tuple[int, ...],
-    device: torch.device,
+    active_positions: Sequence[int],
+    *,
+    chunk_tokens: int = _LOGIT_CHUNK_TOKENS,
 ) -> torch.Tensor:
-    """Compute float32 next-token log-probabilities for positions `1 .. L-1`."""
-    ids = torch.tensor([token_ids], dtype=torch.long, device=device)
+    """Compute float32 next-token log-probabilities strictly at `active_positions`.
+
+    Places `input_ids` on the embedding device and computes chunked fused
+    cross-entropy on `outputs.logits.device`, avoiding full-sequence fp32 logit
+    allocation and working seamlessly across multi-GPU `device_map=\"auto\"`.
+    """
+    in_device = _input_device(model)
+    ids = torch.tensor([token_ids], dtype=torch.long, device=in_device)
     outputs = model(input_ids=ids[:, :-1], use_cache=False)
-    log_probs = F.log_softmax(outputs.logits[0].to(dtype=torch.float32), dim=-1)
-    targets = ids[0, 1:].unsqueeze(-1)
-    return log_probs.gather(-1, targets).squeeze(-1)
+    logits = outputs.logits[0]
+    out_device = logits.device
+    if not active_positions:
+        return torch.empty(0, dtype=torch.float32, device=out_device)
+
+    pos_tensor = torch.tensor(active_positions, dtype=torch.long, device=out_device)
+    active_logits = logits.index_select(0, pos_tensor)
+    active_targets = torch.tensor(
+        [token_ids[idx + 1] for idx in active_positions],
+        dtype=torch.long,
+        device=out_device,
+    )
+    if active_logits.shape[0] <= chunk_tokens:
+        return -F.cross_entropy(
+            active_logits.to(dtype=torch.float32),
+            active_targets,
+            reduction="none",
+        )
+    chunks: list[torch.Tensor] = []
+    for start in range(0, active_logits.shape[0], chunk_tokens):
+        end = start + chunk_tokens
+        chunks.append(
+            -F.cross_entropy(
+                active_logits[start:end].to(dtype=torch.float32),
+                active_targets[start:end],
+                reduction="none",
+            )
+        )
+    return torch.cat(chunks, dim=0)
 
 
 def masked_sft_loss(
@@ -110,22 +169,20 @@ def masked_sft_loss(
     """Compute token-averaged causal NLL strictly over `loss_mask == 1` positions."""
     if not records:
         raise ValueError("masked_sft_loss requires at least one trajectory record")
-    device = _model_device(model)
     total_nll: torch.Tensor | None = None
     total_active = 0
 
     for record in records:
         _validate_trainable_record(record)
-        shift_mask = torch.tensor(
-            record.loss_mask[1:], dtype=torch.bool, device=device
-        )
-        active = int(shift_mask.sum().item())
-        if active == 0:
+        active_positions = [
+            idx for idx, bit in enumerate(record.loss_mask[1:]) if bit == 1
+        ]
+        if not active_positions:
             continue
-        token_lps = _target_logprobs(model, record.token_ids, device)
-        nll_sum = -token_lps[shift_mask].sum()
+        token_lps = _active_target_logprobs(model, record.token_ids, active_positions)
+        nll_sum = -token_lps.sum()
         total_nll = nll_sum if total_nll is None else total_nll + nll_sum
-        total_active += active
+        total_active += len(active_positions)
 
     if total_active == 0 or total_nll is None:
         raise ValueError("Batch contains zero unmasked tokens (`loss_mask == 1`)")
@@ -135,6 +192,47 @@ def masked_sft_loss(
         loss=loss,
         active_tokens=total_active,
         mean_nll=float(loss.detach().item()),
+    )
+
+
+def masked_sft_backward(
+    model: PreTrainedModel,
+    records: Sequence[TrajectoryRecord],
+    *,
+    loss_scale: float = 1.0,
+) -> SFTLossOutput:
+    """Accumulate exact masked-SFT gradients one sequence at a time to bound VRAM."""
+    if not records:
+        raise ValueError("masked_sft_backward requires at least one trajectory record")
+    scale = _validate_loss_scale(loss_scale)
+
+    prepared: list[tuple[TrajectoryRecord, list[int]]] = []
+    total_active = 0
+    for record in records:
+        _validate_trainable_record(record)
+        active_positions = [
+            idx for idx, bit in enumerate(record.loss_mask[1:]) if bit == 1
+        ]
+        if active_positions:
+            prepared.append((record, active_positions))
+            total_active += len(active_positions)
+
+    if total_active == 0:
+        raise ValueError("Batch contains zero unmasked tokens (`loss_mask == 1`)")
+
+    denom = float(total_active) * scale
+    total_nll = 0.0
+    for record, active_positions in prepared:
+        token_lps = _active_target_logprobs(model, record.token_ids, active_positions)
+        nll_sum = -token_lps.sum()
+        (nll_sum / denom).backward()
+        total_nll += float(nll_sum.detach().item())
+
+    mean_nll = total_nll / float(total_active)
+    return SFTLossOutput(
+        loss=torch.tensor(mean_nll, dtype=torch.float32),
+        active_tokens=total_active,
+        mean_nll=mean_nll,
     )
 
 
@@ -176,92 +274,233 @@ def compute_group_advantages(
     return tuple(advantages)
 
 
-def grpo_loss(
-    model: PreTrainedModel,
+def _validate_grpo_reference(
+    config: GRPOConfig,
+    ref_model: PreTrainedModel | None,
+    ref_lora_state: Mapping[str, torch.Tensor] | None,
+    use_base_as_ref: bool,
+) -> None:
+    if type(use_base_as_ref) is not bool:
+        raise ValueError("use_base_as_ref must be a boolean")
+    if ref_model is not None and (ref_lora_state is not None or use_base_as_ref):
+        raise ValueError(
+            "Specify at most one reference source (ref_model, ref_lora_state, or use_base_as_ref)"
+        )
+    if ref_lora_state is not None and use_base_as_ref:
+        raise ValueError(
+            "Specify either ref_lora_state or use_base_as_ref=True, not both"
+        )
+    if (
+        config.kl_beta > 0.0
+        and ref_model is None
+        and ref_lora_state is None
+        and not use_base_as_ref
+    ):
+        raise ValueError(
+            "kl_beta > 0 requires ref_model, ref_lora_state, or use_base_as_ref=True"
+        )
+
+
+def _prepare_grpo_items(
     records: Sequence[TrajectoryRecord],
-    config: GRPOConfig = GRPOConfig(),
-    *,
-    ref_model: PreTrainedModel | None = None,
-) -> GRPOLossOutput:
-    """Compute masked clipped GRPO surrogate loss with optional Schulman k3 KL."""
-    if not records:
-        raise ValueError("grpo_loss requires at least one trajectory record")
-    if not isinstance(config, GRPOConfig):
-        raise TypeError("config must be a GRPOConfig instance")
-    if config.kl_beta > 0.0 and ref_model is None:
-        raise ValueError("kl_beta > 0 requires a reference model (`ref_model`)")
-
-    advantages = compute_group_advantages(records, adv_eps=config.adv_eps)
-    device = _model_device(model)
-    ref_device = None if ref_model is None else _model_device(ref_model)
-
-    total_loss: torch.Tensor | None = None
+    advantages: tuple[float, ...],
+) -> tuple[list[tuple[TrajectoryRecord, float, list[int], list[float]]], int]:
+    items: list[tuple[TrajectoryRecord, float, list[int], list[float]]] = []
     total_active = 0
-    ratio_sum = 0.0
-    clipped_count = 0
-    kl_sum = 0.0
-
     for record, adv in zip(records, advantages):
         _validate_trainable_record(record)
-        shift_mask_list = record.loss_mask[1:]
-        active_indices = [idx for idx, bit in enumerate(shift_mask_list) if bit == 1]
-        if not active_indices:
+        active_positions = [
+            idx for idx, bit in enumerate(record.loss_mask[1:]) if bit == 1
+        ]
+        if not active_positions:
             continue
-
         old_lp_values: list[float] = []
-        for idx in active_indices:
+        for idx in active_positions:
             lp = record.token_logprobs[idx + 1]
             if lp is None:
                 raise ValueError(
                     f"Trajectory {record.case_id!r} missing old logprob at active token {idx + 1}"
                 )
             old_lp_values.append(float(lp))
+        items.append((record, adv, active_positions, old_lp_values))
+        total_active += len(active_positions)
+    if total_active == 0:
+        raise ValueError("Batch contains zero unmasked tokens (`loss_mask == 1`)")
+    return items, total_active
 
-        shift_mask = torch.tensor(shift_mask_list, dtype=torch.bool, device=device)
-        new_lp = _target_logprobs(model, record.token_ids, device)[shift_mask]
-        old_lp = torch.tensor(old_lp_values, dtype=torch.float32, device=device)
 
-        log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0)
-        ratio = torch.exp(log_ratio)
-        low = 1.0 - config.clip_eps
-        high = 1.0 + config.clip_eps
-        clipped_ratio = torch.clamp(ratio, low, high)
+def _compute_reference_logprobs(
+    model: PreTrainedModel,
+    token_ids: tuple[int, ...],
+    active_positions: Sequence[int],
+    *,
+    ref_model: PreTrainedModel | None,
+    ref_lora_state: Mapping[str, torch.Tensor] | None,
+    use_base_as_ref: bool,
+) -> torch.Tensor:
+    if ref_model is not None:
+        with torch.no_grad():
+            return _active_target_logprobs(ref_model, token_ids, active_positions)
+    from .lora import lora_reference_context
 
-        adv_tensor = torch.tensor(adv, dtype=torch.float32, device=device)
-        surr_unclipped = ratio * adv_tensor
-        surr_clipped = clipped_ratio * adv_tensor
-        per_token_loss = -torch.minimum(surr_unclipped, surr_clipped)
+    override = None if use_base_as_ref else ref_lora_state
+    with torch.no_grad(), lora_reference_context(model, override):
+        return _active_target_logprobs(model, token_ids, active_positions)
 
-        if config.kl_beta > 0.0 and ref_model is not None and ref_device is not None:
-            with torch.no_grad():
-                ref_mask = (
-                    shift_mask
-                    if ref_device == device
-                    else shift_mask.to(device=ref_device)
-                )
-                ref_lp = _target_logprobs(ref_model, record.token_ids, ref_device)[
-                    ref_mask
-                ].to(device=device)
-            log_diff = (ref_lp - new_lp).clamp(-20.0, 20.0)
-            kl = torch.exp(log_diff) - log_diff - 1.0
-            per_token_loss = per_token_loss + config.kl_beta * kl
-            kl_sum += float(kl.detach().sum().item())
 
-        active = len(active_indices)
-        record_sum = per_token_loss.sum()
-        total_loss = record_sum if total_loss is None else total_loss + record_sum
-        total_active += active
-        ratio_sum += float(ratio.detach().sum().item())
-        clipped_count += int(
-            ((ratio.detach() < low) | (ratio.detach() > high)).sum().item()
+def _grpo_sequence_loss(
+    model: PreTrainedModel,
+    record: TrajectoryRecord,
+    adv: float,
+    active_positions: Sequence[int],
+    old_lp_values: Sequence[float],
+    config: GRPOConfig,
+    *,
+    ref_model: PreTrainedModel | None,
+    ref_lora_state: Mapping[str, torch.Tensor] | None,
+    use_base_as_ref: bool,
+) -> tuple[torch.Tensor, float, int, float]:
+    # Compute reference logprobs before allocating the trainable forward graph.
+    ref_lp: torch.Tensor | None = None
+    if config.kl_beta > 0.0:
+        ref_lp = _compute_reference_logprobs(
+            model,
+            record.token_ids,
+            active_positions,
+            ref_model=ref_model,
+            ref_lora_state=ref_lora_state,
+            use_base_as_ref=use_base_as_ref,
         )
 
-    if total_active == 0 or total_loss is None:
-        raise ValueError("Batch contains zero unmasked tokens (`loss_mask == 1`)")
+    new_lp = _active_target_logprobs(model, record.token_ids, active_positions)
+    out_device = new_lp.device
+    old_lp = torch.tensor(old_lp_values, dtype=torch.float32, device=out_device)
 
+    log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0)
+    ratio = torch.exp(log_ratio)
+    low = 1.0 - config.clip_eps
+    high = 1.0 + config.clip_eps
+    clipped_ratio = torch.clamp(ratio, low, high)
+
+    adv_tensor = torch.tensor(adv, dtype=torch.float32, device=out_device)
+    surr_unclipped = ratio * adv_tensor
+    surr_clipped = clipped_ratio * adv_tensor
+    per_token_loss = -torch.minimum(surr_unclipped, surr_clipped)
+
+    kl_val = 0.0
+    if config.kl_beta > 0.0 and ref_lp is not None:
+        ref_on_dev = ref_lp.to(device=out_device)
+        log_diff = (ref_on_dev - new_lp).clamp(-20.0, 20.0)
+        kl = torch.exp(log_diff) - log_diff - 1.0
+        per_token_loss = per_token_loss + config.kl_beta * kl
+        kl_val = float(kl.detach().sum().item())
+
+    ratio_sum = float(ratio.detach().sum().item())
+    clipped = int(((ratio.detach() < low) | (ratio.detach() > high)).sum().item())
+    return per_token_loss.sum(), ratio_sum, clipped, kl_val
+
+
+def grpo_loss(
+    model: PreTrainedModel,
+    records: Sequence[TrajectoryRecord],
+    config: GRPOConfig = GRPOConfig(),
+    *,
+    ref_model: PreTrainedModel | None = None,
+    ref_lora_state: Mapping[str, torch.Tensor] | None = None,
+    use_base_as_ref: bool = False,
+) -> GRPOLossOutput:
+    """Compute masked clipped GRPO surrogate loss with optional Schulman k3 KL."""
+    if not records:
+        raise ValueError("grpo_loss requires at least one trajectory record")
+    if not isinstance(config, GRPOConfig):
+        raise TypeError("config must be a GRPOConfig instance")
+    _validate_grpo_reference(config, ref_model, ref_lora_state, use_base_as_ref)
+
+    advantages = compute_group_advantages(records, adv_eps=config.adv_eps)
+    items, total_active = _prepare_grpo_items(records, advantages)
+
+    total_loss: torch.Tensor | None = None
+    ratio_sum = 0.0
+    clipped_count = 0
+    kl_sum = 0.0
+
+    for record, adv, active_positions, old_lp_values in items:
+        record_sum, r_sum, clipped, k_sum = _grpo_sequence_loss(
+            model,
+            record,
+            adv,
+            active_positions,
+            old_lp_values,
+            config,
+            ref_model=ref_model,
+            ref_lora_state=ref_lora_state,
+            use_base_as_ref=use_base_as_ref,
+        )
+        total_loss = record_sum if total_loss is None else total_loss + record_sum
+        ratio_sum += r_sum
+        clipped_count += clipped
+        kl_sum += k_sum
+
+    assert total_loss is not None
     loss = total_loss / float(total_active)
     return GRPOLossOutput(
         loss=loss,
+        active_tokens=total_active,
+        mean_advantage=sum(advantages) / len(advantages),
+        mean_ratio=ratio_sum / float(total_active),
+        clip_fraction=clipped_count / float(total_active),
+        mean_kl=kl_sum / float(total_active),
+    )
+
+
+def grpo_backward(
+    model: PreTrainedModel,
+    records: Sequence[TrajectoryRecord],
+    config: GRPOConfig = GRPOConfig(),
+    *,
+    loss_scale: float = 1.0,
+    ref_model: PreTrainedModel | None = None,
+    ref_lora_state: Mapping[str, torch.Tensor] | None = None,
+    use_base_as_ref: bool = False,
+) -> GRPOLossOutput:
+    """Accumulate exact masked-GRPO gradients one sequence at a time to bound VRAM."""
+    if not records:
+        raise ValueError("grpo_backward requires at least one trajectory record")
+    if not isinstance(config, GRPOConfig):
+        raise TypeError("config must be a GRPOConfig instance")
+    scale = _validate_loss_scale(loss_scale)
+    _validate_grpo_reference(config, ref_model, ref_lora_state, use_base_as_ref)
+
+    advantages = compute_group_advantages(records, adv_eps=config.adv_eps)
+    items, total_active = _prepare_grpo_items(records, advantages)
+
+    denom = float(total_active) * scale
+    total_loss_val = 0.0
+    ratio_sum = 0.0
+    clipped_count = 0
+    kl_sum = 0.0
+
+    for record, adv, active_positions, old_lp_values in items:
+        record_sum, r_sum, clipped, k_sum = _grpo_sequence_loss(
+            model,
+            record,
+            adv,
+            active_positions,
+            old_lp_values,
+            config,
+            ref_model=ref_model,
+            ref_lora_state=ref_lora_state,
+            use_base_as_ref=use_base_as_ref,
+        )
+        (record_sum / denom).backward()
+        total_loss_val += float(record_sum.detach().item())
+        ratio_sum += r_sum
+        clipped_count += clipped
+        kl_sum += k_sum
+
+    mean_loss = total_loss_val / float(total_active)
+    return GRPOLossOutput(
+        loss=torch.tensor(mean_loss, dtype=torch.float32),
         active_tokens=total_active,
         mean_advantage=sum(advantages) / len(advantages),
         mean_ratio=ratio_sum / float(total_active),
@@ -275,6 +514,8 @@ __all__ = [
     "GRPOLossOutput",
     "SFTLossOutput",
     "compute_group_advantages",
+    "grpo_backward",
     "grpo_loss",
+    "masked_sft_backward",
     "masked_sft_loss",
 ]

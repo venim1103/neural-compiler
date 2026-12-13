@@ -30,13 +30,15 @@ from neural_compiler.eval.trajectories import (
 
 from .loops import (
     TrainConfig,
+    _gradient_checkpointing_context,
     _group_batches,
     _preflight_output,
     _prepare_trainable_model,
+    _resolve_grpo_reference,
     _step_optimizer,
 )
 from .lora import count_trainable_parameters, save_lora_weights
-from .objectives import GRPOConfig, grpo_loss
+from .objectives import GRPOConfig, grpo_backward
 
 
 @dataclass(frozen=True)
@@ -150,8 +152,6 @@ def run_online_grpo(
         raise TypeError("config must be an OnlineGRPOConfig instance")
     if not isinstance(policy, BridgePolicy):
         raise TypeError("policy must be a BridgePolicy instance")
-    if config.grpo.kl_beta > 0.0 and ref_model is None:
-        raise ValueError("kl_beta > 0 requires a reference model (`ref_model`)")
     if logit_processor is not None and not callable(logit_processor):
         raise ValueError("logit_processor must be callable or None")
     languages = _validate_allowed_languages(allowed_languages)
@@ -164,6 +164,13 @@ def run_online_grpo(
         config.train,
         init_lora_path=init_lora_path,
         require_lora=adapter_dest is not None,
+    )
+    resolved_ref, ref_lora_state, use_base_ref = _resolve_grpo_reference(
+        model,
+        config.grpo,
+        lora_names=lora_names,
+        init_lora_path=init_lora_path,
+        ref_model=ref_model,
     )
     trainable, total = count_trainable_parameters(model)
     optimizer = torch.optim.AdamW(
@@ -179,8 +186,8 @@ def run_online_grpo(
     total_active_tokens = 0
 
     try:
-        if ref_model is not None:
-            ref_model.eval()
+        if resolved_ref is not None:
+            resolved_ref.eval()
         for iteration in range(config.iterations):
             iter_tasks = _select_iteration_tasks(
                 tasks, config.tasks_per_iter, iteration, config.train.seed
@@ -234,43 +241,48 @@ def run_online_grpo(
             skipped_update = not trainable_records
 
             if trainable_records:
-                model.train()
-                optimizer.zero_grad(set_to_none=True)
-                for epoch in range(config.train.epochs):
-                    rng = random.Random(
-                        config.train.seed + iteration * 100 + epoch
-                    )
-                    microbatches = _group_batches(
-                        trainable_records, config.train.batch_size, rng
-                    )
-                    for start in range(
-                        0, len(microbatches), config.train.grad_accum_steps
-                    ):
-                        chunk = microbatches[
-                            start : start + config.train.grad_accum_steps
-                        ]
-                        divisor = float(len(chunk))
-                        chunk_loss = 0.0
-                        chunk_kl = 0.0
-                        chunk_tokens = 0
-                        for microbatch in chunk:
-                            out = grpo_loss(
-                                model,
-                                microbatch,
-                                config.grpo,
-                                ref_model=ref_model,
-                            )
-                            (out.loss / divisor).backward()
-                            chunk_loss += float(out.loss.detach().item()) / divisor
-                            chunk_kl += out.mean_kl / divisor
-                            chunk_tokens += out.active_tokens
-                        _step_optimizer(
-                            optimizer, params, config.train.max_grad_norm
+                with _gradient_checkpointing_context(
+                    model, config.train.gradient_checkpointing
+                ):
+                    model.train()
+                    optimizer.zero_grad(set_to_none=True)
+                    for epoch in range(config.train.epochs):
+                        rng = random.Random(
+                            config.train.seed + iteration * 100 + epoch
                         )
-                        iter_steps += 1
-                        iter_tokens += chunk_tokens
-                        loss_sum += chunk_loss
-                        kl_sum += chunk_kl
+                        microbatches = _group_batches(
+                            trainable_records, config.train.batch_size, rng
+                        )
+                        for start in range(
+                            0, len(microbatches), config.train.grad_accum_steps
+                        ):
+                            chunk = microbatches[
+                                start : start + config.train.grad_accum_steps
+                            ]
+                            divisor = float(len(chunk))
+                            chunk_loss = 0.0
+                            chunk_kl = 0.0
+                            chunk_tokens = 0
+                            for microbatch in chunk:
+                                out = grpo_backward(
+                                    model,
+                                    microbatch,
+                                    config.grpo,
+                                    loss_scale=divisor,
+                                    ref_model=resolved_ref,
+                                    ref_lora_state=ref_lora_state,
+                                    use_base_as_ref=use_base_ref,
+                                )
+                                chunk_loss += float(out.loss.detach().item()) / divisor
+                                chunk_kl += out.mean_kl / divisor
+                                chunk_tokens += out.active_tokens
+                            _step_optimizer(
+                                optimizer, params, config.train.max_grad_norm
+                            )
+                            iter_steps += 1
+                            iter_tokens += chunk_tokens
+                            loss_sum += chunk_loss
+                            kl_sum += chunk_kl
 
             total_steps += iter_steps
             total_active_tokens += iter_tokens

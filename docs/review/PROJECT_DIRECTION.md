@@ -893,6 +893,38 @@ through `#2026-11-19-...`) and reference links are preserved in the index above
 and resolve cleanly to the archive file in the same directory. Documentation-only
 move; no source code or test suites changed.
 
+### 2026-12-13: resolve 4 GPU/training readiness blockers (fp32 LoRA, per-sequence backward, zero-copy KL, multi-device)
+
+Resolved the four high-severity GPU and training blockers identified in the
+pre-GPU code audit, verified green across Python 3.10/3.12 Ruff, Pytest,
+Shellcheck, and zero-skip Linux `cgroup2` containment CI
+([mcp-ci-test #49055866040][ci-gpu-fixes-2026-12-13]):
+
+- **Float32 LoRA adapters over `bf16`/`fp16` base weights (`train/lora.py`, `tests/test_training.py`):**
+  `LoRALinear` now stores `lora_a`/`lora_b` in `torch.float32` whenever base
+  weights are `bfloat16`/`float16` (casting at `forward()` and `merged_linear()`
+  boundaries) so small `lr=2e-5` AdamW steps do not underflow; `lora_state_dict()`
+  now clones tensors to prevent CPU storage aliasing.
+- **Per-sequence backward, chunked active-token CE, and gradient checkpointing (`train/objectives.py`, `train/loops.py`, `train/online.py`, `cli.py`):**
+  Replaced full-sequence fp32 `log_softmax` with `_active_target_logprobs`
+  (`index_select` on unmasked positions + 128-token chunked `F.cross_entropy`),
+  added `masked_sft_backward` and `grpo_backward` so only one sequence's
+  autograd graph lives in VRAM at a time, and exposed
+  `TrainConfig.gradient_checkpointing` / `--gradient-checkpointing` (toggling
+  `use_cache=False` only during training phases and restoring cleanly afterward).
+- **Zero-copy LoRA reference KL (`train/lora.py`, `train/objectives.py`, `train/loops.py`, `train/online.py`, `cli.py`):**
+  Added non-mutating `lora_reference_context(model, ref_state)` and removed
+  full-model `copy.deepcopy(model)` in CLI GRPO paths; `kl_beta > 0` now
+  evaluates the frozen base model (`use_base_as_ref=True`) or a compact
+  `ref_lora_state` snapshot with verified gradient parity against an explicit
+  copied `ref_model`.
+- **Multi-device gather & CUDA synchronization (`train/objectives.py`, `eval/runner.py`, `tests/test_eval_runner.py`):**
+  Routed `input_ids` to `get_input_embeddings()`'s device, computed loss on
+  `outputs.logits.device`, and updated `make_device_synchronizer` to synchronize
+  every unique CUDA device held by model parameters and buffers.
+
+[ci-gpu-fixes-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49055866040
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints

@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -96,24 +97,43 @@ class LoRALinear(nn.Module):
         self.dropout = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
 
         device = base.weight.device
-        dtype = base.weight.dtype
+        # Keep LoRA parameters in float32 for bf16/fp16 base weights so small
+        # AdamW updates do not underflow below reduced-precision ULP resolution.
+        adapter_dtype = (
+            torch.float32
+            if base.weight.dtype in (torch.float16, torch.bfloat16)
+            else base.weight.dtype
+        )
         self.lora_a = nn.Parameter(
-            torch.empty((rank, base.in_features), device=device, dtype=dtype)
+            torch.empty((rank, base.in_features), device=device, dtype=adapter_dtype)
         )
         self.lora_b = nn.Parameter(
-            torch.zeros((base.out_features, rank), device=device, dtype=dtype)
+            torch.zeros((base.out_features, rank), device=device, dtype=adapter_dtype)
         )
+        self._lora_disabled: bool = False
+        self._override_lora: tuple[torch.Tensor, torch.Tensor] | None = None
         nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x)
-        delta = F.linear(F.linear(self.dropout(x), self.lora_a), self.lora_b)
-        return out + delta * self.scaling
+        if self._lora_disabled:
+            return out
+        if self._override_lora is not None:
+            lora_a, lora_b = self._override_lora
+        else:
+            lora_a, lora_b = self.lora_a, self.lora_b
+        dropped = self.dropout(x)
+        if dropped.dtype != lora_a.dtype:
+            dropped = dropped.to(dtype=lora_a.dtype)
+        delta = F.linear(F.linear(dropped, lora_a), lora_b) * self.scaling
+        if delta.dtype != out.dtype:
+            delta = delta.to(dtype=out.dtype)
+        return out + delta
 
     @torch.no_grad()
     def merged_linear(self) -> nn.Linear:
         """Fold adapter weights into a standalone `nn.Linear` with zero overhead."""
-        delta = (self.lora_b @ self.lora_a) * self.scaling
+        delta = (self.lora_b.float() @ self.lora_a.float()) * self.scaling
         merged = nn.Linear(
             self.base.in_features,
             self.base.out_features,
@@ -121,7 +141,9 @@ class LoRALinear(nn.Module):
             device=self.base.weight.device,
             dtype=self.base.weight.dtype,
         )
-        merged.weight.copy_(self.base.weight + delta.to(dtype=self.base.weight.dtype))
+        merged.weight.copy_(
+            (self.base.weight.float() + delta).to(dtype=self.base.weight.dtype)
+        )
         if self.base.bias is not None and merged.bias is not None:
             merged.bias.copy_(self.base.bias)
         return merged
@@ -183,12 +205,16 @@ def lora_parameters(model: nn.Module) -> Iterator[nn.Parameter]:
 
 
 def lora_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
-    """Extract detached contiguous CPU adapter tensors keyed by module name."""
+    """Extract independent detached contiguous CPU adapter tensors keyed by module name."""
     tensors: dict[str, torch.Tensor] = {}
     for name, module in model.named_modules():
         if isinstance(module, LoRALinear):
-            tensors[f"{name}.lora_a"] = module.lora_a.detach().to("cpu").contiguous()
-            tensors[f"{name}.lora_b"] = module.lora_b.detach().to("cpu").contiguous()
+            tensors[f"{name}.lora_a"] = (
+                module.lora_a.detach().to("cpu").clone().contiguous()
+            )
+            tensors[f"{name}.lora_b"] = (
+                module.lora_b.detach().to("cpu").clone().contiguous()
+            )
     return tensors
 
 
@@ -297,6 +323,81 @@ def merge_lora(model: nn.Module) -> tuple[str, ...]:
     return tuple(merged_names)
 
 
+@contextmanager
+def lora_reference_context(
+    model: nn.Module,
+    ref_state: Mapping[str, torch.Tensor] | None = None,
+) -> Generator[None, None, None]:
+    """Temporarily evaluate `model` as a frozen reference without copying base weights.
+
+    When `ref_state` is None, all `LoRALinear` deltas are bypassed (evaluating the
+    exact frozen base model). When `ref_state` is supplied (e.g. a snapshot of
+    initial SFT LoRA tensors), adapters evaluate those tensors via non-mutating
+    overrides so active `lora_a`/`lora_b` autograd versions and optimizer state
+    remain untouched. Submodule training flags are restored on exit.
+    """
+    adapters = {
+        name: module
+        for name, module in model.named_modules()
+        if isinstance(module, LoRALinear)
+    }
+    if not adapters:
+        raise ValueError(
+            "Model contains no LoRALinear modules for zero-copy reference evaluation"
+        )
+    if ref_state is not None:
+        expected_keys = {
+            f"{name}.{suffix}"
+            for name in adapters
+            for suffix in ("lora_a", "lora_b")
+        }
+        provided_keys = set(ref_state.keys())
+        if expected_keys != provided_keys:
+            missing = sorted(expected_keys - provided_keys)
+            unexpected = sorted(provided_keys - expected_keys)
+            raise ValueError(
+                f"Reference LoRA key mismatch (missing={missing}, unexpected={unexpected})"
+            )
+
+    saved_training = [(mod, mod.training) for mod in model.modules()]
+    saved_adapters = {
+        name: (adapter._lora_disabled, adapter._override_lora)
+        for name, adapter in adapters.items()
+    }
+    try:
+        model.eval()
+        for name, adapter in adapters.items():
+            if ref_state is None:
+                adapter._lora_disabled = True
+                adapter._override_lora = None
+            else:
+                src_a = ref_state[f"{name}.lora_a"]
+                src_b = ref_state[f"{name}.lora_b"]
+                if tuple(src_a.shape) != tuple(adapter.lora_a.shape) or tuple(
+                    src_b.shape
+                ) != tuple(adapter.lora_b.shape):
+                    raise ValueError(
+                        f"Reference LoRA shape mismatch for {name!r}"
+                    )
+                adapter._lora_disabled = False
+                adapter._override_lora = (
+                    src_a.detach().to(
+                        device=adapter.lora_a.device, dtype=adapter.lora_a.dtype
+                    ),
+                    src_b.detach().to(
+                        device=adapter.lora_b.device, dtype=adapter.lora_b.dtype
+                    ),
+                )
+        yield
+    finally:
+        for name, adapter in adapters.items():
+            disabled, override = saved_adapters[name]
+            adapter._lora_disabled = disabled
+            adapter._override_lora = override
+        for mod, was_training in saved_training:
+            mod.train(was_training)
+
+
 def count_trainable_parameters(model: nn.Module) -> tuple[int, int]:
     """Return `(trainable_params, total_params)` for logging and budget checks."""
     total = sum(p.numel() for p in model.parameters())
@@ -313,6 +414,7 @@ __all__ = [
     "inject_lora",
     "load_lora_weights",
     "lora_parameters",
+    "lora_reference_context",
     "lora_state_dict",
     "merge_lora",
     "save_lora_weights",

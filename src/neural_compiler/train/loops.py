@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -21,9 +22,10 @@ from .lora import (
     inject_lora,
     load_lora_weights,
     lora_parameters,
+    lora_state_dict,
     save_lora_weights,
 )
-from .objectives import GRPOConfig, grpo_loss, masked_sft_loss
+from .objectives import GRPOConfig, grpo_backward, masked_sft_backward
 
 TrainMode = Literal["sft", "grpo"]
 
@@ -40,6 +42,7 @@ class TrainConfig:
     max_grad_norm: float | None = 1.0
     seed: int = 0
     lora: LoRAConfig | None = LoRAConfig()
+    gradient_checkpointing: bool = False
 
     def __post_init__(self) -> None:
         for name in ("epochs", "batch_size", "grad_accum_steps"):
@@ -71,6 +74,8 @@ class TrainConfig:
             raise ValueError("max_grad_norm must be a finite positive number or None")
         if self.lora is not None and not isinstance(self.lora, LoRAConfig):
             raise TypeError("lora must be a LoRAConfig instance or None")
+        if type(self.gradient_checkpointing) is not bool:
+            raise ValueError("gradient_checkpointing must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -157,6 +162,58 @@ def _prepare_trainable_model(
     return params, active_lora_cfg, names
 
 
+@contextmanager
+def _gradient_checkpointing_context(
+    model: PreTrainedModel, enabled: bool
+) -> Generator[None, None, None]:
+    if not enabled:
+        yield
+        return
+    prev_use_cache = getattr(getattr(model, "config", None), "use_cache", None)
+    try:
+        if prev_use_cache is not None:
+            model.config.use_cache = False
+        if hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+        yield
+    finally:
+        if hasattr(model, "gradient_checkpointing_disable"):
+            model.gradient_checkpointing_disable()
+        if prev_use_cache is not None:
+            model.config.use_cache = prev_use_cache
+
+
+def _resolve_grpo_reference(
+    model: PreTrainedModel,
+    grpo_config: GRPOConfig,
+    *,
+    lora_names: tuple[str, ...],
+    init_lora_path: Path | str | None,
+    ref_model: PreTrainedModel | None,
+) -> tuple[PreTrainedModel | None, Mapping[str, torch.Tensor] | None, bool]:
+    """Resolve explicit `ref_model` or zero-copy LoRA reference for KL > 0."""
+    if grpo_config.kl_beta <= 0.0:
+        return None, None, False
+    if ref_model is not None:
+        return ref_model, None, False
+    if not lora_names:
+        raise ValueError(
+            "kl_beta > 0 requires a reference model (`ref_model`) when LoRA is inactive"
+        )
+    if init_lora_path is not None:
+        return None, lora_state_dict(model), False
+    # Check whether existing LoRA adapters already hold non-zero weights.
+    has_nonzero_b = any(
+        isinstance(mod, LoRALinear) and bool(mod.lora_b.detach().abs().max().item() > 0)
+        for mod in model.modules()
+    )
+    if has_nonzero_b:
+        return None, lora_state_dict(model), False
+    return None, None, True
+
+
 def _step_optimizer(
     optimizer: torch.optim.Optimizer,
     params: Sequence[torch.nn.Parameter],
@@ -231,38 +288,42 @@ def run_sft_training(
     total_active_tokens = 0
 
     try:
-        model.train()
-        optimizer.zero_grad(set_to_none=True)
-        for epoch in range(config.epochs):
-            rng = random.Random(config.seed + epoch)
-            order = list(records)
-            rng.shuffle(order)
-            microbatches = [
-                order[idx : idx + config.batch_size]
-                for idx in range(0, len(order), config.batch_size)
-            ]
-            for start in range(0, len(microbatches), config.grad_accum_steps):
-                chunk = microbatches[start : start + config.grad_accum_steps]
-                divisor = float(len(chunk))
-                chunk_loss = 0.0
-                chunk_tokens = 0
-                for microbatch in chunk:
-                    out = masked_sft_loss(model, microbatch)
-                    (out.loss / divisor).backward()
-                    chunk_loss += out.mean_nll / divisor
-                    chunk_tokens += out.active_tokens
-                grad_norm = _step_optimizer(optimizer, params, config.max_grad_norm)
-                step_index += 1
-                total_active_tokens += chunk_tokens
-                history.append(
-                    TrainStepMetrics(
-                        step=step_index,
-                        epoch=epoch + 1,
-                        loss=chunk_loss,
-                        active_tokens=chunk_tokens,
-                        grad_norm=grad_norm,
+        with _gradient_checkpointing_context(model, config.gradient_checkpointing):
+            model.train()
+            optimizer.zero_grad(set_to_none=True)
+            for epoch in range(config.epochs):
+                rng = random.Random(config.seed + epoch)
+                order = list(records)
+                rng.shuffle(order)
+                microbatches = [
+                    order[idx : idx + config.batch_size]
+                    for idx in range(0, len(order), config.batch_size)
+                ]
+                for start in range(0, len(microbatches), config.grad_accum_steps):
+                    chunk = microbatches[start : start + config.grad_accum_steps]
+                    divisor = float(len(chunk))
+                    chunk_loss = 0.0
+                    chunk_tokens = 0
+                    for microbatch in chunk:
+                        out = masked_sft_backward(
+                            model, microbatch, loss_scale=divisor
+                        )
+                        chunk_loss += out.mean_nll / divisor
+                        chunk_tokens += out.active_tokens
+                    grad_norm = _step_optimizer(
+                        optimizer, params, config.max_grad_norm
                     )
-                )
+                    step_index += 1
+                    total_active_tokens += chunk_tokens
+                    history.append(
+                        TrainStepMetrics(
+                            step=step_index,
+                            epoch=epoch + 1,
+                            loss=chunk_loss,
+                            active_tokens=chunk_tokens,
+                            grad_norm=grad_norm,
+                        )
+                    )
     finally:
         model.eval()
 
@@ -304,8 +365,6 @@ def run_grpo_training(
         raise TypeError("config must be a TrainConfig instance")
     if not isinstance(grpo_config, GRPOConfig):
         raise TypeError("grpo_config must be a GRPOConfig instance")
-    if grpo_config.kl_beta > 0.0 and ref_model is None:
-        raise ValueError("kl_beta > 0 requires a reference model (`ref_model`)")
     destination = _preflight_output(output_path)
 
     params, active_lora_cfg, lora_names = _prepare_trainable_model(
@@ -313,6 +372,13 @@ def run_grpo_training(
         config,
         init_lora_path=init_lora_path,
         require_lora=destination is not None,
+    )
+    resolved_ref, ref_lora_state, use_base_ref = _resolve_grpo_reference(
+        model,
+        grpo_config,
+        lora_names=lora_names,
+        init_lora_path=init_lora_path,
+        ref_model=ref_model,
     )
     trainable, total = count_trainable_parameters(model)
     optimizer = torch.optim.AdamW(
@@ -324,49 +390,57 @@ def run_grpo_training(
     total_active_tokens = 0
 
     try:
-        model.train()
-        if ref_model is not None:
-            ref_model.eval()
-        optimizer.zero_grad(set_to_none=True)
-        for epoch in range(config.epochs):
-            rng = random.Random(config.seed + epoch)
-            microbatches = _group_batches(records, config.batch_size, rng)
-            for start in range(0, len(microbatches), config.grad_accum_steps):
-                chunk = microbatches[start : start + config.grad_accum_steps]
-                divisor = float(len(chunk))
-                chunk_loss = 0.0
-                chunk_tokens = 0
-                adv_sum = 0.0
-                ratio_sum = 0.0
-                clip_sum = 0.0
-                kl_sum = 0.0
-                for microbatch in chunk:
-                    out = grpo_loss(
-                        model, microbatch, grpo_config, ref_model=ref_model
+        with _gradient_checkpointing_context(model, config.gradient_checkpointing):
+            model.train()
+            if resolved_ref is not None:
+                resolved_ref.eval()
+            optimizer.zero_grad(set_to_none=True)
+            for epoch in range(config.epochs):
+                rng = random.Random(config.seed + epoch)
+                microbatches = _group_batches(records, config.batch_size, rng)
+                for start in range(0, len(microbatches), config.grad_accum_steps):
+                    chunk = microbatches[start : start + config.grad_accum_steps]
+                    divisor = float(len(chunk))
+                    chunk_loss = 0.0
+                    chunk_tokens = 0
+                    adv_sum = 0.0
+                    ratio_sum = 0.0
+                    clip_sum = 0.0
+                    kl_sum = 0.0
+                    for microbatch in chunk:
+                        out = grpo_backward(
+                            model,
+                            microbatch,
+                            grpo_config,
+                            loss_scale=divisor,
+                            ref_model=resolved_ref,
+                            ref_lora_state=ref_lora_state,
+                            use_base_as_ref=use_base_ref,
+                        )
+                        chunk_loss += float(out.loss.detach().item()) / divisor
+                        chunk_tokens += out.active_tokens
+                        adv_sum += out.mean_advantage / divisor
+                        ratio_sum += out.mean_ratio / divisor
+                        clip_sum += out.clip_fraction / divisor
+                        kl_sum += out.mean_kl / divisor
+                    grad_norm = _step_optimizer(
+                        optimizer, params, config.max_grad_norm
                     )
-                    (out.loss / divisor).backward()
-                    chunk_loss += float(out.loss.detach().item()) / divisor
-                    chunk_tokens += out.active_tokens
-                    adv_sum += out.mean_advantage / divisor
-                    ratio_sum += out.mean_ratio / divisor
-                    clip_sum += out.clip_fraction / divisor
-                    kl_sum += out.mean_kl / divisor
-                grad_norm = _step_optimizer(optimizer, params, config.max_grad_norm)
-                step_index += 1
-                total_active_tokens += chunk_tokens
-                history.append(
-                    TrainStepMetrics(
-                        step=step_index,
-                        epoch=epoch + 1,
-                        loss=chunk_loss,
-                        active_tokens=chunk_tokens,
-                        grad_norm=grad_norm,
-                        mean_advantage=adv_sum,
-                        mean_ratio=ratio_sum,
-                        clip_fraction=clip_sum,
-                        mean_kl=kl_sum,
+                    step_index += 1
+                    total_active_tokens += chunk_tokens
+                    history.append(
+                        TrainStepMetrics(
+                            step=step_index,
+                            epoch=epoch + 1,
+                            loss=chunk_loss,
+                            active_tokens=chunk_tokens,
+                            grad_norm=grad_norm,
+                            mean_advantage=adv_sum,
+                            mean_ratio=ratio_sum,
+                            clip_fraction=clip_sum,
+                            mean_kl=kl_sum,
+                        )
                     )
-                )
     finally:
         model.eval()
 

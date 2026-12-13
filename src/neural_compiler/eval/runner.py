@@ -44,11 +44,42 @@ _DTYPE_MAP: dict[str, torch.dtype | str] = {
 
 
 def make_device_synchronizer(model: PreTrainedModel) -> Callable[[], None]:
-    """Return a device-appropriate synchronization barrier derived from `model`."""
-    device = model.device
-    if device.type == "cuda":
-        return lambda: torch.cuda.synchronize(device)
-    if device.type == "mps" and hasattr(torch, "mps"):
+    """Return a device-appropriate synchronization barrier across all model devices."""
+    cuda_devices: set[torch.device] = set()
+    has_mps = False
+
+    def _record(dev: torch.device | None) -> None:
+        nonlocal has_mps
+        if dev is None:
+            return
+        if dev.type == "cuda":
+            cuda_devices.add(dev)
+        elif dev.type == "mps":
+            has_mps = True
+
+    if hasattr(model, "parameters"):
+        for param in model.parameters():
+            _record(param.device)
+    if hasattr(model, "buffers"):
+        for buf in model.buffers():
+            _record(buf.device)
+    if not cuda_devices and not has_mps:
+        _record(getattr(model, "device", None))
+
+    if cuda_devices:
+        ordered = tuple(
+            sorted(
+                cuda_devices,
+                key=lambda d: (-1 if d.index is None else d.index),
+            )
+        )
+
+        def _sync_cuda() -> None:
+            for dev in ordered:
+                torch.cuda.synchronize(dev)
+
+        return _sync_cuda
+    if has_mps and hasattr(torch, "mps"):
         return torch.mps.synchronize
     return lambda: None
 
