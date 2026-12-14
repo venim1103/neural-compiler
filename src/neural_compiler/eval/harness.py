@@ -403,16 +403,14 @@ def _build_system_prompt(
         )
     if allowed_languages == ("dsl",):
         return (
-            "Solve the task by immediately calling the run tool with a short dsl "
-            "program that defines def solve(): returning one 64-bit integer (or ends "
-            "with a single integer expression) using only scalar 64-bit integer "
-            "variables (no imports, lists, tuples, dicts, or strings); apply % mod "
-            "at every intermediate step to avoid signed 64-bit overflow. Use built-in "
-            "intrinsics directly without redefining them: abs(x), min(a, b), max(a, b), "
-            "gcd(a, b), lcm(a, b), powmod(a, e, m), modinv(a, m), isqrt(n), "
-            "comb(n, k), fibmod(n, m). Do not do arithmetic by hand or write markdown "
-            "code blocks. After receiving the tool result, immediately respond with "
-            f"Final answer: {task.answer_format}."
+            "Solve the task by immediately calling the run tool with a short, "
+            "top-level dsl script that ends with print(result) for one 64-bit "
+            "integer. Use only scalar 64-bit integer variables and simple loops "
+            "(no def helpers, imports, lists, tuples, dicts, or strings). If "
+            "the task asks for a result modulo M, apply % M at every "
+            "intermediate step to avoid signed 64-bit overflow. Do not do "
+            "arithmetic by hand or write markdown code blocks. After receiving "
+            f"the tool result, immediately respond with Final answer: {task.answer_format}."
         )
     lang_hint = (
         allowed_languages[0]
@@ -420,12 +418,11 @@ def _build_system_prompt(
         else f"one of ({', '.join(allowed_languages)})"
     )
     dsl_clause = (
-        " For dsl, define def solve(): returning one 64-bit integer using only "
-        "scalar 64-bit integer variables (no imports, lists, tuples, dicts, or "
-        "strings), apply % mod at every intermediate step to avoid signed 64-bit "
-        "overflow, and use built-in intrinsics directly without redefining them "
-        "(abs(x), min(a, b), max(a, b), gcd(a, b), lcm(a, b), powmod(a, e, m), "
-        "modinv(a, m), isqrt(n), comb(n, k), fibmod(n, m))."
+        " For dsl, write a top-level script ending with print(result) for one "
+        "64-bit integer using only scalar 64-bit integer variables and simple "
+        "loops (no def helpers, imports, lists, tuples, dicts, or strings); if "
+        "the task asks for a result modulo M, apply % M at every intermediate "
+        "step to avoid signed 64-bit overflow."
         if "dsl" in allowed_languages
         else ""
     )

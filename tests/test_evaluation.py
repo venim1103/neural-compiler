@@ -1840,20 +1840,20 @@ def test_compiler_prompt_mode_guides_tool_paths_and_validates_mode(
     assert "For dsl," not in seen_prompts["current_best:python,c"]
 
     dsl_only = seen_prompts["current_best:dsl"]
-    assert "def solve():" in dsl_only
-    assert "powmod(a, e, m)" in dsl_only and "fibmod(n, m)" in dsl_only
-    assert "gcd(a, b)" in dsl_only and "modinv(a, m)" in dsl_only
-    assert "no imports, lists, tuples, dicts, or strings" in dsl_only
-    assert "% mod" in dsl_only
-    assert "without redefining them" in dsl_only
-    assert "prints only the final result" not in dsl_only
+    assert "top-level dsl script" in dsl_only
+    assert "print(result)" in dsl_only
+    assert "no def helpers, imports, lists, tuples, dicts, or strings" in dsl_only
+    assert "If the task asks for a result modulo M, apply % M" in dsl_only
+    assert "def solve():" not in dsl_only
+    assert "modinv" not in dsl_only and "powmod" not in dsl_only
 
     py_dsl = seen_prompts["current_best:python,dsl"]
     assert "one of (python, dsl)" in py_dsl
-    assert "For dsl, define def solve():" in py_dsl
-    assert "no imports, lists, tuples, dicts, or strings" in py_dsl
-    assert "fibmod(n, m)" in py_dsl
-    assert "% mod" in py_dsl
+    assert "For dsl, write a top-level script" in py_dsl
+    assert "no def helpers, imports, lists, tuples, dicts, or strings" in py_dsl
+    assert "if the task asks for a result modulo M, apply % M" in py_dsl
+    assert "def solve():" not in py_dsl
+    assert "modinv" not in py_dsl and "powmod" not in py_dsl
 
     with pytest.raises(ValueError, match="Unsupported prompt_mode"):
         EvaluationHarness(
