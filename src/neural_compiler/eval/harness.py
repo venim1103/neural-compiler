@@ -405,11 +405,14 @@ def _build_system_prompt(
         return (
             "Solve the task by immediately calling the run tool with a short dsl "
             "program that defines def solve(): returning one 64-bit integer (or ends "
-            "with a single integer expression) using only 64-bit integer arithmetic "
-            "and built-in intrinsics (abs, min, max, gcd, lcm, powmod, modinv, "
-            "isqrt, comb, fibmod); no imports, lists, or strings. Do not do "
-            "arithmetic by hand or write markdown code blocks. After receiving the "
-            f"tool result, immediately respond with Final answer: {task.answer_format}."
+            "with a single integer expression) using only scalar 64-bit integer "
+            "variables (no imports, lists, tuples, dicts, or strings); apply % mod "
+            "at every intermediate step to avoid signed 64-bit overflow. Use built-in "
+            "intrinsics directly without redefining them: abs(x), min(a, b), max(a, b), "
+            "gcd(a, b), lcm(a, b), powmod(a, e, m), modinv(a, m), isqrt(n), "
+            "comb(n, k), fibmod(n, m). Do not do arithmetic by hand or write markdown "
+            "code blocks. After receiving the tool result, immediately respond with "
+            f"Final answer: {task.answer_format}."
         )
     lang_hint = (
         allowed_languages[0]
@@ -418,8 +421,11 @@ def _build_system_prompt(
     )
     dsl_clause = (
         " For dsl, define def solve(): returning one 64-bit integer using only "
-        "64-bit integer arithmetic and intrinsics (abs, min, max, gcd, lcm, "
-        "powmod, modinv, isqrt, comb, fibmod) with no imports, lists, or strings."
+        "scalar 64-bit integer variables (no imports, lists, tuples, dicts, or "
+        "strings), apply % mod at every intermediate step to avoid signed 64-bit "
+        "overflow, and use built-in intrinsics directly without redefining them "
+        "(abs(x), min(a, b), max(a, b), gcd(a, b), lcm(a, b), powmod(a, e, m), "
+        "modinv(a, m), isqrt(n), comb(n, k), fibmod(n, m))."
         if "dsl" in allowed_languages
         else ""
     )

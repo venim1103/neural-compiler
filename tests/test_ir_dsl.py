@@ -105,6 +105,29 @@ def solve():
 """,
             sum(range(10, 0, -2)) + 7,
         ),
+        # Explicit solve() with trailing print(solve()) entrypoint.
+        (
+            """
+def helper(x):
+    return x + 1
+
+def solve():
+    return helper(41)
+
+print(solve())
+""",
+            42,
+        ),
+        # Explicit solve() with bare trailing solve() entrypoint.
+        (
+            """
+def solve():
+    return fibmod(20, 1000000007)
+
+solve()
+""",
+            _fib_mod(20, 1000000007),
+        ),
     ]
 
     for source, expected in cases:
@@ -130,6 +153,10 @@ def test_r1_dsl_fuel_exhaustion_and_compile_errors() -> None:
         "def solve(): return powmod(2, 3)",
         "def solve():\n    break\n    return 0\n",
         "1 << 70\n" + str(1 << 80),
+        "def solve():\n    return 42\nprint(solve() + 1)\n",
+        "x = 1\ndef solve():\n    return 42\nprint(solve())\n",
+        "print(solve())\ndef solve():\n    return 42\n",
+        "def solve():\n    return 42\nprint(solve(), 1)\n",
     ):
         with pytest.raises(DSLCompileError):
             compile_dsl_to_wat(bad_code)

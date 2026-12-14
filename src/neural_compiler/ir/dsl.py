@@ -734,6 +734,27 @@ class _FunctionCompiler:
         )
 
 
+def _is_solve_entrypoint_stmt(stmt: ast.stmt) -> bool:
+    if not isinstance(stmt, ast.Expr):
+        return False
+    expr = stmt.value
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "print"
+        and len(expr.args) == 1
+        and not expr.keywords
+    ):
+        expr = expr.args[0]
+    return (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "solve"
+        and not expr.args
+        and not expr.keywords
+    )
+
+
 def _extract_functions(tree: ast.Module) -> list[ast.FunctionDef]:
     if not tree.body:
         raise DSLCompileError("DSL program must not be empty")
@@ -751,9 +772,14 @@ def _extract_functions(tree: ast.Module) -> list[ast.FunctionDef]:
 
     if "solve" in names:
         if top_stmts:
-            raise DSLCompileError(
-                "Top-level statements cannot be mixed with an explicit solve() definition"
-            )
+            if not (
+                len(top_stmts) == 1
+                and tree.body[-1] is top_stmts[0]
+                and _is_solve_entrypoint_stmt(top_stmts[0])
+            ):
+                raise DSLCompileError(
+                    "Top-level statements cannot be mixed with an explicit solve() definition"
+                )
         return func_defs
 
     if not top_stmts:

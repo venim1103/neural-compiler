@@ -1841,13 +1841,19 @@ def test_compiler_prompt_mode_guides_tool_paths_and_validates_mode(
 
     dsl_only = seen_prompts["current_best:dsl"]
     assert "def solve():" in dsl_only
-    assert "powmod" in dsl_only and "fibmod" in dsl_only
-    assert "no imports, lists, or strings" in dsl_only
+    assert "powmod(a, e, m)" in dsl_only and "fibmod(n, m)" in dsl_only
+    assert "gcd(a, b)" in dsl_only and "modinv(a, m)" in dsl_only
+    assert "no imports, lists, tuples, dicts, or strings" in dsl_only
+    assert "% mod" in dsl_only
+    assert "without redefining them" in dsl_only
     assert "prints only the final result" not in dsl_only
 
     py_dsl = seen_prompts["current_best:python,dsl"]
     assert "one of (python, dsl)" in py_dsl
     assert "For dsl, define def solve():" in py_dsl
+    assert "no imports, lists, tuples, dicts, or strings" in py_dsl
+    assert "fibmod(n, m)" in py_dsl
+    assert "% mod" in py_dsl
 
     with pytest.raises(ValueError, match="Unsupported prompt_mode"):
         EvaluationHarness(
