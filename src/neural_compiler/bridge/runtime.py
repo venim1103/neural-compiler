@@ -32,9 +32,17 @@ def run_wat(code: str, fuel: int) -> tuple[int, str]:
         if not isinstance(solve, wasmtime.Func):
             return 1, "Module must export a function named solve"
         signature = solve.type(store)
-        if signature.params or signature.results != [wasmtime.ValType.i64()]:
-            return 1, "solve must take no arguments and return one i64"
-        return 0, str(solve(store))
+        i64_type = wasmtime.ValType.i64()
+        if (
+            signature.params
+            or not (1 <= len(signature.results) <= 16)
+            or any(res_type != i64_type for res_type in signature.results)
+        ):
+            return 1, "solve must take no arguments and return 1 to 16 i64 values"
+        result = solve(store)
+        if len(signature.results) == 1:
+            return 0, str(result)
+        return 0, " ".join(str(v) for v in result)
     except wasmtime.Trap as exc:
         return (3 if exc.trap_code == wasmtime.TrapCode.OUT_OF_FUEL else 1), str(exc)
     except wasmtime.WasmtimeError as exc:

@@ -466,6 +466,12 @@ def main(argv: list[str] | None = None) -> int:
         help="GRPO reference KL penalty weight for --train-grpo or --train-online-grpo (default: 0.0)",
     )
     parser.add_argument(
+        "--adv-std-floor",
+        type=float,
+        default=None,
+        help="Minimum reward std denominator floor for GRPO group advantage normalization (default: 0.0)",
+    )
+    parser.add_argument(
         "--iterations",
         type=int,
         default=None,
@@ -751,6 +757,7 @@ def main(argv: list[str] | None = None) -> int:
     for flag, value in (
         ("--clip-eps", args.clip_eps),
         ("--kl-beta", args.kl_beta),
+        ("--adv-std-floor", args.adv_std_floor),
     ):
         if value is not None and not grpo_action:
             parser.error(f"{flag} requires --train-grpo or --train-online-grpo")
@@ -1219,6 +1226,9 @@ def main(argv: list[str] | None = None) -> int:
             GRPOConfig(
                 clip_eps=0.2 if args.clip_eps is None else args.clip_eps,
                 kl_beta=0.0 if args.kl_beta is None else args.kl_beta,
+                adv_std_floor=(
+                    0.0 if args.adv_std_floor is None else args.adv_std_floor
+                ),
             )
             if args.train_grpo is not None
             else None
@@ -1327,6 +1337,9 @@ def main(argv: list[str] | None = None) -> int:
         grpo_cfg = GRPOConfig(
             clip_eps=0.2 if args.clip_eps is None else args.clip_eps,
             kl_beta=0.0 if args.kl_beta is None else args.kl_beta,
+            adv_std_floor=(
+                0.0 if args.adv_std_floor is None else args.adv_std_floor
+            ),
         )
         reward_cfg = RewardConfig(
             length_penalty_per_token=(
@@ -1510,7 +1523,9 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(
                         f"Trajectory case_id {rec.case_id} is not present in --eval-tasks"
                     )
-            all_records.sort(key=lambda rec: (task_order[rec.case_id], rec.rollout_index))
+            all_records.sort(
+                key=lambda rec: (task_order[rec.case_id], rec.path, rec.rollout_index)
+            )
         merged_traj = tuple(all_records)
         _write_trajectories_atomic(args.output, merged_traj)
         summary = {

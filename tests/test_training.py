@@ -221,6 +221,166 @@ def test_grpo_group_advantages_clipping_and_kl(hybrid_model):
         grpo_loss(model, batch, GRPOConfig(kl_beta=0.05))
 
 
+def test_grpo_sequence_level_normalization_and_adv_std_floor(
+    hybrid_model, tmp_path: Path, tokenizer, monkeypatch
+):
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.train as train_pkg
+    from neural_compiler.train import OnlineGRPOSummary
+
+    # 1. adv_std_floor damps tiny all-correct length spread without shrinking real 1-vs-0 spread.
+    with pytest.raises(ValueError, match="adv_std_floor"):
+        GRPOConfig(adv_std_floor=-0.1)
+    with pytest.raises(ValueError, match="adv_std_floor"):
+        compute_group_advantages(
+            [
+                _make_record(
+                    case_id="x",
+                    rollout_index=0,
+                    token_ids=(5, 6, 7),
+                    loss_mask=(0, 0, 1),
+                    reward=1.0,
+                )
+            ],
+            adv_std_floor=-0.01,
+        )
+
+    rec_tiny_hi = _make_record(
+        case_id="tiny",
+        rollout_index=0,
+        token_ids=(5, 6, 7),
+        loss_mask=(0, 0, 1),
+        reward=0.955,
+    )
+    rec_tiny_lo = _make_record(
+        case_id="tiny",
+        rollout_index=1,
+        token_ids=(5, 6, 7, 8, 9, 10),
+        loss_mask=(0, 0, 1, 1, 1, 1),
+        reward=0.945,
+    )
+    rec_real_hi = _make_record(
+        case_id="real",
+        rollout_index=0,
+        token_ids=(5, 6, 7),
+        loss_mask=(0, 0, 1),
+        reward=1.0,
+    )
+    rec_real_lo = _make_record(
+        case_id="real",
+        rollout_index=1,
+        token_ids=(5, 6, 8),
+        loss_mask=(0, 0, 1),
+        reward=0.0,
+    )
+    unfloored = compute_group_advantages([rec_tiny_hi, rec_tiny_lo], adv_std_floor=0.0)
+    floored = compute_group_advantages(
+        [rec_tiny_hi, rec_tiny_lo, rec_real_hi, rec_real_lo], adv_std_floor=0.1
+    )
+    assert unfloored[0] > 0.99 and unfloored[1] < -0.99
+    assert math.isclose(floored[0], 0.05, abs_tol=1e-4)
+    assert math.isclose(floored[1], -0.05, abs_tol=1e-4)
+    assert floored[2] > 0.99 and floored[3] < -0.99
+
+    # 2. Per-sequence normalization eliminates unequal-length loss bias at ratio=1.0, kl_beta=0.0
+    # and preserves exact gradient parity between grpo_loss and grpo_backward.
+    model = copy.deepcopy(hybrid_model).train()
+    ref_model = copy.deepcopy(hybrid_model).eval()
+
+    def with_exact_old_lps(rec: TrajectoryRecord) -> TrajectoryRecord:
+        with torch.no_grad():
+            ids = torch.tensor([rec.token_ids], dtype=torch.long)
+            lps = torch.log_softmax(
+                model(input_ids=ids[:, :-1], use_cache=False).logits[0].float(),
+                dim=-1,
+            )
+            gathered = lps.gather(-1, ids[0, 1:].unsqueeze(-1)).squeeze(-1).tolist()
+        token_lps = tuple(
+            gathered[i - 1] if i > 0 and rec.loss_mask[i] == 1 else None
+            for i in range(len(rec.token_ids))
+        )
+        return _make_record(
+            case_id=rec.case_id,
+            rollout_index=rec.rollout_index,
+            token_ids=rec.token_ids,
+            loss_mask=rec.loss_mask,
+            reward=rec.reward,
+            token_logprobs=token_lps,
+        )
+
+    unequal_batch = [
+        with_exact_old_lps(rec_tiny_hi),  # 1 active token, adv > 0
+        with_exact_old_lps(rec_tiny_lo),  # 4 active tokens, adv < 0
+    ]
+    out_unbiased = grpo_loss(
+        model, unequal_batch, GRPOConfig(clip_eps=0.2, kl_beta=0.0, adv_std_floor=0.1)
+    )
+    assert out_unbiased.active_tokens == 5
+    # Under sequence-level averaging: (-adv - (-adv)) / 2 == 0.0 (not +0.6 * |adv|).
+    assert math.isclose(float(out_unbiased.loss.item()), 0.0, abs_tol=1e-5)
+
+    # Perturb weights so ratio != 1 and KL > 0, then verify grpo_loss vs grpo_backward parity.
+    inject_lora(model, LoRAConfig(rank=4, alpha=8.0))
+    with torch.no_grad():
+        for p in lora_parameters(model):
+            p.add_(0.05)
+    gcfg = GRPOConfig(clip_eps=0.2, kl_beta=0.05, adv_std_floor=0.1)
+
+    model.zero_grad()
+    out_loss = grpo_loss(model, unequal_batch, gcfg, ref_model=ref_model)
+    out_loss.loss.backward()
+    grads_loss = [p.grad.detach().clone() for p in lora_parameters(model)]
+
+    model.zero_grad()
+    out_bwd = grpo_backward(model, unequal_batch, gcfg, ref_model=ref_model)
+    grads_bwd = [p.grad.detach().clone() for p in lora_parameters(model)]
+
+    assert math.isclose(float(out_loss.loss.item()), float(out_bwd.loss.item()), rel_tol=1e-5, abs_tol=1e-6)
+    for g1, g2 in zip(grads_loss, grads_bwd):
+        assert torch.allclose(g1, g2, atol=1e-5, rtol=1e-4)
+
+    # 3. CLI --adv-std-floor validation and forwarding on --train-online-grpo.
+    tasks_file = tmp_path / "tasks.json"
+    export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=0)
+    seen_floors: list[float] = []
+
+    def spy_online_grpo(tasks, tok, mdl, config, **kwargs):
+        seen_floors.append(config.grpo.adv_std_floor)
+        return OnlineGRPOSummary(
+            iterations=1,
+            total_rollouts=0,
+            total_steps=0,
+            total_active_tokens=0,
+            trainable_params=1,
+            total_params=2,
+            initial_mean_reward=0.0,
+            final_mean_reward=0.0,
+            lora_modules=(),
+            history=(),
+            output_path=str(tmp_path / "out.safetensors"),
+            rollout_log_path=None,
+        )
+
+    monkeypatch.setattr(
+        eval_pkg, "load_local_causal_lm", lambda ref, **kw: (tokenizer, hybrid_model)
+    )
+    monkeypatch.setattr(train_pkg, "run_online_grpo", spy_online_grpo)
+    rc = main(
+        [
+            "--train-online-grpo",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--adv-std-floor",
+            "0.1",
+            "--output",
+            str(tmp_path / "out.safetensors"),
+        ]
+    )
+    assert rc == 0
+    assert seen_floors == [0.1]
+
+
 def test_lora_inject_train_save_reload_and_merge_parity(hybrid_model, tmp_path: Path):
     base_eval = copy.deepcopy(hybrid_model).eval()
     model = copy.deepcopy(hybrid_model).eval()

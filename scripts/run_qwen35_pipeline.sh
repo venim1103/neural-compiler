@@ -45,6 +45,7 @@ NUM_ROLLOUTS=4
 TEMPERATURE="0.7"
 TOP_P="0.95"
 
+SFT_LANGUAGES="python"
 SFT_EPOCHS=2
 SFT_BATCH_SIZE=4
 SFT_GRAD_ACCUM=4
@@ -60,6 +61,7 @@ LENGTH_PENALTY="0.0"
 EXEC_PENALTY="0.0"
 KL_BETA="0.02"
 CLIP_EPS="0.2"
+GRPO_ADV_STD_FLOOR="0.0"
 
 LORA_RANK=16
 LORA_ALPHA="32.0"
@@ -74,6 +76,7 @@ RESUME=0
 STAGES="all"
 
 ALL_STAGES=(preflight cohorts baseline collect sft grpo eval dsl_eval summary)
+VALID_STAGES=("${ALL_STAGES[@]}" sft_eval)
 
 usage() {
     cat <<'EOF'
@@ -92,6 +95,7 @@ Core options:
   --setup-colab                 Opt-in: install bwrap/tcc/wabt/libseccomp2/wasmtime + editable pkg
   --stages LIST                 'all' or comma list of:
                                 preflight,cohorts,baseline,collect,sft,grpo,eval,dsl_eval,summary
+                                (plus optional opt-in stage: sft_eval)
   --resume                      Skip stages whose primary output file already exists
   --dry-run                     Print commands without executing them
   -h, --help                    Show this help message and exit
@@ -117,6 +121,7 @@ Training options:
   --num-rollouts N              Rollouts per task for collect & online GRPO (default: 4)
   --temperature FLOAT           Sampling temperature (default: 0.7)
   --top-p FLOAT                 Nucleus top-p (default: 0.95)
+  --sft-languages LIST          Comma-separated languages for Stage 3 SFT collect (default: python)
   --sft-epochs N                SFT epochs (default: 2)
   --sft-batch-size N            SFT microbatch size (default: 4)
   --sft-grad-accum N            SFT gradient accumulation steps (default: 4)
@@ -131,6 +136,7 @@ Training options:
   --exec-penalty FLOAT          Per-second tool execution reward penalty for collect/GRPO (default: 0.0)
   --kl-beta FLOAT               GRPO reference KL weight (default: 0.02)
   --clip-eps FLOAT              GRPO clip epsilon (default: 0.2)
+  --grpo-adv-std-floor FLOAT    Minimum std denominator floor for GRPO advantages (default: 0.0)
   --lora-rank N                 LoRA rank (default: 16)
   --lora-alpha FLOAT            LoRA alpha (default: 32.0)
   --init-lora FILE              Optional starting LoRA adapter for grpo/eval/dsl_eval
@@ -170,6 +176,7 @@ while [[ $# -gt 0 ]]; do
         --num-rollouts) require_value "$1" "$#"; NUM_ROLLOUTS="$2"; shift 2 ;;
         --temperature) require_value "$1" "$#"; TEMPERATURE="$2"; shift 2 ;;
         --top-p) require_value "$1" "$#"; TOP_P="$2"; shift 2 ;;
+        --sft-languages) require_value "$1" "$#"; SFT_LANGUAGES="$2"; shift 2 ;;
         --sft-epochs) require_value "$1" "$#"; SFT_EPOCHS="$2"; shift 2 ;;
         --sft-batch-size) require_value "$1" "$#"; SFT_BATCH_SIZE="$2"; shift 2 ;;
         --sft-grad-accum) require_value "$1" "$#"; SFT_GRAD_ACCUM="$2"; shift 2 ;;
@@ -184,6 +191,7 @@ while [[ $# -gt 0 ]]; do
         --exec-penalty) require_value "$1" "$#"; EXEC_PENALTY="$2"; shift 2 ;;
         --kl-beta) require_value "$1" "$#"; KL_BETA="$2"; shift 2 ;;
         --clip-eps) require_value "$1" "$#"; CLIP_EPS="$2"; shift 2 ;;
+        --grpo-adv-std-floor) require_value "$1" "$#"; GRPO_ADV_STD_FLOOR="$2"; shift 2 ;;
         --lora-rank) require_value "$1" "$#"; LORA_RANK="$2"; shift 2 ;;
         --lora-alpha) require_value "$1" "$#"; LORA_ALPHA="$2"; shift 2 ;;
         --init-lora) require_value "$1" "$#"; INIT_LORA="$2"; shift 2 ;;
@@ -228,6 +236,21 @@ if [[ "$PROMPT_MODE" != "neutral" && "$PROMPT_MODE" != "compiler" ]]; then
     exit 2
 fi
 
+if [[ -z "$SFT_LANGUAGES" || "$SFT_LANGUAGES" == ,* || "$SFT_LANGUAGES" == *, || "$SFT_LANGUAGES" == *,,* ]]; then
+    printf 'Error: invalid --sft-languages %s (must be comma-separated list from: python,c,asm,wat,hex,dsl)\n' "$SFT_LANGUAGES" >&2
+    exit 2
+fi
+IFS=',' read -r -a SFT_LANG_LIST <<< "$SFT_LANGUAGES"
+for lang in "${SFT_LANG_LIST[@]}"; do
+    case "$lang" in
+        python|c|asm|wat|hex|dsl) ;;
+        *)
+            printf 'Error: unsupported language %s in --sft-languages (valid: python,c,asm,wat,hex,dsl)\n' "$lang" >&2
+            exit 2
+            ;;
+    esac
+done
+
 if [[ -z "$GRPO_LANGUAGES" || "$GRPO_LANGUAGES" == ,* || "$GRPO_LANGUAGES" == *, || "$GRPO_LANGUAGES" == *,,* ]]; then
     printf 'Error: invalid --grpo-languages %s (must be comma-separated list from: python,c,asm,wat,hex,dsl)\n' "$GRPO_LANGUAGES" >&2
     exit 2
@@ -253,10 +276,15 @@ if [[ ! "$EXEC_PENALTY" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]]
     exit 2
 fi
 
+if [[ ! "$GRPO_ADV_STD_FLOOR" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]]; then
+    printf 'Error: unsupported --grpo-adv-std-floor %s (must be a finite nonnegative number)\n' "$GRPO_ADV_STD_FLOOR" >&2
+    exit 2
+fi
+
 is_valid_stage() {
     local candidate="$1"
     local known
-    for known in "${ALL_STAGES[@]}"; do
+    for known in "${VALID_STAGES[@]}"; do
         if [[ "$known" == "$candidate" ]]; then
             return 0
         fi
@@ -275,7 +303,7 @@ else
     fi
     for stage in "${raw_stages[@]}"; do
         if ! is_valid_stage "$stage"; then
-            printf 'Error: unknown stage %s (valid: %s)\n' "$stage" "${ALL_STAGES[*]}" >&2
+            printf 'Error: unknown stage %s (valid: %s)\n' "$stage" "${VALID_STAGES[*]}" >&2
             exit 2
         fi
         SELECTED_STAGES+=("$stage")
@@ -540,6 +568,9 @@ BASELINE_CHECKPOINT="${RUN_DIR}/baseline_cases.checkpoint.json"
 BASELINE_TRANSCRIPTS="${RUN_DIR}/baseline_transcripts.json"
 SFT_TRAJ="${RUN_DIR}/sft_trajectories.jsonl"
 SFT_LORA="${RUN_DIR}/sft_lora.safetensors"
+SFT_EVAL_CASES="${RUN_DIR}/sft_eval_cases.json"
+SFT_EVAL_CHECKPOINT="${RUN_DIR}/sft_eval_cases.checkpoint.json"
+SFT_EVAL_TRANSCRIPTS="${RUN_DIR}/sft_eval_transcripts.json"
 GRPO_ROLLOUTS="${RUN_DIR}/grpo_rollouts.jsonl"
 GRPO_LORA="${RUN_DIR}/grpo_lora.safetensors"
 GRPO_CASES="${RUN_DIR}/grpo_cases.json"
@@ -698,10 +729,15 @@ if stage_enabled baseline; then
 fi
 
 if stage_enabled collect; then
-    log_section "Stage 3: Collect verified SFT trajectories on dev cohort"
+    log_section "Stage 3: Collect verified SFT trajectories on dev cohort (${SFT_LANGUAGES})"
     if [[ "$RESUME" -eq 1 && -s "$SFT_TRAJ" ]]; then
         printf 'Skipping collect (--resume): %s already exists.\n' "$SFT_TRAJ"
-    else
+    elif [[ ${#SFT_LANG_LIST[@]} -eq 1 ]]; then
+        SFT_SINGLE_LANG="${SFT_LANG_LIST[0]}"
+        SFT_COLLECT_LANG_FLAGS=()
+        if [[ "$SFT_SINGLE_LANG" != "python" ]]; then
+            SFT_COLLECT_LANG_FLAGS+=(--languages "$SFT_SINGLE_LANG" --path current_best)
+        fi
         run_sharded_collect \
             "${LOG_DIR}/collect_sft.json" \
             "$SFT_TRAJ" \
@@ -709,6 +745,7 @@ if stage_enabled collect; then
             "${COMMON_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+            "${SFT_COLLECT_LANG_FLAGS[@]+"${SFT_COLLECT_LANG_FLAGS[@]}"}" \
             --compiler "$C_COMPILER" \
             --length-penalty "$LENGTH_PENALTY" \
             --exec-penalty "$EXEC_PENALTY" \
@@ -718,6 +755,59 @@ if stage_enabled collect; then
             --seed "$TRAIN_SEED" \
             --sft-only \
             --require-tool-call
+    else
+        SFT_LANG_OUTS=()
+        SFT_N_LANGS="${#SFT_LANG_LIST[@]}"
+        SFT_LANG_IDX=0
+        for sft_lang in "${SFT_LANG_LIST[@]}"; do
+            lang_out="${SFT_TRAJ%.jsonl}.${sft_lang}.jsonl"
+            SFT_LANG_OUTS+=("$lang_out")
+            lang_rollouts=$(( NUM_ROLLOUTS / SFT_N_LANGS ))
+            if [[ "$SFT_LANG_IDX" -lt $(( NUM_ROLLOUTS % SFT_N_LANGS )) ]]; then
+                lang_rollouts=$(( lang_rollouts + 1 ))
+            fi
+            if [[ "$lang_rollouts" -lt 1 ]]; then
+                lang_rollouts=1
+            fi
+            lang_seed=$(( TRAIN_SEED + SFT_LANG_IDX * 10000 ))
+            lang_path_flags=()
+            if [[ "$sft_lang" != "python" ]]; then
+                lang_path_flags+=(--path current_best)
+            fi
+            if [[ "$RESUME" -eq 1 && "$DRY_RUN" -eq 0 && -s "$lang_out" ]]; then
+                printf 'Skipping collect (%s, --resume): %s already exists.\n' "$sft_lang" "$lang_out"
+            else
+                if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+                    rm -f "$lang_out"
+                fi
+                run_sharded_collect \
+                    "${LOG_DIR}/collect_sft_${sft_lang}.json" \
+                    "$lang_out" \
+                    --collect-trajectories "$DEV_TASKS" \
+                    "${COMMON_MODEL_FLAGS[@]}" \
+                    "${COMMON_BUDGET_FLAGS[@]}" \
+                    "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+                    --languages "$sft_lang" \
+                    "${lang_path_flags[@]+"${lang_path_flags[@]}"}" \
+                    --compiler "$C_COMPILER" \
+                    --length-penalty "$LENGTH_PENALTY" \
+                    --exec-penalty "$EXEC_PENALTY" \
+                    --num-rollouts "$lang_rollouts" \
+                    --temperature "$TEMPERATURE" \
+                    --top-p "$TOP_P" \
+                    --seed "$lang_seed" \
+                    --sft-only \
+                    --require-tool-call
+            fi
+            SFT_LANG_IDX=$(( SFT_LANG_IDX + 1 ))
+        done
+        run_cli_logged "${LOG_DIR}/collect_sft.json" \
+            --merge-trajectories "${SFT_LANG_OUTS[@]}" \
+            --eval-tasks "$DEV_TASKS" \
+            --output "$SFT_TRAJ"
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+            rm -f "${SFT_LANG_OUTS[@]}"
+        fi
     fi
 fi
 
@@ -762,6 +852,30 @@ if stage_enabled sft; then
     fi
 fi
 
+if stage_enabled sft_eval; then
+    log_section "Stage 4b (opt-in): Held-out evaluation of SFT-only LoRA adapter"
+    if [[ "$RESUME" -eq 1 && -s "$SFT_EVAL_CASES" ]]; then
+        printf 'Skipping sft_eval (--resume): %s already exists.\n' "$SFT_EVAL_CASES"
+    else
+        SFT_EVAL_LORA_PATH="$SFT_LORA"
+        if [[ -n "$INIT_LORA" && ! -s "$SFT_LORA" ]]; then
+            SFT_EVAL_LORA_PATH="$INIT_LORA"
+        fi
+        run_sharded_eval \
+            "${LOG_DIR}/sft_eval_report.json" \
+            "$SFT_EVAL_CASES" \
+            "$SFT_EVAL_CHECKPOINT" \
+            "$SFT_EVAL_TRANSCRIPTS" \
+            --run-eval "$EVAL_TASKS" \
+            "${COMMON_MODEL_FLAGS[@]}" \
+            "${COMMON_BUDGET_FLAGS[@]}" \
+            "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+            --lora "$SFT_EVAL_LORA_PATH" \
+            --current-best-lang "$BASELINE_BEST_LANG" \
+            --compiler "$C_COMPILER"
+    fi
+fi
+
 if stage_enabled grpo; then
     log_section "Stage 5: Iterative online GRPO (zero-copy LoRA KL + gradient checkpointing)"
     if [[ "$RESUME" -eq 1 && -s "$GRPO_LORA" ]]; then
@@ -799,6 +913,7 @@ if stage_enabled grpo; then
             --lr "$GRPO_LR" \
             --clip-eps "$CLIP_EPS" \
             --kl-beta "$KL_BETA" \
+            --adv-std-floor "$GRPO_ADV_STD_FLOOR" \
             --lora-rank "$LORA_RANK" \
             --lora-alpha "$LORA_ALPHA" \
             --seed "$TRAIN_SEED" \
@@ -863,10 +978,15 @@ fi
 
 if stage_enabled summary; then
     log_section "Stage 8: Offline reference-checked report replay"
-    for pair in \
-        "baseline:${BASELINE_CASES}" \
-        "grpo:${GRPO_CASES}" \
-        "dsl_eval:${DSL_EVAL_CASES}"; do
+    SUMMARY_PAIRS=(
+        "baseline:${BASELINE_CASES}"
+        "grpo:${GRPO_CASES}"
+        "dsl_eval:${DSL_EVAL_CASES}"
+    )
+    if [[ -s "$SFT_EVAL_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled sft_eval; }; then
+        SUMMARY_PAIRS=("baseline:${BASELINE_CASES}" "sft_eval:${SFT_EVAL_CASES}" "grpo:${GRPO_CASES}" "dsl_eval:${DSL_EVAL_CASES}")
+    fi
+    for pair in "${SUMMARY_PAIRS[@]}"; do
         label="${pair%%:*}"
         cases_file="${pair#*:}"
         if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$cases_file" ]]; then

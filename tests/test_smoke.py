@@ -758,7 +758,12 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     ):
         assert token in sharded_dry.stdout, f"Missing {token!r} in sharded dry-run"
 
-    for bad_flag in (["--sandbox", "invalid"], ["--num-workers", "0"]):
+    for bad_flag in (
+        ["--sandbox", "invalid"],
+        ["--num-workers", "0"],
+        ["--sft-languages", "rust"],
+        ["--grpo-adv-std-floor", "-0.1"],
+    ):
         bad_run = subprocess.run(
             [bash, str(script), "--dry-run", *bad_flag],
             capture_output=True,
@@ -767,6 +772,39 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
             check=False,
         )
         assert bad_run.returncode == 2
+
+    # 6. Multi-language SFT collect + opt-in sft_eval + adv-std-floor dry-run checks.
+    balanced_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--sft-languages",
+            "python,c",
+            "--num-rollouts",
+            "4",
+            "--grpo-adv-std-floor",
+            "0.1",
+            "--stages",
+            "collect,sft,sft_eval,grpo,summary",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert balanced_dry.returncode == 0, balanced_dry.stderr
+    for token in (
+        "--languages python",
+        "--languages c --path current_best",
+        "--num-rollouts 2",
+        "--merge-trajectories",
+        "sft_eval_cases.json",
+        "sft_eval_cases.checkpoint.json",
+        "--adv-std-floor 0.1",
+        "replay_sft_eval.json",
+    ):
+        assert token in balanced_dry.stdout, f"Missing {token!r} in balanced dry-run"
 
 
 def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
@@ -810,9 +848,18 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "decode_until",
         "Triton/CUDA JIT warmup",
         'DEVICE_MAP = "cuda:0"',
-        "GRPO_LANGUAGES = \"python,c\"",
-        "LENGTH_PENALTY = 0.0005",
-        "EXEC_PENALTY = 0.02",
+        'SFT_LANGUAGES = "python,c"',
+        "SFT_EPOCHS = 1",
+        'SFT_LR = "2e-5"',
+        'GRPO_LR = "5e-6"',
+        'GRPO_LANGUAGES = "python,c"',
+        "KL_BETA = 0.05",
+        "GRPO_ADV_STD_FLOOR = 0.1",
+        "LENGTH_PENALTY = 0.0001",
+        "EXEC_PENALTY = 0.05",
+        "--sft-languages",
+        "--grpo-adv-std-floor",
+        "results_no_weights.zip",
         "scripts/run_qwen35_pipeline.sh",
         "scripts/benchmark_tiers.py",
         "scripts/benchmark_serving.py",

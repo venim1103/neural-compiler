@@ -405,12 +405,15 @@ def _build_system_prompt(
         return (
             "Solve the task by immediately calling the run tool with a short, "
             "top-level dsl script that ends with print(result) for one 64-bit "
-            "integer. Use only scalar 64-bit integer variables and simple loops "
-            "(no def helpers, imports, lists, tuples, dicts, or strings). If "
-            "the task asks for a result modulo M, apply % M at every "
-            "intermediate step to avoid signed 64-bit overflow. Do not do "
-            "arithmetic by hand or write markdown code blocks. After receiving "
-            f"the tool result, immediately respond with Final answer: {task.answer_format}."
+            "integer or print(a, b) for multiple 64-bit integers (e.g., numerator "
+            "and denominator). Use only scalar 64-bit integer variables, simple "
+            "loops, and built-in i64 intrinsics directly without redefining them "
+            "(abs, min, max, gcd, lcm, powmod, modinv, isqrt, comb, fibmod; no "
+            "def helpers, imports, lists, tuples, dicts, or strings). If the task "
+            "asks for a result modulo M, apply % M at every intermediate step to "
+            "avoid signed 64-bit overflow. Do not do arithmetic by hand or write "
+            "markdown code blocks. After receiving the tool result, immediately "
+            f"respond with Final answer: {task.answer_format}."
         )
     lang_hint = (
         allowed_languages[0]
@@ -418,11 +421,13 @@ def _build_system_prompt(
         else f"one of ({', '.join(allowed_languages)})"
     )
     dsl_clause = (
-        " For dsl, write a top-level script ending with print(result) for one "
-        "64-bit integer using only scalar 64-bit integer variables and simple "
-        "loops (no def helpers, imports, lists, tuples, dicts, or strings); if "
-        "the task asks for a result modulo M, apply % M at every intermediate "
-        "step to avoid signed 64-bit overflow."
+        " For dsl, write a top-level script ending with print(result) or "
+        "print(a, b) for 64-bit integers using only scalar 64-bit integer "
+        "variables, simple loops, and built-in i64 intrinsics directly "
+        "(abs, min, max, gcd, lcm, powmod, modinv, isqrt, comb, fibmod; no "
+        "def helpers, imports, lists, tuples, dicts, or strings); if the task "
+        "asks for a result modulo M, apply % M at every intermediate step to "
+        "avoid signed 64-bit overflow."
         if "dsl" in allowed_languages
         else ""
     )

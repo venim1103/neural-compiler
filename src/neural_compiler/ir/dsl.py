@@ -338,11 +338,13 @@ class _FunctionCompiler:
         params: list[str],
         user_funcs: dict[str, int],
         used_helpers: set[str],
+        result_arity: int = 1,
     ) -> None:
         self.name = name
         self.params = list(params)
         self.user_funcs = user_funcs
         self.used_helpers = used_helpers
+        self.result_arity = result_arity
         self.locals_order: list[str] = []
         self.defined_vars: set[str] = set(params)
         self._temp_counter = 0
@@ -620,7 +622,23 @@ class _FunctionCompiler:
         if isinstance(stmt, ast.Return):
             if stmt.value is None:
                 raise DSLCompileError("return must provide an integer value")
-            return [f"{pad}(return {self._emit_expr(stmt.value)})"]
+            if self.result_arity == 1:
+                if isinstance(stmt.value, ast.Tuple):
+                    raise DSLCompileError(
+                        f"Function {self.name!r} expects 1 return value, got {len(stmt.value.elts)}"
+                    )
+                return [f"{pad}(return {self._emit_expr(stmt.value)})"]
+            if not isinstance(stmt.value, ast.Tuple):
+                raise DSLCompileError(
+                    f"Function {self.name!r} expects {self.result_arity} return values, got 1"
+                )
+            if len(stmt.value.elts) != self.result_arity:
+                raise DSLCompileError(
+                    f"Function {self.name!r} expects {self.result_arity} return values, "
+                    f"got {len(stmt.value.elts)}"
+                )
+            exprs = " ".join(self._emit_expr(elt) for elt in stmt.value.elts)
+            return [f"{pad}(return {exprs})"]
         if isinstance(stmt, ast.If):
             test = self._emit_expr(stmt.test)
             lines = [f"{pad}(if (i64.ne {test} (i64.const 0))"]
@@ -725,15 +743,50 @@ class _FunctionCompiler:
         body_lines = self.emit_stmts(body, indent=4)
         export_clause = f' (export "{self.name}")' if export else ""
         param_clause = "".join(f" (param ${p} i64)" for p in self.params)
+        result_types = " ".join(["i64"] * self.result_arity)
+        fallback_zeros = " ".join(["(i64.const 0)"] * self.result_arity)
         local_lines = [f"    (local ${loc} i64)" for loc in self.locals_order]
         return "\n".join(
             [
-                f"  (func ${self.name}{export_clause}{param_clause} (result i64)",
+                f"  (func ${self.name}{export_clause}{param_clause} (result {result_types})",
                 *local_lines,
                 *body_lines,
-                "    (i64.const 0))",
+                f"    {fallback_zeros})",
             ]
         )
+
+
+_MAX_DSL_RESULTS = 16
+
+
+def _infer_result_arity(fn: ast.FunctionDef) -> int:
+    """Infer return arity (1..16 i64 values for `solve`, strictly 1 for helpers)."""
+    arities: set[int] = set()
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Return):
+            if node.value is None:
+                raise DSLCompileError("return must provide an integer value")
+            if isinstance(node.value, ast.Tuple):
+                count = len(node.value.elts)
+                if not (1 <= count <= _MAX_DSL_RESULTS):
+                    raise DSLCompileError(
+                        f"return tuple must contain 1 to {_MAX_DSL_RESULTS} integer values"
+                    )
+                arities.add(count)
+            else:
+                arities.add(1)
+    if not arities:
+        return 1
+    if len(arities) > 1:
+        raise DSLCompileError(
+            f"Function {fn.name!r} has inconsistent return arities: {sorted(arities)}"
+        )
+    arity = next(iter(arities))
+    if arity > 1 and fn.name != "solve":
+        raise DSLCompileError(
+            f"Helper function {fn.name!r} must return a single 64-bit integer"
+        )
+    return arity
 
 
 def _is_solve_entrypoint_stmt(stmt: ast.stmt) -> bool:
@@ -788,7 +841,7 @@ def _extract_functions(tree: ast.Module) -> list[ast.FunctionDef]:
         raise DSLCompileError("DSL program must define solve() or top-level statements")
 
     # Implicit script mode: wrap top-level statements into solve(), treating a trailing
-    # bare expression (or `print(expr)`) as `return expr`.
+    # bare expression (or `print(e1, e2, ...)`) as `return ...`.
     last = top_stmts[-1]
     if isinstance(last, ast.Expr):
         value = last.value
@@ -796,10 +849,21 @@ def _extract_functions(tree: ast.Module) -> list[ast.FunctionDef]:
             isinstance(value, ast.Call)
             and isinstance(value.func, ast.Name)
             and value.func.id == "print"
-            and len(value.args) == 1
-            and not value.keywords
         ):
-            value = value.args[0]
+            if value.keywords:
+                raise DSLCompileError(
+                    "Keyword arguments are not supported in print() in the R1 DSL"
+                )
+            if not (1 <= len(value.args) <= _MAX_DSL_RESULTS):
+                raise DSLCompileError(
+                    f"print() expects 1 to {_MAX_DSL_RESULTS} integer arguments, "
+                    f"got {len(value.args)}"
+                )
+            value = (
+                value.args[0]
+                if len(value.args) == 1
+                else ast.Tuple(elts=list(value.args), ctx=ast.Load())
+            )
         body = [*top_stmts[:-1], ast.Return(value=value)]
     else:
         raise DSLCompileError(
@@ -858,7 +922,14 @@ def compile_dsl_to_wat(code: str) -> str:
     wat_funcs: list[str] = []
     for fn in funcs:
         params = [arg.arg for arg in fn.args.args]
-        compiler = _FunctionCompiler(fn.name, params, user_funcs, used_helpers)
+        result_arity = _infer_result_arity(fn)
+        compiler = _FunctionCompiler(
+            fn.name,
+            params,
+            user_funcs,
+            used_helpers,
+            result_arity=result_arity,
+        )
         wat_funcs.append(compiler.build_wat(fn.body, export=(fn.name == "solve")))
 
     helper_sections = [

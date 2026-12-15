@@ -1842,18 +1842,20 @@ def test_compiler_prompt_mode_guides_tool_paths_and_validates_mode(
     dsl_only = seen_prompts["current_best:dsl"]
     assert "top-level dsl script" in dsl_only
     assert "print(result)" in dsl_only
+    assert "print(a, b)" in dsl_only
     assert "no def helpers, imports, lists, tuples, dicts, or strings" in dsl_only
     assert "If the task asks for a result modulo M, apply % M" in dsl_only
     assert "def solve():" not in dsl_only
-    assert "modinv" not in dsl_only and "powmod" not in dsl_only
+    assert "powmod" in dsl_only and "modinv" in dsl_only and "fibmod" in dsl_only
 
     py_dsl = seen_prompts["current_best:python,dsl"]
     assert "one of (python, dsl)" in py_dsl
     assert "For dsl, write a top-level script" in py_dsl
+    assert "print(a, b)" in py_dsl
     assert "no def helpers, imports, lists, tuples, dicts, or strings" in py_dsl
     assert "if the task asks for a result modulo M, apply % M" in py_dsl
     assert "def solve():" not in py_dsl
-    assert "modinv" not in py_dsl and "powmod" not in py_dsl
+    assert "powmod" in py_dsl and "modinv" in py_dsl and "fibmod" in py_dsl
 
     with pytest.raises(ValueError, match="Unsupported prompt_mode"):
         EvaluationHarness(

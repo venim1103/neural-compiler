@@ -135,6 +135,39 @@ solve()
         assert res.status == "ok", (source, res)
         assert int(res.stdout.strip()) == expected, (source, res)
 
+    # Multi-value 64-bit integer output via top-level print(a, b) and solve() tuple return.
+    multi_cases = [
+        (
+            """
+# Continued fraction [2; 1, 1, 2] -> 13/5
+num = 2
+den = 1
+t = num
+num = 1 * num + den
+den = t
+t = num
+num = 1 * num + den
+den = t
+t = num
+num = 2 * num + den
+den = t
+print(num, den)
+""",
+            "13 5",
+        ),
+        (
+            """
+def solve():
+    return gcd(48, 18), lcm(48, 18)
+""",
+            "6 144",
+        ),
+    ]
+    for source, expected_stdout in multi_cases:
+        res = run_dsl(source, timeout=10)
+        assert res.status == "ok", (source, res)
+        assert res.stdout.strip() == expected_stdout, (source, res)
+
 
 def test_r1_dsl_fuel_exhaustion_and_compile_errors() -> None:
     _require_jail_and_wasmtime()
@@ -157,6 +190,10 @@ def test_r1_dsl_fuel_exhaustion_and_compile_errors() -> None:
         "x = 1\ndef solve():\n    return 42\nprint(solve())\n",
         "print(solve())\ndef solve():\n    return 42\n",
         "def solve():\n    return 42\nprint(solve(), 1)\n",
+        "print()\n",
+        "print(1, 2, sep=',')\n",
+        "def helper():\n    return 1, 2\ndef solve():\n    return 0\n",
+        "def solve():\n    if 1:\n        return 1, 2\n    return 3\n",
     ):
         with pytest.raises(DSLCompileError):
             compile_dsl_to_wat(bad_code)

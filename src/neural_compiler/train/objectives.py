@@ -38,6 +38,7 @@ class GRPOConfig:
     clip_eps: float = 0.2
     kl_beta: float = 0.0
     adv_eps: float = 1e-6
+    adv_std_floor: float = 0.0
 
     def __post_init__(self) -> None:
         if (
@@ -61,6 +62,13 @@ class GRPOConfig:
             or self.adv_eps <= 0.0
         ):
             raise ValueError("adv_eps must be a finite positive number")
+        if (
+            isinstance(self.adv_std_floor, bool)
+            or not isinstance(self.adv_std_floor, (int, float))
+            or not math.isfinite(self.adv_std_floor)
+            or self.adv_std_floor < 0.0
+        ):
+            raise ValueError("adv_std_floor must be a finite nonnegative number")
 
 
 @dataclass(frozen=True)
@@ -240,6 +248,7 @@ def compute_group_advantages(
     records: Sequence[TrajectoryRecord],
     *,
     adv_eps: float = 1e-6,
+    adv_std_floor: float = 0.0,
 ) -> tuple[float, ...]:
     """Compute per-case group-normalized GRPO advantages with zero-variance guard."""
     if not records:
@@ -251,6 +260,13 @@ def compute_group_advantages(
         or adv_eps <= 0.0
     ):
         raise ValueError("adv_eps must be a finite positive number")
+    if (
+        isinstance(adv_std_floor, bool)
+        or not isinstance(adv_std_floor, (int, float))
+        or not math.isfinite(adv_std_floor)
+        or adv_std_floor < 0.0
+    ):
+        raise ValueError("adv_std_floor must be a finite nonnegative number")
 
     groups: dict[str, list[int]] = {}
     for index, record in enumerate(records):
@@ -268,7 +284,7 @@ def compute_group_advantages(
             for idx in indices:
                 advantages[idx] = 0.0
         else:
-            denom = std + adv_eps
+            denom = max(std, adv_std_floor) + adv_eps
             for idx, reward in zip(indices, rewards):
                 advantages[idx] = (reward - mean) / denom
     return tuple(advantages)
@@ -416,10 +432,13 @@ def grpo_loss(
         raise TypeError("config must be a GRPOConfig instance")
     _validate_grpo_reference(config, ref_model, ref_lora_state, use_base_as_ref)
 
-    advantages = compute_group_advantages(records, adv_eps=config.adv_eps)
+    advantages = compute_group_advantages(
+        records, adv_eps=config.adv_eps, adv_std_floor=config.adv_std_floor
+    )
     items, total_active = _prepare_grpo_items(records, advantages)
 
-    total_loss: torch.Tensor | None = None
+    num_sequences = float(len(items))
+    total_seq_loss: torch.Tensor | None = None
     ratio_sum = 0.0
     clipped_count = 0
     kl_sum = 0.0
@@ -436,13 +455,14 @@ def grpo_loss(
             ref_lora_state=ref_lora_state,
             use_base_as_ref=use_base_as_ref,
         )
-        total_loss = record_sum if total_loss is None else total_loss + record_sum
+        seq_mean = record_sum / float(len(active_positions))
+        total_seq_loss = seq_mean if total_seq_loss is None else total_seq_loss + seq_mean
         ratio_sum += r_sum
         clipped_count += clipped
         kl_sum += k_sum
 
-    assert total_loss is not None
-    loss = total_loss / float(total_active)
+    assert total_seq_loss is not None
+    loss = total_seq_loss / num_sequences
     return GRPOLossOutput(
         loss=loss,
         active_tokens=total_active,
@@ -471,11 +491,13 @@ def grpo_backward(
     scale = _validate_loss_scale(loss_scale)
     _validate_grpo_reference(config, ref_model, ref_lora_state, use_base_as_ref)
 
-    advantages = compute_group_advantages(records, adv_eps=config.adv_eps)
+    advantages = compute_group_advantages(
+        records, adv_eps=config.adv_eps, adv_std_floor=config.adv_std_floor
+    )
     items, total_active = _prepare_grpo_items(records, advantages)
 
-    denom = float(total_active) * scale
-    total_loss_val = 0.0
+    num_sequences = float(len(items))
+    total_seq_loss_val = 0.0
     ratio_sum = 0.0
     clipped_count = 0
     kl_sum = 0.0
@@ -492,13 +514,14 @@ def grpo_backward(
             ref_lora_state=ref_lora_state,
             use_base_as_ref=use_base_as_ref,
         )
-        (record_sum / denom).backward()
-        total_loss_val += float(record_sum.detach().item())
+        seq_len = float(len(active_positions))
+        (record_sum / (seq_len * num_sequences * scale)).backward()
+        total_seq_loss_val += float(record_sum.detach().item()) / seq_len
         ratio_sum += r_sum
         clipped_count += clipped
         kl_sum += k_sum
 
-    mean_loss = total_loss_val / float(total_active)
+    mean_loss = total_seq_loss_val / num_sequences
     return GRPOLossOutput(
         loss=torch.tensor(mean_loss, dtype=torch.float32),
         active_tokens=total_active,
