@@ -422,6 +422,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Per-tool jailed execution timeout in seconds (default: 20.0)",
     )
     parser.add_argument(
+        "--sandbox",
+        choices=("bwrap", "container"),
+        default="bwrap",
+        help="Sandbox backend: `bwrap` (strict default) or opt-in `container`",
+    )
+    parser.add_argument(
         "--warmup-cases",
         type=int,
         default=1,
@@ -488,7 +494,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         wall_seconds=args.wall_seconds,
         execution_seconds=args.timeout,
     )
-    policy = BridgePolicy(timeout=args.timeout)
+    policy = BridgePolicy(timeout=args.timeout, sandbox=args.sandbox)
     max_store_bytes = args.max_store_mb * 1024 * 1024
     max_checkpoint_bytes = args.max_checkpoint_mb * 1024 * 1024
 

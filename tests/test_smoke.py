@@ -725,6 +725,97 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert eval_log["tasks"] == 10
     assert eval_log["task_overlap"]["overlapping_families"] == []
 
+    # 5. Multi-worker 2xT4 sharding + explicit container sandbox dry-run & guards.
+    sharded_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--sandbox",
+            "container",
+            "--num-workers",
+            "2",
+            "--worker-stagger-seconds",
+            "20",
+            "--stages",
+            "preflight,baseline,collect,eval,dsl_eval",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert sharded_dry.returncode == 0, sharded_dry.stderr
+    for token in (
+        "--sandbox container",
+        "CUDA_VISIBLE_DEVICES=0",
+        "CUDA_VISIBLE_DEVICES=1",
+        "--shard-index 0 --num-shards 2",
+        "--shard-index 1 --num-shards 2",
+        "--merge-eval-shards",
+        "--merge-transcripts",
+        "--merge-trajectories",
+    ):
+        assert token in sharded_dry.stdout, f"Missing {token!r} in sharded dry-run"
+
+    for bad_flag in (["--sandbox", "invalid"], ["--num-workers", "0"]):
+        bad_run = subprocess.run(
+            [bash, str(script), "--dry-run", *bad_flag],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert bad_run.returncode == 2
+
+
+def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
+    import ast
+
+    nb_path = (
+        Path(__file__).resolve().parents[1]
+        / "notebooks"
+        / "kaggle_qwen35_runner.ipynb"
+    )
+    assert nb_path.is_file()
+    notebook = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert notebook["nbformat"] == 4
+    assert notebook["metadata"].get("accelerator") == "GPU"
+
+    cells = notebook["cells"]
+    assert len(cells) >= 7
+    code_sources: list[str] = []
+    for cell in cells:
+        assert cell["cell_type"] in ("markdown", "code")
+        source = "".join(cell["source"])
+        if cell["cell_type"] == "code":
+            assert cell.get("outputs") == []
+            assert cell.get("execution_count") is None
+            ast.parse(source, filename=f"{nb_path.name}#{cell.get('id', '?')}")
+            code_sources.append(source)
+
+    combined = "\n".join(code_sources)
+    for expected in (
+        "https://github.com/venim1103/neural-compiler.git",
+        "/kaggle/working/neural-compiler-runs",
+        "/tmp/hf_cache",
+        "/tmp/pip_cache",
+        'SANDBOX = "container"',
+        "--sandbox",
+        "--num-workers",
+        "--worker-stagger-seconds",
+        "snapshot_download",
+        'DEVICE_MAP = "cuda:0"',
+        "GRPO_LANGUAGES = \"python,c\"",
+        "LENGTH_PENALTY = 0.0005",
+        "EXEC_PENALTY = 0.02",
+        "scripts/run_qwen35_pipeline.sh",
+        "scripts/benchmark_tiers.py",
+        "scripts/benchmark_serving.py",
+        "--serving-report",
+    ):
+        assert expected in combined, f"Missing expected reference: {expected}"
+
 
 def test_colab_notebook_structure_syntax_and_script_references() -> None:
     import ast

@@ -40,17 +40,29 @@ def _write_case_results_atomic(path: Path, results: object) -> None:
         raise
 
 
-def _load_existing_transcripts(
-    path: Path, keep_keys: set[tuple[str, str]]
-) -> list[dict[str, object]]:
-    """Recover prior transcript records matching resumed `(case_id, path)` keys."""
-    if not keep_keys or not path.is_file():
+def _write_trajectories_atomic(path: Path, records: object) -> None:
+    from neural_compiler.eval import dump_trajectories
+
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as handle:
+            dump_trajectories(records, handle)  # type: ignore[arg-type]
+            handle.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_transcript_entries(path: Path) -> list[dict[str, object]]:
+    """Read schema-v1 transcript records from a .json or .jsonl file."""
+    if not path.is_file():
         return []
-    raw_entries: list[object] = []
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
         return []
+    raw_entries: list[object] = []
     if path.suffix.lower() == ".json":
         try:
             payload = json.loads(text)
@@ -67,11 +79,17 @@ def _load_existing_transcripts(
                 raw_entries.append(json.loads(line))
             except json.JSONDecodeError:
                 continue
+    return [entry for entry in raw_entries if isinstance(entry, dict)]
 
+
+def _load_existing_transcripts(
+    path: Path, keep_keys: set[tuple[str, str]]
+) -> list[dict[str, object]]:
+    """Recover prior transcript records matching resumed `(case_id, path)` keys."""
+    if not keep_keys:
+        return []
     deduped: dict[tuple[str, str], dict[str, object]] = {}
-    for entry in raw_entries:
-        if not isinstance(entry, dict):
-            continue
+    for entry in _read_transcript_entries(path):
         case_id = entry.get("case_id")
         eval_path = entry.get("path")
         if isinstance(case_id, str) and isinstance(eval_path, str):
@@ -79,6 +97,24 @@ def _load_existing_transcripts(
             if key in keep_keys:
                 deduped[key] = entry
     return list(deduped.values())
+
+
+def _write_transcripts_file_atomic(
+    path: Path, entries: list[dict[str, object]]
+) -> None:
+    if path.suffix.lower() == ".json":
+        _write_json_atomic(path, {"schema_version": 1, "transcripts": entries})
+        return
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as handle:
+            for entry in entries:
+                handle.write(json.dumps(entry, sort_keys=True, allow_nan=False) + "\n")
+            handle.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _read_program(path: Path) -> str:
@@ -104,6 +140,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=("gcc", "tcc"),
         default="gcc",
         help="C compiler inside the jail for --run-c (default: gcc)",
+    )
+    parser.add_argument(
+        "--sandbox",
+        choices=("bwrap", "container"),
+        default="bwrap",
+        help="Execution sandbox backend: `bwrap` (strict default, no fallback) or explicit opt-in `container` (rlimit + process-group + optional seccomp for outer-container hosts like Kaggle without CLONE_NEWUSER)",
     )
     parser.add_argument(
         "--wat-fuel",
@@ -303,6 +345,28 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         metavar="FILE",
         help="Optional schema-v1 JSON checkpoint file for --run-eval; atomically saves after each completed case/path, resumes automatically if present, and removes itself once --output is written",
+    )
+    parser.add_argument(
+        "--shard-index",
+        type=int,
+        default=None,
+        metavar="INDEX",
+        help="0-based data-parallel worker shard index for --run-eval or --collect-trajectories (requires --num-shards)",
+    )
+    parser.add_argument(
+        "--num-shards",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Total data-parallel worker shard count for --run-eval or --collect-trajectories (requires --shard-index)",
+    )
+    parser.add_argument(
+        "--merge-transcripts",
+        type=Path,
+        nargs="+",
+        default=None,
+        metavar="FILE",
+        help="Optional shard transcript files (.json or .jsonl) to merge canonically alongside --merge-eval-shards (requires --dump-transcripts)",
     )
     parser.add_argument(
         "--sft-only",
@@ -514,6 +578,20 @@ def main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="Run iterative online GRPO (`rollout -> score -> update`) on a schema-v1 tasks file",
     )
+    action.add_argument(
+        "--merge-eval-shards",
+        type=Path,
+        nargs="+",
+        metavar="FILE",
+        help="Deterministically merge sharded schema-v1 case JSON files into canonical task order and validate references",
+    )
+    action.add_argument(
+        "--merge-trajectories",
+        type=Path,
+        nargs="+",
+        metavar="FILE",
+        help="Deterministically merge sharded schema-v1 trajectory JSONL files into canonical task order",
+    )
     args = parser.parse_args(argv)
     model_action = bool(
         args.run_eval
@@ -522,11 +600,16 @@ def main(argv: list[str] | None = None) -> int:
         or args.train_grpo
         or args.train_online_grpo
     )
+    merge_action = bool(args.merge_eval_shards or args.merge_trajectories)
     train_action = bool(args.train_sft or args.train_grpo or args.train_online_grpo)
     rollout_action = bool(args.collect_trajectories or args.train_online_grpo)
     grpo_action = bool(args.train_grpo or args.train_online_grpo)
-    if args.eval_tasks is not None and not (args.eval_report or args.serving_report):
-        parser.error("--eval-tasks requires --eval-report or --serving-report")
+    if args.eval_tasks is not None and not (
+        args.eval_report or args.serving_report or merge_action
+    ):
+        parser.error(
+            "--eval-tasks requires --eval-report, --serving-report, --merge-eval-shards, or --merge-trajectories"
+        )
     if args.check_serving_logits and args.serving_report is None:
         parser.error("--check-serving-logits requires --serving-report")
     if args.eval_development_tasks is not None and args.eval_tasks is None:
@@ -544,9 +627,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--seed requires --export-tasks, --collect-trajectories, --train-sft, --train-grpo, or --train-online-grpo"
         )
+    if args.output is not None and not (model_action or merge_action):
+        parser.error(
+            "--output requires --run-eval, --collect-trajectories, --train-sft, --train-grpo, --train-online-grpo, --merge-eval-shards, or --merge-trajectories"
+        )
     for flag, value in (
         ("--model", args.model),
-        ("--output", args.output),
         ("--dtype", args.dtype),
         ("--device-map", args.device_map),
         ("--lora", args.lora),
@@ -572,8 +658,40 @@ def main(argv: list[str] | None = None) -> int:
             )
     if args.current_best_lang is not None and args.run_eval is None:
         parser.error("--current-best-lang requires --run-eval")
-    if args.dump_transcripts is not None and args.run_eval is None:
-        parser.error("--dump-transcripts requires --run-eval")
+    if args.dump_transcripts is not None and not (
+        args.run_eval or args.merge_eval_shards
+    ):
+        parser.error("--dump-transcripts requires --run-eval or --merge-eval-shards")
+    if args.merge_transcripts is not None:
+        if args.merge_eval_shards is None:
+            parser.error("--merge-transcripts requires --merge-eval-shards")
+        if args.dump_transcripts is None:
+            parser.error("--merge-transcripts requires --dump-transcripts")
+    if args.merge_eval_shards is not None:
+        if args.eval_tasks is None:
+            parser.error("--merge-eval-shards requires --eval-tasks")
+        if args.output is None:
+            parser.error("--merge-eval-shards requires --output")
+        if args.dump_transcripts is not None and args.merge_transcripts is None:
+            parser.error(
+                "--dump-transcripts with --merge-eval-shards requires --merge-transcripts"
+            )
+    if args.merge_trajectories is not None and args.output is None:
+        parser.error("--merge-trajectories requires --output")
+    if (args.shard_index is None) != (args.num_shards is None):
+        parser.error("--shard-index and --num-shards must be provided together")
+    if args.shard_index is not None:
+        if args.run_eval is None and args.collect_trajectories is None:
+            parser.error(
+                "--shard-index and --num-shards require --run-eval or --collect-trajectories"
+            )
+        assert args.num_shards is not None
+        if args.num_shards <= 0:
+            parser.error("--num-shards must be a positive integer")
+        if args.shard_index < 0 or args.shard_index >= args.num_shards:
+            parser.error(
+                f"--shard-index must be in [0, {args.num_shards - 1}], got {args.shard_index}"
+            )
     if args.reuse_no_tool_cases is not None and args.run_eval is None:
         parser.error("--reuse-no-tool-cases requires --run-eval")
     if args.checkpoint is not None and args.run_eval is None:
@@ -721,7 +839,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.wall_seconds is not None:
             budget_kwargs["wall_seconds"] = args.wall_seconds
         budgets = Budgets(**budget_kwargs)  # type: ignore[arg-type]
-        policy = BridgePolicy(timeout=args.timeout, c_compiler=args.compiler)
+        policy = BridgePolicy(
+            timeout=args.timeout,
+            c_compiler=args.compiler,
+            sandbox=args.sandbox,
+        )
         for dest, label in (
             (args.output, "--output"),
             (args.dump_transcripts, "--dump-transcripts"),
@@ -765,7 +887,19 @@ def main(argv: list[str] | None = None) -> int:
                     "--checkpoint must be a distinct file path from --reuse-no-tool-cases"
                 )
         with args.run_eval.open(encoding="utf-8") as source:
-            tasks = load_tasks(source)
+            all_tasks = load_tasks(source)
+        if args.num_shards is not None:
+            if args.num_shards > len(all_tasks):
+                raise ValueError(
+                    f"--num-shards ({args.num_shards}) exceeds task count ({len(all_tasks)})"
+                )
+            tasks = tuple(
+                task
+                for idx, task in enumerate(all_tasks)
+                if idx % args.num_shards == args.shard_index
+            )
+        else:
+            tasks = all_tasks
         reused_no_tool_cases = None
         reused_no_tool_index = None
         if args.reuse_no_tool_cases is not None:
@@ -924,7 +1058,6 @@ def main(argv: list[str] | None = None) -> int:
             Budgets,
             RewardConfig,
             collect_trajectories,
-            dump_trajectories,
             filter_sft_trajectories,
             load_local_causal_lm,
             load_tasks,
@@ -939,12 +1072,22 @@ def main(argv: list[str] | None = None) -> int:
         if args.wall_seconds is not None:
             budget_kwargs["wall_seconds"] = args.wall_seconds
         budgets = Budgets(**budget_kwargs)  # type: ignore[arg-type]
-        policy = BridgePolicy(timeout=args.timeout, c_compiler=args.compiler)
+        policy = BridgePolicy(
+            timeout=args.timeout,
+            c_compiler=args.compiler,
+            sandbox=args.sandbox,
+        )
+        effective_seed = (
+            None
+            if args.seed is None
+            else args.seed
+            + (0 if args.shard_index is None else args.shard_index * 1_000_000)
+        )
         sampling = SamplingConfig(
             temperature=0.0 if args.temperature is None else args.temperature,
             top_p=1.0 if args.top_p is None else args.top_p,
             top_k=args.top_k,
-            seed=args.seed,
+            seed=effective_seed,
         )
         reward_cfg = RewardConfig(
             length_penalty_per_token=(
@@ -972,7 +1115,19 @@ def main(argv: list[str] | None = None) -> int:
                 f"Output directory does not exist: {args.output.parent}"
             )
         with args.collect_trajectories.open(encoding="utf-8") as source:
-            tasks = load_tasks(source)
+            all_tasks = load_tasks(source)
+        if args.num_shards is not None:
+            if args.num_shards > len(all_tasks):
+                raise ValueError(
+                    f"--num-shards ({args.num_shards}) exceeds task count ({len(all_tasks)})"
+                )
+            tasks = tuple(
+                task
+                for idx, task in enumerate(all_tasks)
+                if idx % args.num_shards == args.shard_index
+            )
+        else:
+            tasks = all_tasks
         tokenizer, model = load_local_causal_lm(
             args.model,
             device_map=args.device_map,
@@ -1009,8 +1164,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.sft_only
             else records
         )
-        with args.output.open("w", encoding="utf-8") as destination:
-            dump_trajectories(saved, destination)
+        _write_trajectories_atomic(args.output, saved)
         summary = {
             "output": str(args.output),
             "tasks": len(tasks),
@@ -1138,7 +1292,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.wall_seconds is not None:
             budget_kwargs["wall_seconds"] = args.wall_seconds
         budgets = Budgets(**budget_kwargs)  # type: ignore[arg-type]
-        policy = BridgePolicy(timeout=args.timeout, c_compiler=args.compiler)
+        policy = BridgePolicy(
+            timeout=args.timeout,
+            c_compiler=args.compiler,
+            sandbox=args.sandbox,
+        )
         seed = 0 if args.seed is None else args.seed
         sampling = SamplingConfig(
             temperature=0.7 if args.temperature is None else args.temperature,
@@ -1228,6 +1386,151 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(asdict(online_summary), allow_nan=False))
         return 0
+    if args.merge_eval_shards is not None:
+        from neural_compiler.eval import (
+            CaseResult,
+            load_case_results,
+            load_tasks,
+            matched_report,
+            validate_references,
+        )
+
+        for dest, label in (
+            (args.output, "--output"),
+            (args.dump_transcripts, "--dump-transcripts"),
+        ):
+            if dest is None:
+                continue
+            if dest.exists() and dest.is_dir():
+                raise ValueError(
+                    f"{label} must be a file path, not a directory: {dest}"
+                )
+            if not dest.parent.is_dir():
+                raise FileNotFoundError(
+                    f"Output directory does not exist: {dest.parent}"
+                )
+        if (
+            args.dump_transcripts is not None
+            and args.dump_transcripts.resolve() == args.output.resolve()
+        ):
+            raise ValueError(
+                "--dump-transcripts must be a distinct file path from --output"
+            )
+        with args.eval_tasks.open(encoding="utf-8") as source:
+            tasks = load_tasks(source)
+        by_key: dict[tuple[str, str], CaseResult] = {}
+        for shard_path in args.merge_eval_shards:
+            if not shard_path.is_file():
+                raise FileNotFoundError(f"Eval shard file not found: {shard_path}")
+            with shard_path.open(encoding="utf-8") as shard_source:
+                shard_cases = load_case_results(shard_source)
+            for case in shard_cases:
+                key = (case.case_id, case.path)
+                if key in by_key:
+                    raise ValueError(
+                        f"Duplicate case result {case.case_id}/{case.path} across shards"
+                    )
+                by_key[key] = case
+        paths_order = ("no_tool", "python_tool", "current_best")
+        ordered_cases: list[CaseResult] = []
+        for task in tasks:
+            for eval_path in paths_order:
+                key = (task.case_id, eval_path)
+                if key not in by_key:
+                    raise ValueError(
+                        f"Missing case result for {task.case_id}/{eval_path} across shards"
+                    )
+                ordered_cases.append(by_key.pop(key))
+        if by_key:
+            extra_id, extra_path = next(iter(by_key))
+            raise ValueError(
+                f"Unexpected case result {extra_id}/{extra_path} not present in --eval-tasks"
+            )
+        merged_results = tuple(ordered_cases)
+        validation = validate_references(tasks, merged_results)
+        _write_case_results_atomic(args.output, merged_results)
+        if args.merge_transcripts is not None and args.dump_transcripts is not None:
+            task_order = {task.case_id: idx for idx, task in enumerate(tasks)}
+            path_order = {name: idx for idx, name in enumerate(paths_order)}
+            merged_transcripts: dict[tuple[str, str], dict[str, object]] = {}
+            for t_path in args.merge_transcripts:
+                if not t_path.is_file():
+                    raise FileNotFoundError(
+                        f"Transcript shard file not found: {t_path}"
+                    )
+                for entry in _read_transcript_entries(t_path):
+                    cid = entry.get("case_id")
+                    epath = entry.get("path")
+                    if isinstance(cid, str) and isinstance(epath, str):
+                        merged_transcripts[(cid, epath)] = entry
+            ordered_transcripts = [
+                merged_transcripts[key]
+                for key in sorted(
+                    merged_transcripts,
+                    key=lambda item: (
+                        task_order.get(item[0], len(task_order)),
+                        path_order.get(item[1], len(path_order)),
+                        item[0],
+                        item[1],
+                    ),
+                )
+            ]
+            _write_transcripts_file_atomic(args.dump_transcripts, ordered_transcripts)
+        report = matched_report(merged_results)
+        report["reference_validation"] = validation
+        print(json.dumps(report, allow_nan=False))
+        return 0
+    if args.merge_trajectories is not None:
+        from neural_compiler.eval import load_tasks, load_trajectories
+
+        if args.output.exists() and args.output.is_dir():
+            raise ValueError(
+                f"--output must be a file path, not a directory: {args.output}"
+            )
+        if not args.output.parent.is_dir():
+            raise FileNotFoundError(
+                f"Output directory does not exist: {args.output.parent}"
+            )
+        all_records = []
+        for shard_path in args.merge_trajectories:
+            if not shard_path.is_file():
+                raise FileNotFoundError(
+                    f"Trajectory shard file not found: {shard_path}"
+                )
+            with shard_path.open(encoding="utf-8") as shard_source:
+                all_records.extend(load_trajectories(shard_source))
+        task_count: int | None = None
+        if args.eval_tasks is not None:
+            with args.eval_tasks.open(encoding="utf-8") as source:
+                tasks = load_tasks(source)
+            task_count = len(tasks)
+            task_order = {task.case_id: idx for idx, task in enumerate(tasks)}
+            for rec in all_records:
+                if rec.case_id not in task_order:
+                    raise ValueError(
+                        f"Trajectory case_id {rec.case_id} is not present in --eval-tasks"
+                    )
+            all_records.sort(key=lambda rec: (task_order[rec.case_id], rec.rollout_index))
+        merged_traj = tuple(all_records)
+        _write_trajectories_atomic(args.output, merged_traj)
+        summary = {
+            "output": str(args.output),
+            "shards": len(args.merge_trajectories),
+            "tasks": (
+                task_count
+                if task_count is not None
+                else len({rec.case_id for rec in merged_traj})
+            ),
+            "saved": len(merged_traj),
+            "correct": sum(1 for rec in merged_traj if rec.outcome == "correct"),
+            "mean_reward": (
+                sum(rec.reward for rec in merged_traj) / len(merged_traj)
+                if merged_traj
+                else 0.0
+            ),
+        }
+        print(json.dumps(summary, allow_nan=False))
+        return 0
     if args.eval_report or args.serving_report:
         from neural_compiler.eval import (
             ServingCaseResult,
@@ -1296,9 +1599,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             print(wat, end="")
             return 0
+        sandbox_kw = {"sandbox": args.sandbox} if args.sandbox != "bwrap" else {}
         result = run_dsl(
             code,
             timeout=args.timeout,
+            **sandbox_kw,
             **({"fuel": args.wat_fuel} if args.wat_fuel is not None else {}),
         )
         print(json.dumps(asdict(result)))
@@ -1306,26 +1611,38 @@ def main(argv: list[str] | None = None) -> int:
     if args.run_python or args.run_c or args.run_asm or args.run_wat or args.run_hex:
         from neural_compiler.bridge import run_asm, run_c, run_hex, run_python, run_wat
 
+        sandbox_kw = {"sandbox": args.sandbox} if args.sandbox != "bwrap" else {}
         if args.run_python:
-            result = run_python(_read_program(args.run_python), timeout=args.timeout)
+            result = run_python(
+                _read_program(args.run_python),
+                timeout=args.timeout,
+                **sandbox_kw,
+            )
         elif args.run_c:
             result = run_c(
                 _read_program(args.run_c),
                 timeout=args.timeout,
                 compiler=args.compiler,
+                **sandbox_kw,
             )
         elif args.run_asm:
-            result = run_asm(_read_program(args.run_asm), timeout=args.timeout)
+            result = run_asm(
+                _read_program(args.run_asm),
+                timeout=args.timeout,
+                **sandbox_kw,
+            )
         elif args.run_wat:
             result = run_wat(
                 _read_program(args.run_wat),
                 timeout=args.timeout,
+                **sandbox_kw,
                 **({"fuel": args.wat_fuel} if args.wat_fuel is not None else {}),
             )
         else:
             result = run_hex(
                 _read_program(args.run_hex),
                 timeout=args.timeout,
+                **sandbox_kw,
                 **(
                     {"max_insns": args.hex_max_insns}
                     if args.hex_max_insns is not None

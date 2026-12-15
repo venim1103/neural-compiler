@@ -402,17 +402,19 @@ def generate_benchmark_instances(
     return tuple(instances)
 
 
-def _execute_tier(tier: str, prog: FamilyPrograms, timeout: float) -> ExecutionResult:
+def _execute_tier(
+    tier: str, prog: FamilyPrograms, timeout: float, sandbox: str = "bwrap"
+) -> ExecutionResult:
     if tier == "python":
-        return run_python(prog.python, timeout=timeout)
+        return run_python(prog.python, timeout=timeout, sandbox=sandbox)  # type: ignore[arg-type]
     if tier == "c_tcc":
-        return run_c(prog.c, timeout=timeout, compiler="tcc")
+        return run_c(prog.c, timeout=timeout, compiler="tcc", sandbox=sandbox)  # type: ignore[arg-type]
     if tier == "c_gcc":
-        return run_c(prog.c, timeout=timeout, compiler="gcc")
+        return run_c(prog.c, timeout=timeout, compiler="gcc", sandbox=sandbox)  # type: ignore[arg-type]
     if tier == "wat":
-        return run_wat(prog.wat, timeout=timeout)
+        return run_wat(prog.wat, timeout=timeout, sandbox=sandbox)  # type: ignore[arg-type]
     if tier == "dsl":
-        return run_dsl(prog.dsl, timeout=timeout)
+        return run_dsl(prog.dsl, timeout=timeout, sandbox=sandbox)  # type: ignore[arg-type]
     raise ValueError(f"Unknown tier: {tier!r}")
 
 
@@ -446,6 +448,7 @@ def run_benchmark(
     tokens_only: bool = False,
     tokenizer_ref: str | None = None,
     allow_download: bool = False,
+    sandbox: str = "bwrap",
 ) -> dict[str, object]:
     """Run deterministic token and jailed-execution benchmarks across tiers."""
     if type(reps) is not int or reps <= 0:
@@ -499,14 +502,14 @@ def run_benchmark(
                 continue
 
             for _ in range(warmup):
-                _execute_tier(tier, prog, timeout)
+                _execute_tier(tier, prog, timeout, sandbox=sandbox)
 
             timings: list[float] = []
             verified = True
             last_status = "ok"
             for _ in range(reps):
                 t0 = time.perf_counter()
-                res = _execute_tier(tier, prog, timeout)
+                res = _execute_tier(tier, prog, timeout, sandbox=sandbox)
                 elapsed_ms = (time.perf_counter() - t0) * 1e3
                 timings.append(elapsed_ms)
                 last_status = res.status
@@ -743,6 +746,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Per-execution wall timeout in seconds (default: 20.0)",
     )
     parser.add_argument(
+        "--sandbox",
+        choices=("bwrap", "container"),
+        default="bwrap",
+        help="Sandbox backend: `bwrap` (strict default) or opt-in `container`",
+    )
+    parser.add_argument(
         "--tokens-only",
         action="store_true",
         help="Measure token counts and DSL->WAT compilation without executing jailed runs",
@@ -798,6 +807,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tokens_only=args.tokens_only,
         tokenizer_ref=args.tokenizer,
         allow_download=args.allow_download,
+        sandbox=args.sandbox,
     )
 
     if args.output is not None:

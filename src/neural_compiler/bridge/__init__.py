@@ -1,6 +1,6 @@
 """Supervised host execution, native jail compilation, and hybrid-cache sessions."""
 
-from .execution import ExecutionResult, run_jailed, run_python
+from .execution import ExecutionResult, SandboxMode, run_jailed, run_python
 from .imports import (
     CANDIDATE_MATH_MODULES,
     ImportInventory,
@@ -59,6 +59,7 @@ __all__ = [
     "QwenToolProtocol",
     "RUN_TOOL",
     "SamplingConfig",
+    "SandboxMode",
     "SeccompError",
     "SeccompPolicy",
     "SessionCheckpoint",

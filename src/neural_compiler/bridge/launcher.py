@@ -23,9 +23,12 @@ _LAUNCHER_C_SOURCE = r"""
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -69,18 +72,80 @@ static void report_cgroup_error(int status_fd, int err) {
     }
 }
 
-static int run_jail(int argc, char **argv) {
-    if (argc < 5) {
+static void report_jail_exec_error(int status_fd, const char *target, int err) {
+    char buf[4096];
+    int n = snprintf(buf, sizeof(buf), "Jail exec failed: '%s': %s",
+                     target, strerror(err));
+    if (n > 0) {
+        size_t len = (size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n;
+        ssize_t written = write(status_fd, buf, len);
+        (void)written;
+    }
+}
+
+static int run_jail_impl(int argc, char **argv, int has_seccomp) {
+    int min_argc = has_seccomp ? 6 : 5;
+    if (argc < min_argc) {
+        return 125;
+    }
+    int filter_fd = -1;
+    int mem_arg = has_seccomp ? 3 : 2;
+    int cpu_arg = has_seccomp ? 4 : 3;
+    int cmd_arg = has_seccomp ? 5 : 4;
+    if (has_seccomp && parse_fd(argv[2], &filter_fd) != 0) {
         return 125;
     }
     unsigned long long mem_bytes = 0;
     unsigned long long cpu_secs = 0;
-    if (parse_u64(argv[2], &mem_bytes) != 0 || parse_u64(argv[3], &cpu_secs) != 0) {
+    if (parse_u64(argv[mem_arg], &mem_bytes) != 0 ||
+        parse_u64(argv[cpu_arg], &cpu_secs) != 0) {
         return 125;
     }
     if (cpu_secs > ULLONG_MAX - 1ULL) {
         return 125;
     }
+
+    struct sock_filter insns[BPF_MAXINSNS];
+    size_t total_bytes = 0;
+    if (has_seccomp) {
+        if (lseek(filter_fd, 0, SEEK_SET) == (off_t)-1 && errno != ESPIPE) {
+            close(filter_fd);
+            return 125;
+        }
+        size_t max_bytes = sizeof(insns);
+        for (;;) {
+            if (total_bytes == max_bytes) {
+                char extra = 0;
+                ssize_t extra_n = read(filter_fd, &extra, 1);
+                if (extra_n > 0) {
+                    close(filter_fd);
+                    return 125;
+                }
+                if (extra_n < 0 && errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            ssize_t n = read(filter_fd, ((char *)insns) + total_bytes,
+                             max_bytes - total_bytes);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                close(filter_fd);
+                return 125;
+            }
+            if (n == 0) {
+                break;
+            }
+            total_bytes += (size_t)n;
+        }
+        close(filter_fd);
+        if (total_bytes == 0 || (total_bytes % sizeof(struct sock_filter)) != 0) {
+            return 125;
+        }
+    }
+
     if (apply_limit(RLIMIT_AS, (rlim_t)mem_bytes, (rlim_t)mem_bytes) != 0 ||
         apply_limit(RLIMIT_CPU, (rlim_t)cpu_secs, (rlim_t)(cpu_secs + 1ULL)) != 0 ||
         apply_limit(RLIMIT_FSIZE, (rlim_t)(16ULL * 1024ULL * 1024ULL),
@@ -107,16 +172,24 @@ static int run_jail(int argc, char **argv) {
         return 125;
     }
 
-    execv(argv[4], &argv[4]);
-    int err = errno;
-    char buf[4096];
-    int n = snprintf(buf, sizeof(buf), "Jail exec failed: '%s': %s",
-                     argv[4], strerror(err));
-    if (n > 0) {
-        size_t len = (size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n;
-        ssize_t written = write(status_fd, buf, len);
-        (void)written;
+    if (has_seccomp) {
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+            report_jail_exec_error(status_fd, "prctl(PR_SET_NO_NEW_PRIVS)", errno);
+            close(status_fd);
+            return 125;
+        }
+        struct sock_fprog prog;
+        prog.len = (unsigned short)(total_bytes / sizeof(struct sock_filter));
+        prog.filter = insns;
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+            report_jail_exec_error(status_fd, "prctl(PR_SET_SECCOMP)", errno);
+            close(status_fd);
+            return 125;
+        }
     }
+
+    execv(argv[cmd_arg], &argv[cmd_arg]);
+    report_jail_exec_error(status_fd, argv[cmd_arg], errno);
     close(status_fd);
     return 125;
 }
@@ -154,7 +227,10 @@ int main(int argc, char **argv) {
         return 125;
     }
     if (strcmp(argv[1], "--jail") == 0) {
-        return run_jail(argc, argv);
+        return run_jail_impl(argc, argv, 0);
+    }
+    if (strcmp(argv[1], "--jail-seccomp") == 0) {
+        return run_jail_impl(argc, argv, 1);
     }
     if (strcmp(argv[1], "--cgroup") == 0) {
         return run_cgroup(argc, argv);

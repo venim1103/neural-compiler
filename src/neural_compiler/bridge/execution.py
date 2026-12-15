@@ -15,7 +15,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +25,7 @@ from .cgroups import CgroupError, CgroupLimits, request_cgroup
 from .launcher import JAIL_LAUNCHER_MOUNT, get_native_launcher
 from .seccomp import SeccompError, SeccompPolicy, export_filter
 
+SandboxMode = Literal["bwrap", "container"]
 Status = Literal[
     "ok",
     "compile_error",
@@ -33,6 +34,14 @@ Status = Literal[
     "output_limit",
     "sandbox_error",
 ]
+
+
+def _validate_sandbox_mode(sandbox: str) -> SandboxMode:
+    if sandbox not in get_args(SandboxMode):
+        raise ValueError(
+            f"Unsupported sandbox mode: {sandbox!r} (valid: {', '.join(get_args(SandboxMode))})"
+        )
+    return sandbox  # type: ignore[return-value]
 
 
 def _validate_execution_status(status: str) -> None:
@@ -94,6 +103,60 @@ except OSError as exc:
     raise SystemExit(125)
 """
 
+_CONTAINER_SECCOMP_LAUNCHER = f"""
+import ctypes, os, resource, sys
+filter_fd = int(sys.argv[1])
+chunks = []
+while True:
+    chunk = os.read(filter_fd, 4096)
+    if not chunk:
+        break
+    chunks.append(chunk)
+os.close(filter_fd)
+bpf = b"".join(chunks)
+if not bpf or len(bpf) % 8 != 0 or len(bpf) > 4096 * 8:
+    raise OSError("Invalid seccomp BPF program")
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+libc.prctl.restype = ctypes.c_int
+resource.setrlimit(resource.RLIMIT_AS, (int(sys.argv[2]), int(sys.argv[2])))
+resource.setrlimit(resource.RLIMIT_CPU, (int(sys.argv[3]), int(sys.argv[3]) + 1))
+resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024, 16 * 1024 * 1024))
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+status = os.dup(0)
+os.close(0)
+if os.open("/dev/null", os.O_RDONLY) != 0:
+    raise OSError("Failed to restore guest stdin")
+os.set_inheritable(0, True)
+if os.write(status, {_JAIL_READY!r}) != {len(_JAIL_READY)}:
+    raise OSError("Incomplete jail startup report")
+if libc.prctl(38, 1, 0, 0, 0) != 0:
+    err = ctypes.get_errno()
+    report = ({_JAIL_EXEC_ERROR!r} + f"'prctl(PR_SET_NO_NEW_PRIVS)': {{os.strerror(err)}}".encode("utf-8", errors="replace"))[:4096]
+    os.write(status, report)
+    os.close(status)
+    raise SystemExit(125)
+class _SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+buf = ctypes.create_string_buffer(bpf, len(bpf))
+prog = _SockFprog(len(bpf) // 8, ctypes.addressof(buf))
+if libc.prctl(22, 2, ctypes.addressof(prog), 0, 0) != 0:
+    err = ctypes.get_errno()
+    report = ({_JAIL_EXEC_ERROR!r} + f"'prctl(PR_SET_SECCOMP)': {{os.strerror(err)}}".encode("utf-8", errors="replace"))[:4096]
+    os.write(status, report)
+    os.close(status)
+    raise SystemExit(125)
+try:
+    os.execv(sys.argv[4], sys.argv[4:])
+except OSError as exc:
+    report = ({_JAIL_EXEC_ERROR!r} + (repr(sys.argv[4]) + ": " + str(exc)).encode("utf-8", errors="replace"))[:4096]
+    if os.write(status, report) != len(report):
+        raise OSError("Incomplete jail exec failure report")
+    os.close(status)
+    raise SystemExit(125)
+"""
+
 _CGROUP_LAUNCHER = """
 import os, sys
 membership, status = map(int, sys.argv[1:3])
@@ -128,17 +191,23 @@ def _supervise(
     pass_fds: tuple[int, ...] = (),
     *,
     stdin_fd: int | None = None,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> ExecutionResult:
     deadline = time.monotonic() + timeout
+    popen_kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL if stdin_fd is None else stdin_fd,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "start_new_session": True,
+        "pass_fds": pass_fds,
+    }
+    if cwd is not None:
+        popen_kwargs["cwd"] = str(cwd)
+    if env is not None:
+        popen_kwargs["env"] = dict(env)
     try:
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL if stdin_fd is None else stdin_fd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            pass_fds=pass_fds,
-        )
+        process = subprocess.Popen(command, **popen_kwargs)  # type: ignore[call-overload]
     except OSError as exc:
         return ExecutionResult("sandbox_error", stderr=str(exc))
 
@@ -220,6 +289,20 @@ def _resolve_jailed_executable(executable: str) -> str:
     return executable
 
 
+def _rewrite_container_command(command: list[str], workdir: Path) -> list[str]:
+    """Map `/work` guest paths onto the private host temp directory in container mode."""
+    resolved = str(workdir.resolve())
+    rewritten: list[str] = []
+    for token in command:
+        if token == "/work":
+            rewritten.append(resolved)
+        elif token.startswith("/work/"):
+            rewritten.append(os.path.join(resolved, token[len("/work/") :]))
+        else:
+            rewritten.append(token)
+    return rewritten
+
+
 def run_jailed(
     command: list[str],
     workdir: Path,
@@ -230,59 +313,70 @@ def run_jailed(
     runtime_prefix: Path | None = None,
     seccomp: SeccompPolicy | None = None,
     cgroup: CgroupLimits | None = None,
+    sandbox: SandboxMode = "bwrap",
 ) -> ExecutionResult:
     """Run a trusted command specification against guest files in a private jail.
 
-    Guest stdout/stderr are data, never a status/control protocol. There is
-    deliberately no unjailed fallback if bubblewrap or user namespaces are
-    unavailable.
+    Guest stdout/stderr are data, never a status/control protocol. The default
+    ``sandbox="bwrap"`` requires bubblewrap + user namespaces and deliberately
+    never falls back automatically. Callers running inside an already-isolated
+    disposable outer container without ``CLONE_NEWUSER`` (e.g. Kaggle) may
+    explicitly opt into ``sandbox="container"``, which enforces a private temp
+    workdir/TMPDIR, cleared env, hard ``setrlimit`` caps, process-group
+    supervision, and optional ``PR_SET_SECCOMP`` BPF filtering without bwrap.
     Optional cgroups require an existing caller-delegated subtree; this function
     never enables controllers or changes host delegation. Synchronous setup is
     charged to the timeout but is not itself interruptible by the supervisor.
     """
+    sandbox_mode = _validate_sandbox_mode(sandbox)
     _validate_execution_budget(timeout, output_limit)
     deadline = time.monotonic() + timeout
-    bwrap = shutil.which("bwrap")
-    if bwrap is None:
-        return ExecutionResult("sandbox_error", stderr="bubblewrap (bwrap) is required")
-    args = [
-        bwrap,
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--symlink",
-        "usr/lib",
-        "/lib",
-        "--symlink",
-        "usr/lib64",
-        "/lib64",
-        "--symlink",
-        "usr/bin",
-        "/bin",
-    ]
-    if os.environ.get(_BWRAP_NO_PROC_ENV) != "1":
-        args += ["--proc", "/proc"]
-    args += [
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/tmp",
-        "--unshare-all",
-        "--die-with-parent",
-        "--clearenv",
-        "--setenv",
-        "PATH",
-        "/usr/bin:/bin",
-    ]
-    if runtime_prefix is not None and runtime_prefix != Path("/usr"):
-        args += ["--ro-bind", str(runtime_prefix), str(runtime_prefix)]
-    args += [
-        "--bind" if writable else "--ro-bind",
-        str(workdir.resolve()),
-        "/work",
-        "--chdir",
-        "/work",
-    ]
+    resolved_workdir = workdir.resolve()
+    args: list[str] = []
+    if sandbox_mode == "bwrap":
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            return ExecutionResult(
+                "sandbox_error", stderr="bubblewrap (bwrap) is required"
+            )
+        args = [
+            bwrap,
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+        ]
+        if os.environ.get(_BWRAP_NO_PROC_ENV) != "1":
+            args += ["--proc", "/proc"]
+        args += [
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--unshare-all",
+            "--die-with-parent",
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+        ]
+        if runtime_prefix is not None and runtime_prefix != Path("/usr"):
+            args += ["--ro-bind", str(runtime_prefix), str(runtime_prefix)]
+        args += [
+            "--bind" if writable else "--ro-bind",
+            str(resolved_workdir),
+            "/work",
+            "--chdir",
+            "/work",
+        ]
     result: ExecutionResult | None = None
     try:
         startup_reader, startup_writer = socket.socketpair(
@@ -291,6 +385,9 @@ def run_jailed(
         with (
             startup_reader,
             startup_writer,
+            tempfile.TemporaryDirectory(prefix="neural-compiler-tmp-")
+            if sandbox_mode == "container"
+            else nullcontext(None) as container_tmp,
             request_cgroup(cgroup)
             if cgroup is not None
             else nullcontext(None) as group_fds,
@@ -306,33 +403,76 @@ def run_jailed(
                     "timeout", stderr="Jail setup exhausted the wall-clock deadline"
                 )
                 return result
-            if filter_fd is not None:
-                args += ["--seccomp", str(filter_fd)]
-            if native_launcher is not None:
-                args += [
-                    "--ro-bind",
-                    str(native_launcher),
-                    JAIL_LAUNCHER_MOUNT,
-                    JAIL_LAUNCHER_MOUNT,
-                    "--jail",
-                    str(MEMORY_BYTES),
-                    str(math.ceil(remaining)),
-                    *command,
-                ]
+            if sandbox_mode == "bwrap":
+                if filter_fd is not None:
+                    args += ["--seccomp", str(filter_fd)]
+                if native_launcher is not None:
+                    args += [
+                        "--ro-bind",
+                        str(native_launcher),
+                        JAIL_LAUNCHER_MOUNT,
+                        JAIL_LAUNCHER_MOUNT,
+                        "--jail",
+                        str(MEMORY_BYTES),
+                        str(math.ceil(remaining)),
+                        *command,
+                    ]
+                else:
+                    args += [
+                        _resolve_jailed_executable("/usr/bin/python3"),
+                        "-I",
+                        "-c",
+                        _LAUNCHER,
+                        str(MEMORY_BYTES),
+                        str(math.ceil(remaining)),
+                        *command,
+                    ]
             else:
-                args += [
-                    _resolve_jailed_executable("/usr/bin/python3"),
-                    "-I",
-                    "-c",
-                    _LAUNCHER,
-                    str(MEMORY_BYTES),
-                    str(math.ceil(remaining)),
-                    *command,
-                ]
+                container_cmd = _rewrite_container_command(command, resolved_workdir)
+                if native_launcher is not None:
+                    if filter_fd is not None:
+                        args = [
+                            str(native_launcher),
+                            "--jail-seccomp",
+                            str(filter_fd),
+                            str(MEMORY_BYTES),
+                            str(math.ceil(remaining)),
+                            *container_cmd,
+                        ]
+                    else:
+                        args = [
+                            str(native_launcher),
+                            "--jail",
+                            str(MEMORY_BYTES),
+                            str(math.ceil(remaining)),
+                            *container_cmd,
+                        ]
+                else:
+                    if filter_fd is not None:
+                        args = [
+                            _resolve_jailed_executable("/usr/bin/python3"),
+                            "-I",
+                            "-c",
+                            _CONTAINER_SECCOMP_LAUNCHER,
+                            str(filter_fd),
+                            str(MEMORY_BYTES),
+                            str(math.ceil(remaining)),
+                            *container_cmd,
+                        ]
+                    else:
+                        args = [
+                            _resolve_jailed_executable("/usr/bin/python3"),
+                            "-I",
+                            "-c",
+                            _LAUNCHER,
+                            str(MEMORY_BYTES),
+                            str(math.ceil(remaining)),
+                            *container_cmd,
+                        ]
             inherited = () if filter_fd is None else (filter_fd,)
             if group_fds is not None:
-                # Join before bubblewrap can spawn guest processes. The status fd
-                # closes on exec, so guest output cannot forge setup diagnostics.
+                # Join before guest processes spawn. The status fd closes on
+                # exec, so guest output cannot forge setup diagnostics.
                 if native_launcher is not None:
                     args = [
                         str(native_launcher),
@@ -351,13 +491,25 @@ def run_jailed(
                     ]
                 inherited += group_fds
             # The launcher's non-inheritable duplicate closes on successful exec.
-            result = _supervise(
-                args,
-                remaining,
-                output_limit,
-                pass_fds=inherited,
-                stdin_fd=startup_writer.fileno(),
-            )
+            if sandbox_mode == "container":
+                assert container_tmp is not None
+                result = _supervise(
+                    args,
+                    remaining,
+                    output_limit,
+                    pass_fds=inherited,
+                    stdin_fd=startup_writer.fileno(),
+                    cwd=resolved_workdir,
+                    env={"PATH": "/usr/bin:/bin", "TMPDIR": container_tmp},
+                )
+            else:
+                result = _supervise(
+                    args,
+                    remaining,
+                    output_limit,
+                    pass_fds=inherited,
+                    stdin_fd=startup_writer.fileno(),
+                )
             if result.status in {"ok", "runtime_error"}:
                 try:
                     report = startup_reader.recv(len(_JAIL_READY) + 1)
@@ -412,11 +564,13 @@ def run_python(
     cgroup: CgroupLimits | None = None,
     allowed_imports: Set[str] | None = None,
     allow_unresolved_imports: bool = False,
+    sandbox: SandboxMode = "bwrap",
 ) -> ExecutionResult:
     """Execute Python with bounded output and a supervised subprocess deadline.
 
     Synchronous import/source setup consumes the allowance but is not interruptible.
     """
+    sandbox_mode = _validate_sandbox_mode(sandbox)
     validate_code(code)
     _validate_execution_budget(timeout, output_limit)
     deadline = time.monotonic() + timeout
@@ -462,6 +616,7 @@ def run_python(
                 output_limit=output_limit,
                 seccomp=seccomp,
                 cgroup=cgroup,
+                sandbox=sandbox_mode,
             )
         return result
     except OSError as exc:

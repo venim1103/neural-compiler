@@ -21,9 +21,11 @@ from .cgroups import CgroupLimits
 from .execution import (
     MAX_OUTPUT_BYTES,
     ExecutionResult,
+    SandboxMode,
     _resolve_jailed_executable,
     _sandbox_error,
     _validate_execution_budget,
+    _validate_sandbox_mode,
     run_jailed,
     run_python,
     validate_code,
@@ -63,6 +65,7 @@ def _compile_and_run(
     seccomp: SeccompPolicy | None = None,
     compile_seccomp: SeccompPolicy | None = None,
     cgroup: CgroupLimits | None = None,
+    sandbox: SandboxMode = "bwrap",
 ) -> ExecutionResult:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -77,6 +80,7 @@ def _compile_and_run(
         output_limit=output_limit,
         seccomp=compile_seccomp,
         cgroup=cgroup,
+        sandbox=sandbox,
     )
     if compiled.status != "ok":
         status = (
@@ -102,6 +106,7 @@ def _compile_and_run(
         output_limit=output_limit,
         seccomp=seccomp,
         cgroup=cgroup,
+        sandbox=sandbox,
     )
 
 
@@ -169,8 +174,10 @@ def run_c(
     seccomp: SeccompPolicy | None = None,
     compile_seccomp: SeccompPolicy | None = None,
     cgroup: CgroupLimits | None = None,
+    sandbox: SandboxMode = "bwrap",
 ) -> ExecutionResult:
     """Compile C inside a writable jail (`gcc` C99 or `tcc`), then run read-only."""
+    sandbox_mode = _validate_sandbox_mode(sandbox)
     compile_command = _build_c_compile_command(compiler, sanitizer)
     validate_code(code)
     deadline = _request_deadline(timeout, output_limit)
@@ -187,6 +194,7 @@ def run_c(
                 seccomp=seccomp,
                 compile_seccomp=compile_seccomp,
                 cgroup=cgroup,
+                sandbox=sandbox_mode,
             )
         return result
     except OSError as exc:
@@ -201,8 +209,10 @@ def run_asm(
     seccomp: SeccompPolicy | None = None,
     compile_seccomp: SeccompPolicy | None = None,
     cgroup: CgroupLimits | None = None,
+    sandbox: SandboxMode = "bwrap",
 ) -> ExecutionResult:
     """Assemble and link a `long long solve(void)` routine inside the jail."""
+    sandbox_mode = _validate_sandbox_mode(sandbox)
     validate_code(code)
     deadline = _request_deadline(timeout, output_limit)
     result = None
@@ -226,6 +236,7 @@ def run_asm(
                 seccomp=seccomp,
                 compile_seccomp=compile_seccomp,
                 cgroup=cgroup,
+                sandbox=sandbox_mode,
             )
         return result
     except OSError as exc:
@@ -241,7 +252,9 @@ def _run_jailed_runtime(
     output_limit: int = MAX_OUTPUT_BYTES,
     seccomp: SeccompPolicy | None = None,
     cgroup: CgroupLimits | None = None,
+    sandbox: SandboxMode = "bwrap",
 ) -> ExecutionResult:
+    sandbox_mode = _validate_sandbox_mode(sandbox)
     validate_code(code)
     _validate_runtime_budget(language, budget)
     deadline = _request_deadline(timeout, output_limit)
@@ -275,6 +288,7 @@ def _run_jailed_runtime(
                 runtime_prefix=Path(sys.prefix),
                 seccomp=seccomp,
                 cgroup=cgroup,
+                sandbox=sandbox_mode,
             )
     except OSError as exc:
         return _sandbox_error(exc, result)
@@ -300,6 +314,7 @@ def run_wat(
     output_limit: int = MAX_OUTPUT_BYTES,
     seccomp: SeccompPolicy | None = None,
     cgroup: CgroupLimits | None = None,
+    sandbox: SandboxMode = "bwrap",
 ) -> ExecutionResult:
     """Execute WAT (`export "solve" -> i64`) in a jailed Wasmtime worker.
 
@@ -314,6 +329,7 @@ def run_wat(
         output_limit=output_limit,
         seccomp=seccomp,
         cgroup=cgroup,
+        sandbox=sandbox,
     )
 
 
@@ -325,12 +341,14 @@ def run_hex(
     output_limit: int = MAX_OUTPUT_BYTES,
     seccomp: SeccompPolicy | None = None,
     cgroup: CgroupLimits | None = None,
+    sandbox: SandboxMode = "bwrap",
 ) -> ExecutionResult:
     """Emulate raw x86-64 machine-code hex in a jailed Unicorn process.
 
     The positive instruction budget must be representable by C ``size_t``.
     Missing/unloadable runtime imports are sandbox_error, not guest errors.
     """
+    sandbox_mode = _validate_sandbox_mode(sandbox)
     validate_code(code)
     try:
         blob = bytes.fromhex(code)
@@ -349,6 +367,7 @@ def run_hex(
         output_limit=output_limit,
         seccomp=seccomp,
         cgroup=cgroup,
+        sandbox=sandbox_mode,
     )
 
 
@@ -374,9 +393,11 @@ class BridgePolicy:
     c_sanitizer: CSanitizer = "none"
     wat_fuel: int = 20_000_000_000
     hex_max_insns: int = 200_000_000
+    sandbox: SandboxMode = "bwrap"
 
     def __post_init__(self) -> None:
         _validate_execution_budget(self.timeout, self.output_limit)
+        _validate_sandbox_mode(self.sandbox)
         _build_c_compile_command(self.c_compiler, self.c_sanitizer)
         _validate_runtime_budget("wat", self.wat_fuel, "wat_fuel")
         _validate_runtime_budget("hex", self.hex_max_insns, "hex_max_insns")
@@ -402,6 +423,7 @@ def execute_program(
             cgroup=policy.cgroup,
             allowed_imports=policy.allowed_imports,
             allow_unresolved_imports=policy.allow_unresolved_imports,
+            sandbox=policy.sandbox,
         )
     if language == "c":
         return run_c(
@@ -413,6 +435,7 @@ def execute_program(
             seccomp=policy.seccomp,
             compile_seccomp=policy.compile_seccomp,
             cgroup=policy.cgroup,
+            sandbox=policy.sandbox,
         )
     if language == "asm":
         return run_asm(
@@ -422,6 +445,7 @@ def execute_program(
             seccomp=policy.seccomp,
             compile_seccomp=policy.compile_seccomp,
             cgroup=policy.cgroup,
+            sandbox=policy.sandbox,
         )
     if language == "wat":
         return run_wat(
@@ -431,6 +455,7 @@ def execute_program(
             output_limit=policy.output_limit,
             seccomp=policy.seccomp,
             cgroup=policy.cgroup,
+            sandbox=policy.sandbox,
         )
     if language == "hex":
         return run_hex(
@@ -440,6 +465,7 @@ def execute_program(
             output_limit=policy.output_limit,
             seccomp=policy.seccomp,
             cgroup=policy.cgroup,
+            sandbox=policy.sandbox,
         )
     if language == "dsl":
         from neural_compiler.ir import dsl as ir_dsl
@@ -451,5 +477,6 @@ def execute_program(
             output_limit=policy.output_limit,
             seccomp=policy.seccomp,
             cgroup=policy.cgroup,
+            sandbox=policy.sandbox,
         )
     raise ValueError(f"Unsupported execution language: {language!r}")

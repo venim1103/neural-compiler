@@ -36,7 +36,10 @@ WALL_SECONDS=120
 EXEC_TIMEOUT=20
 BASELINE_BEST_LANG="c"
 C_COMPILER="tcc"
+SANDBOX="bwrap"
 PROMPT_MODE="neutral"
+NUM_WORKERS=1
+WORKER_STAGGER_SECONDS=15
 
 NUM_ROLLOUTS=4
 TEMPERATURE="0.7"
@@ -104,7 +107,10 @@ Cohort & budget options:
   --timeout SEC                 Per-tool execution timeout (default: 20)
   --baseline-best-lang LANG     current_best language for baseline/eval (default: c)
   --compiler COMPILER           C compiler inside jail: gcc|tcc (default: tcc)
+  --sandbox MODE                Sandbox backend: bwrap (default) | container (explicit opt-in)
   --prompt-mode MODE            System prompt style: neutral|compiler (default: neutral)
+  --num-workers N               Data-parallel GPU workers for Stages 2/3/6/7 (default: 1)
+  --worker-stagger-seconds SEC  Delay between launching parallel GPU workers (default: 15)
   --constrain-tool-syntax       Enable ToolCallSyntaxConstraint during baseline/collect/grpo/eval
 
 Training options:
@@ -157,7 +163,10 @@ while [[ $# -gt 0 ]]; do
         --timeout) require_value "$1" "$#"; EXEC_TIMEOUT="$2"; shift 2 ;;
         --baseline-best-lang) require_value "$1" "$#"; BASELINE_BEST_LANG="$2"; shift 2 ;;
         --compiler) require_value "$1" "$#"; C_COMPILER="$2"; shift 2 ;;
+        --sandbox) require_value "$1" "$#"; SANDBOX="$2"; shift 2 ;;
         --prompt-mode) require_value "$1" "$#"; PROMPT_MODE="$2"; shift 2 ;;
+        --num-workers) require_value "$1" "$#"; NUM_WORKERS="$2"; shift 2 ;;
+        --worker-stagger-seconds) require_value "$1" "$#"; WORKER_STAGGER_SECONDS="$2"; shift 2 ;;
         --num-rollouts) require_value "$1" "$#"; NUM_ROLLOUTS="$2"; shift 2 ;;
         --temperature) require_value "$1" "$#"; TEMPERATURE="$2"; shift 2 ;;
         --top-p) require_value "$1" "$#"; TOP_P="$2"; shift 2 ;;
@@ -197,6 +206,21 @@ done
 if [[ -z "$PYTHON_BIN" ]]; then
     printf 'Error: python3/python not found on PATH.\n' >&2
     exit 1
+fi
+
+if [[ "$SANDBOX" != "bwrap" && "$SANDBOX" != "container" ]]; then
+    printf 'Error: unsupported --sandbox %s (valid: bwrap, container)\n' "$SANDBOX" >&2
+    exit 2
+fi
+
+if [[ ! "$NUM_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Error: unsupported --num-workers %s (must be a positive integer)\n' "$NUM_WORKERS" >&2
+    exit 2
+fi
+
+if [[ ! "$WORKER_STAGGER_SECONDS" =~ ^[0-9]+$ ]]; then
+    printf 'Error: unsupported --worker-stagger-seconds %s (must be a nonnegative integer)\n' "$WORKER_STAGGER_SECONDS" >&2
+    exit 2
 fi
 
 if [[ "$PROMPT_MODE" != "neutral" && "$PROMPT_MODE" != "compiler" ]]; then
@@ -296,6 +320,195 @@ run_cli_logged() {
     "${cmd[@]}" | tee "$log_file"
 }
 
+resolve_worker_gpus() {
+    WORKER_GPU_IDS=()
+    if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+        IFS=',' read -r -a WORKER_GPU_IDS <<< "$CUDA_VISIBLE_DEVICES"
+    else
+        local i
+        for ((i = 0; i < NUM_WORKERS; i++)); do
+            WORKER_GPU_IDS+=("$i")
+        done
+    fi
+}
+
+run_sharded_eval() {
+    local log_file="$1"
+    local output_file="$2"
+    local checkpoint_file="$3"
+    local transcript_file="$4"
+    shift 4
+    local base_args=("$@")
+
+    if [[ "$NUM_WORKERS" -le 1 ]]; then
+        if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+            rm -f "$checkpoint_file"
+        fi
+        run_cli_logged "$log_file" \
+            "${base_args[@]}" \
+            --checkpoint "$checkpoint_file" \
+            --dump-transcripts "$transcript_file" \
+            --output "$output_file"
+        return 0
+    fi
+
+    resolve_worker_gpus
+    local pids=()
+    local shard_outs=()
+    local shard_ckpts=()
+    local shard_transcripts=()
+    local launched=0
+    local i gpu_id shard_out shard_ckpt shard_trans shard_log
+
+    for ((i = 0; i < NUM_WORKERS; i++)); do
+        gpu_id="${WORKER_GPU_IDS[$((i % ${#WORKER_GPU_IDS[@]}))]}"
+        shard_out="${output_file%.json}.shard${i}.json"
+        shard_ckpt="${checkpoint_file%.json}.shard${i}.json"
+        shard_trans="${transcript_file%.json}.shard${i}.json"
+        shard_log="${log_file%.json}.shard${i}.json"
+        shard_outs+=("$shard_out")
+        shard_ckpts+=("$shard_ckpt")
+        shard_transcripts+=("$shard_trans")
+
+        if [[ "$RESUME" -eq 1 && "$DRY_RUN" -eq 0 && -s "$shard_out" ]]; then
+            printf 'Skipping shard %d/%d (--resume): %s already exists.\n' "$i" "$NUM_WORKERS" "$shard_out"
+            continue
+        fi
+        if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+            rm -f "$shard_out" "$shard_ckpt" "$shard_trans"
+        fi
+
+        local worker_cmd=(
+            "$PYTHON_BIN" -m neural_compiler.cli
+            "${base_args[@]}"
+            --shard-index "$i"
+            --num-shards "$NUM_WORKERS"
+            --checkpoint "$shard_ckpt"
+            --dump-transcripts "$shard_trans"
+            --output "$shard_out"
+        )
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            printf '[dry-run] CUDA_VISIBLE_DEVICES=%q' "$gpu_id"
+            printf ' %q' "${worker_cmd[@]}"
+            printf ' > %q\n' "$shard_log"
+        else
+            if [[ "$launched" -gt 0 && "$WORKER_STAGGER_SECONDS" -gt 0 ]]; then
+                printf 'Staggering worker %d launch by %ds to bound host RAM...\n' "$i" "$WORKER_STAGGER_SECONDS" >&2
+                sleep "$WORKER_STAGGER_SECONDS"
+            fi
+            printf 'Launching eval shard %d/%d on CUDA_VISIBLE_DEVICES=%s...\n' "$i" "$NUM_WORKERS" "$gpu_id" >&2
+            CUDA_VISIBLE_DEVICES="$gpu_id" "${worker_cmd[@]}" > "$shard_log" &
+            pids+=("$!")
+            launched=$((launched + 1))
+        fi
+    done
+
+    if [[ "$DRY_RUN" -eq 0 && ${#pids[@]} -gt 0 ]]; then
+        local failed=0
+        local pid
+        for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then
+                failed=1
+            fi
+        done
+        if [[ "$failed" -ne 0 ]]; then
+            printf 'Error: one or more sharded eval workers failed (partial shard checkpoints preserved for --resume).\n' >&2
+            return 1
+        fi
+    fi
+
+    run_cli_logged "$log_file" \
+        --merge-eval-shards "${shard_outs[@]}" \
+        --eval-tasks "$EVAL_TASKS" \
+        --merge-transcripts "${shard_transcripts[@]}" \
+        --dump-transcripts "$transcript_file" \
+        --output "$output_file"
+
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        rm -f "${shard_outs[@]}" "${shard_ckpts[@]}" "${shard_transcripts[@]}"
+    fi
+}
+
+run_sharded_collect() {
+    local log_file="$1"
+    local output_file="$2"
+    shift 2
+    local base_args=("$@")
+
+    if [[ "$NUM_WORKERS" -le 1 ]]; then
+        run_cli_logged "$log_file" \
+            "${base_args[@]}" \
+            --output "$output_file"
+        return 0
+    fi
+
+    resolve_worker_gpus
+    local pids=()
+    local shard_outs=()
+    local launched=0
+    local i gpu_id shard_out shard_log
+
+    for ((i = 0; i < NUM_WORKERS; i++)); do
+        gpu_id="${WORKER_GPU_IDS[$((i % ${#WORKER_GPU_IDS[@]}))]}"
+        shard_out="${output_file%.jsonl}.shard${i}.jsonl"
+        shard_log="${log_file%.json}.shard${i}.json"
+        shard_outs+=("$shard_out")
+
+        if [[ "$RESUME" -eq 1 && "$DRY_RUN" -eq 0 && -s "$shard_out" ]]; then
+            printf 'Skipping collect shard %d/%d (--resume): %s already exists.\n' "$i" "$NUM_WORKERS" "$shard_out"
+            continue
+        fi
+        if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+            rm -f "$shard_out"
+        fi
+
+        local worker_cmd=(
+            "$PYTHON_BIN" -m neural_compiler.cli
+            "${base_args[@]}"
+            --shard-index "$i"
+            --num-shards "$NUM_WORKERS"
+            --output "$shard_out"
+        )
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            printf '[dry-run] CUDA_VISIBLE_DEVICES=%q' "$gpu_id"
+            printf ' %q' "${worker_cmd[@]}"
+            printf ' > %q\n' "$shard_log"
+        else
+            if [[ "$launched" -gt 0 && "$WORKER_STAGGER_SECONDS" -gt 0 ]]; then
+                printf 'Staggering collect worker %d launch by %ds to bound host RAM...\n' "$i" "$WORKER_STAGGER_SECONDS" >&2
+                sleep "$WORKER_STAGGER_SECONDS"
+            fi
+            printf 'Launching collect shard %d/%d on CUDA_VISIBLE_DEVICES=%s...\n' "$i" "$NUM_WORKERS" "$gpu_id" >&2
+            CUDA_VISIBLE_DEVICES="$gpu_id" "${worker_cmd[@]}" > "$shard_log" &
+            pids+=("$!")
+            launched=$((launched + 1))
+        fi
+    done
+
+    if [[ "$DRY_RUN" -eq 0 && ${#pids[@]} -gt 0 ]]; then
+        local failed=0
+        local pid
+        for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then
+                failed=1
+            fi
+        done
+        if [[ "$failed" -ne 0 ]]; then
+            printf 'Error: one or more sharded collect workers failed (completed shards preserved for --resume).\n' >&2
+            return 1
+        fi
+    fi
+
+    run_cli_logged "$log_file" \
+        --merge-trajectories "${shard_outs[@]}" \
+        --eval-tasks "$DEV_TASKS" \
+        --output "$output_file"
+
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        rm -f "${shard_outs[@]}"
+    fi
+}
+
 COMMON_MODEL_FLAGS=(--model "$MODEL" --dtype "$DTYPE" --device-map "$DEVICE_MAP")
 if [[ "$ALLOW_DOWNLOAD" -eq 1 ]]; then
     COMMON_MODEL_FLAGS+=(--allow-download)
@@ -306,6 +519,7 @@ COMMON_BUDGET_FLAGS=(
     --max-calls "$MAX_CALLS"
     --wall-seconds "$WALL_SECONDS"
     --timeout "$EXEC_TIMEOUT"
+    --sandbox "$SANDBOX"
     --prompt-mode "$PROMPT_MODE"
 )
 
@@ -360,10 +574,10 @@ if stage_enabled preflight; then
     MANIFEST_PATH="${RUN_DIR}/run_manifest.json"
     if [[ "$DRY_RUN" -eq 1 ]]; then
         printf '[dry-run] write manifest -> %q\n' "$MANIFEST_PATH"
-        printf '[dry-run] %q -m neural_compiler.cli --run-python <probe.py>\n' "$PYTHON_BIN"
-        printf '[dry-run] %q -m neural_compiler.cli --run-dsl <probe.dsl>\n' "$PYTHON_BIN"
+        printf '[dry-run] %q -m neural_compiler.cli --sandbox %q --run-python <probe.py>\n' "$PYTHON_BIN" "$SANDBOX"
+        printf '[dry-run] %q -m neural_compiler.cli --sandbox %q --run-dsl <probe.dsl>\n' "$PYTHON_BIN" "$SANDBOX"
     else
-        "$PYTHON_BIN" - "$MANIFEST_PATH" "$REPO_ROOT" "$MODEL" "$DTYPE" "$DEVICE_MAP" <<'PY'
+        "$PYTHON_BIN" - "$MANIFEST_PATH" "$REPO_ROOT" "$MODEL" "$DTYPE" "$DEVICE_MAP" "$SANDBOX" "$NUM_WORKERS" <<'PY'
 import json
 import platform
 import shutil
@@ -371,7 +585,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-manifest_path, repo_root, model_ref, dtype, device_map = sys.argv[1:6]
+manifest_path, repo_root, model_ref, dtype, device_map, sandbox_mode, num_workers = sys.argv[1:8]
 import torch
 import transformers
 import neural_compiler
@@ -409,6 +623,8 @@ manifest = {
     "model": model_ref,
     "dtype": dtype,
     "device_map": device_map,
+    "sandbox": sandbox_mode,
+    "num_workers": int(num_workers),
 }
 with open(manifest_path, "w", encoding="utf-8") as handle:
     json.dump(manifest, handle, indent=2, sort_keys=True)
@@ -426,14 +642,14 @@ PY
         printf 'print(6 * 7)\n' > "${PROBE_DIR}/probe.py"
         printf 'powmod(2, 10, 1000)\n' > "${PROBE_DIR}/probe.dsl"
 
-        if ! "$PYTHON_BIN" -m neural_compiler.cli --run-python "${PROBE_DIR}/probe.py" > "${LOG_DIR}/preflight_python.json"; then
-            printf 'Error: jailed Python probe failed. Output from %s:\n' "${LOG_DIR}/preflight_python.json" >&2
+        if ! "$PYTHON_BIN" -m neural_compiler.cli --sandbox "$SANDBOX" --run-python "${PROBE_DIR}/probe.py" > "${LOG_DIR}/preflight_python.json"; then
+            printf 'Error: jailed Python probe failed (sandbox=%s). Output from %s:\n' "$SANDBOX" "${LOG_DIR}/preflight_python.json" >&2
             cat "${LOG_DIR}/preflight_python.json" >&2 || true
-            printf 'Hint: on Ubuntu 24.04/Colab, verify bubblewrap user namespaces (AppArmor bwrap profile).\n' >&2
+            printf 'Hint: on Ubuntu 24.04/Colab, verify bubblewrap user namespaces (AppArmor bwrap profile); on Kaggle containers without CLONE_NEWUSER, pass --sandbox container.\n' >&2
             exit 1
         fi
-        if ! "$PYTHON_BIN" -m neural_compiler.cli --run-dsl "${PROBE_DIR}/probe.dsl" > "${LOG_DIR}/preflight_dsl.json"; then
-            printf 'Error: jailed R1 DSL (Wasmtime) probe failed. Output from %s:\n' "${LOG_DIR}/preflight_dsl.json" >&2
+        if ! "$PYTHON_BIN" -m neural_compiler.cli --sandbox "$SANDBOX" --run-dsl "${PROBE_DIR}/probe.dsl" > "${LOG_DIR}/preflight_dsl.json"; then
+            printf 'Error: jailed R1 DSL (Wasmtime) probe failed (sandbox=%s). Output from %s:\n' "$SANDBOX" "${LOG_DIR}/preflight_dsl.json" >&2
             cat "${LOG_DIR}/preflight_dsl.json" >&2 || true
             printf 'Hint: install wasmtime (pip install wasmtime) or run with --setup-colab.\n' >&2
             exit 1
@@ -467,19 +683,17 @@ if stage_enabled baseline; then
     if [[ "$RESUME" -eq 1 && -s "$BASELINE_CASES" ]]; then
         printf 'Skipping baseline (--resume): %s already exists.\n' "$BASELINE_CASES"
     else
-        if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
-            rm -f "$BASELINE_CHECKPOINT"
-        fi
-        run_cli_logged "${LOG_DIR}/baseline_report.json" \
+        run_sharded_eval \
+            "${LOG_DIR}/baseline_report.json" \
+            "$BASELINE_CASES" \
+            "$BASELINE_CHECKPOINT" \
+            "$BASELINE_TRANSCRIPTS" \
             --run-eval "$EVAL_TASKS" \
             "${COMMON_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
             --current-best-lang "$BASELINE_BEST_LANG" \
-            --compiler "$C_COMPILER" \
-            --checkpoint "$BASELINE_CHECKPOINT" \
-            --dump-transcripts "$BASELINE_TRANSCRIPTS" \
-            --output "$BASELINE_CASES"
+            --compiler "$C_COMPILER"
     fi
 fi
 
@@ -488,7 +702,9 @@ if stage_enabled collect; then
     if [[ "$RESUME" -eq 1 && -s "$SFT_TRAJ" ]]; then
         printf 'Skipping collect (--resume): %s already exists.\n' "$SFT_TRAJ"
     else
-        run_cli_logged "${LOG_DIR}/collect_sft.json" \
+        run_sharded_collect \
+            "${LOG_DIR}/collect_sft.json" \
+            "$SFT_TRAJ" \
             --collect-trajectories "$DEV_TASKS" \
             "${COMMON_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
@@ -501,8 +717,7 @@ if stage_enabled collect; then
             --top-p "$TOP_P" \
             --seed "$TRAIN_SEED" \
             --sft-only \
-            --require-tool-call \
-            --output "$SFT_TRAJ"
+            --require-tool-call
     fi
 fi
 
@@ -597,24 +812,22 @@ if stage_enabled eval; then
     if [[ "$RESUME" -eq 1 && -s "$GRPO_CASES" ]]; then
         printf 'Skipping eval (--resume): %s already exists.\n' "$GRPO_CASES"
     else
-        if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
-            rm -f "$GRPO_CHECKPOINT"
-        fi
         EVAL_LORA_PATH="$GRPO_LORA"
         if [[ -n "$INIT_LORA" && ! -s "$GRPO_LORA" ]]; then
             EVAL_LORA_PATH="$INIT_LORA"
         fi
-        run_cli_logged "${LOG_DIR}/grpo_eval_report.json" \
+        run_sharded_eval \
+            "${LOG_DIR}/grpo_eval_report.json" \
+            "$GRPO_CASES" \
+            "$GRPO_CHECKPOINT" \
+            "$GRPO_TRANSCRIPTS" \
             --run-eval "$EVAL_TASKS" \
             "${COMMON_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
             --lora "$EVAL_LORA_PATH" \
             --current-best-lang "$BASELINE_BEST_LANG" \
-            --compiler "$C_COMPILER" \
-            --checkpoint "$GRPO_CHECKPOINT" \
-            --dump-transcripts "$GRPO_TRANSCRIPTS" \
-            --output "$GRPO_CASES"
+            --compiler "$C_COMPILER"
     fi
 fi
 
@@ -623,9 +836,6 @@ if stage_enabled dsl_eval; then
     if [[ "$RESUME" -eq 1 && -s "$DSL_EVAL_CASES" ]]; then
         printf 'Skipping dsl_eval (--resume): %s already exists.\n' "$DSL_EVAL_CASES"
     else
-        if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
-            rm -f "$DSL_EVAL_CHECKPOINT"
-        fi
         DSL_LORA_FLAGS=()
         if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
             DSL_LORA_FLAGS+=(--lora "$GRPO_LORA")
@@ -636,17 +846,18 @@ if stage_enabled dsl_eval; then
         if [[ -s "$GRPO_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled eval; }; then
             DSL_REUSE_FLAGS+=(--reuse-no-tool-cases "$GRPO_CASES")
         fi
-        run_cli_logged "${LOG_DIR}/dsl_eval_report.json" \
+        run_sharded_eval \
+            "${LOG_DIR}/dsl_eval_report.json" \
+            "$DSL_EVAL_CASES" \
+            "$DSL_EVAL_CHECKPOINT" \
+            "$DSL_EVAL_TRANSCRIPTS" \
             --run-eval "$EVAL_TASKS" \
             "${COMMON_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${DSL_LORA_FLAGS[@]+"${DSL_LORA_FLAGS[@]}"}" \
             "${DSL_REUSE_FLAGS[@]+"${DSL_REUSE_FLAGS[@]}"}" \
             --current-best-lang dsl \
-            --constrain-tool-syntax \
-            --checkpoint "$DSL_EVAL_CHECKPOINT" \
-            --dump-transcripts "$DSL_EVAL_TRANSCRIPTS" \
-            --output "$DSL_EVAL_CASES"
+            --constrain-tool-syntax
     fi
 fi
 

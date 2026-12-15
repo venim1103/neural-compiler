@@ -18,7 +18,9 @@ from neural_compiler.bridge.cgroups import CgroupLimits
 from neural_compiler.bridge.execution import (
     MAX_OUTPUT_BYTES,
     ExecutionResult,
+    SandboxMode,
     _validate_execution_budget,
+    _validate_sandbox_mode,
     validate_code,
 )
 from neural_compiler.bridge.native import _validate_runtime_budget, run_wat
@@ -875,8 +877,10 @@ def run_dsl(
     output_limit: int = MAX_OUTPUT_BYTES,
     seccomp: SeccompPolicy | None = None,
     cgroup: CgroupLimits | None = None,
+    sandbox: SandboxMode = "bwrap",
 ) -> ExecutionResult:
     """Compile R1 typed DSL to WAT and execute in the jailed Wasmtime worker."""
+    sandbox_mode = _validate_sandbox_mode(sandbox)
     validate_code(code)
     _validate_execution_budget(timeout, output_limit)
     _validate_runtime_budget("wat", fuel, "fuel")
@@ -897,6 +901,7 @@ def run_dsl(
         output_limit=output_limit,
         seccomp=seccomp,
         cgroup=cgroup,
+        sandbox=sandbox_mode,
     )
 
 

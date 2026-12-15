@@ -139,6 +139,7 @@ def test_run_c_and_run_asm_command_contract(monkeypatch, tmp_path: Path) -> None
         runtime_prefix=None,
         seccomp=None,
         cgroup=None,
+        sandbox="bwrap",
     ):
         for entry in Path(workdir).iterdir():
             files_seen[entry.name] = entry.read_text(encoding="utf-8")
@@ -149,6 +150,7 @@ def test_run_c_and_run_asm_command_contract(monkeypatch, tmp_path: Path) -> None
                 "timeout": timeout,
                 "seccomp": seccomp,
                 "cgroup": cgroup,
+                "sandbox": sandbox,
             }
         )
         if writable:
@@ -177,10 +179,12 @@ def test_run_c_and_run_asm_command_contract(monkeypatch, tmp_path: Path) -> None
     assert calls[0]["writable"] is True
     assert calls[0]["seccomp"] is None
     assert calls[0]["cgroup"] is limits
+    assert calls[0]["sandbox"] == "bwrap"
     assert calls[1]["command"] == ["/work/prog"]
     assert calls[1]["writable"] is False
     assert calls[1]["seccomp"] is policy
     assert calls[1]["cgroup"] is limits
+    assert calls[1]["sandbox"] == "bwrap"
 
     calls.clear()
     files_seen.clear()
@@ -454,6 +458,7 @@ def test_run_wat_and_run_hex_jail_contract_and_exit_mapping(
         runtime_prefix=None,
         seccomp=None,
         cgroup=None,
+        sandbox="bwrap",
     ):
         work = Path(workdir)
         seen.append(
@@ -465,6 +470,7 @@ def test_run_wat_and_run_hex_jail_contract_and_exit_mapping(
                 "has_runtime": (work / "runtime.py").is_file(),
                 "seccomp": seccomp,
                 "cgroup": cgroup,
+                "sandbox": sandbox,
             }
         )
         return ExecutionResult("ok", stdout="42\n", returncode=0)
@@ -492,6 +498,7 @@ def test_run_wat_and_run_hex_jail_contract_and_exit_mapping(
     assert seen[-1]["runtime_prefix"] == Path(sys.prefix)
     assert seen[-1]["has_runtime"] is True
     assert seen[-1]["seccomp"] is policy and seen[-1]["cgroup"] is limits
+    assert seen[-1]["sandbox"] == "bwrap"
 
     hex_res = run_hex("b8 2a 00 00 00 c3", max_insns=1000)
     assert hex_res.status == "ok"

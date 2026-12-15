@@ -615,3 +615,122 @@ def test_bwrap_no_proc_opt_in_and_etc_alternatives_python_resolution(
     # Non-symlink or venv executables are preserved verbatim.
     assert execution._resolve_jailed_executable("/opt/venv/bin/python3") == "/opt/venv/bin/python3"
 
+
+def test_container_sandbox_opt_in_limits_seccomp_and_no_auto_fallback(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    import ctypes.util
+    import importlib.util
+    import json
+    import shutil
+    from neural_compiler.bridge import (
+        BridgePolicy,
+        execute_program,
+        execution,
+    )
+    from neural_compiler.bridge.seccomp import candidate_python_compute_policy
+
+    # 1. Invalid sandbox modes fail closed before any execution.
+    with pytest.raises(ValueError, match="Unsupported sandbox mode"):
+        BridgePolicy(sandbox="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unsupported sandbox mode"):
+        run_python("print(1)", sandbox="invalid")  # type: ignore[arg-type]
+
+    # 2. Default bwrap NEVER falls back automatically to container mode.
+    with monkeypatch.context() as ctx:
+        ctx.setattr(execution.shutil, "which", lambda _: None)
+        no_bwrap = run_python("print(1)")
+        assert no_bwrap.status == "sandbox_error"
+        assert "bwrap" in no_bwrap.stderr
+
+    # 3. Explicit container mode executes Python with cleared env + rlimits even if bwrap is absent.
+    with monkeypatch.context() as ctx:
+        ctx.setenv("NEURAL_COMPILER_HOST_SECRET", "must-not-leak")
+        ctx.setattr(execution.shutil, "which", lambda _: None)
+        py_res = run_python(
+            (
+                "import json, os, resource\n"
+                "print(json.dumps({\n"
+                "  'secret': os.environ.get('NEURAL_COMPILER_HOST_SECRET'),\n"
+                "  'path': os.environ.get('PATH'),\n"
+                "  'has_tmpdir': bool(os.environ.get('TMPDIR')),\n"
+                "  'nofile': list(resource.getrlimit(resource.RLIMIT_NOFILE)),\n"
+                "  'core': list(resource.getrlimit(resource.RLIMIT_CORE)),\n"
+                "}))\n"
+            ),
+            timeout=5,
+            sandbox="container",
+        )
+    assert py_res.status == "ok", py_res
+    payload = json.loads(py_res.stdout)
+    assert payload["secret"] is None
+    assert payload["path"] == "/usr/bin:/bin"
+    assert payload["has_tmpdir"] is True
+    assert payload["nofile"] == [64, 64]
+    assert payload["core"] == [0, 0]
+
+    # 4. Wall timeout and output limit enforcement work in container mode.
+    timeout_res = run_python(
+        "import time\ntime.sleep(5)\n", timeout=0.3, sandbox="container"
+    )
+    assert timeout_res.status == "timeout"
+
+    out_res = run_python(
+        "print('a' * 4096)\n", timeout=5, output_limit=256, sandbox="container"
+    )
+    assert out_res.status == "output_limit"
+
+    # 5. Native C compilation + read-only run work in container mode when gcc/tcc exist.
+    c_code = '#include <stdio.h>\nint main(void){printf("42\\n");return 0;}\n'
+    if shutil.which("gcc") is not None:
+        c_gcc = execute_program(
+            "c", c_code, BridgePolicy(timeout=10, c_compiler="gcc", sandbox="container")
+        )
+        assert c_gcc.status == "ok" and c_gcc.stdout.strip() == "42", c_gcc
+    if shutil.which("tcc") is not None:
+        c_tcc = execute_program(
+            "c", c_code, BridgePolicy(timeout=10, c_compiler="tcc", sandbox="container")
+        )
+        assert c_tcc.status == "ok" and c_tcc.stdout.strip() == "42", c_tcc
+
+    # 6. R1 DSL + Wasmtime work in container mode when wasmtime is installed.
+    if importlib.util.find_spec("wasmtime") is not None:
+        dsl_res = execute_program(
+            "dsl",
+            "print(powmod(2, 10, 1000))\n",
+            BridgePolicy(timeout=10, sandbox="container"),
+        )
+        assert dsl_res.status == "ok" and dsl_res.stdout.strip() == "24", dsl_res
+
+    # 7. CLI --sandbox container runs Python end-to-end.
+    src = tmp_path / "container_cli.py"
+    src.write_text("print(6 * 7)\n", encoding="utf-8")
+    assert main(["--sandbox", "container", "--run-python", str(src)]) == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["status"] == "ok" and cli_out["stdout"] == "42\n"
+
+    # 8. Seccomp BPF enforcement works in container mode (native launcher + Python fallback).
+    if ctypes.util.find_library("seccomp") is not None:
+        compute_policy = candidate_python_compute_policy()
+        probe_socket = (
+            "import socket\n"
+            "try:\n"
+            "    socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "    print('ALLOWED')\n"
+            "except PermissionError:\n"
+            "    print('BLOCKED')\n"
+        )
+        sec_native = run_python(
+            probe_socket, timeout=5, seccomp=compute_policy, sandbox="container"
+        )
+        assert sec_native.status == "ok" and sec_native.stdout.strip() == "BLOCKED", (
+            sec_native
+        )
+        with monkeypatch.context() as ctx:
+            ctx.setattr(execution, "get_native_launcher", lambda: None)
+            sec_py = run_python(
+                probe_socket, timeout=5, seccomp=compute_policy, sandbox="container"
+            )
+        assert sec_py.status == "ok" and sec_py.stdout.strip() == "BLOCKED", sec_py
+
+

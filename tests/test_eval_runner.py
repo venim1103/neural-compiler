@@ -1391,4 +1391,286 @@ def test_cli_eval_checkpoint_guards_and_mid_run_resume(
         )
 
 
+def test_cli_eval_and_collect_sharding_and_canonical_merge(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.eval.runner as runner_mod
+    import neural_compiler.eval.trajectories as trajectories_mod
+    from neural_compiler.bridge.session import LiveSession
+    from neural_compiler.eval import load_trajectories
+
+    # 1. CLI sharding and merge validation guards fail fast.
+    for bad_argv, expected_err in (
+        (
+            ["--run-eval", str(tmp_path / "t.json"), "--shard-index", "0"],
+            "must be provided together",
+        ),
+        (
+            [
+                "--run-eval",
+                str(tmp_path / "t.json"),
+                "--shard-index",
+                "2",
+                "--num-shards",
+                "2",
+            ],
+            "--shard-index must be in",
+        ),
+        (
+            ["--merge-eval-shards", str(tmp_path / "s0.json")],
+            "--merge-eval-shards requires --eval-tasks",
+        ),
+        (
+            [
+                "--merge-eval-shards",
+                str(tmp_path / "s0.json"),
+                "--eval-tasks",
+                str(tmp_path / "t.json"),
+                "--output",
+                str(tmp_path / "out.json"),
+                "--dump-transcripts",
+                str(tmp_path / "tr.json"),
+            ],
+            "requires --merge-transcripts",
+        ),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(bad_argv)
+        assert exc.value.code == 2
+        assert expected_err in capsys.readouterr().err
+
+    tasks_file = tmp_path / "tasks4.json"
+    export_task_cohort(
+        tasks_file, families=("modular_exponentiation",), per_family=4, seed=9
+    )
+    with tasks_file.open(encoding="utf-8") as handle:
+        tasks = load_tasks(handle)
+    assert len(tasks) == 4
+    expected_vals = []
+    for task in tasks:
+        assert isinstance(task.checker, IntegerChecker)
+        expected_vals.append(task.checker.expected)
+
+    fake_loader = lambda ref, **kw: (tokenizer, hybrid_model)  # noqa: E731
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", fake_loader)
+    monkeypatch.setattr(runner_mod, "load_local_causal_lm", fake_loader)
+
+    def fake_exec(lang, code, policy, *, timeout=None):
+        for val in expected_vals:
+            if str(val) in code:
+                return ExecutionResult("ok", f"{val}\n", "", 0)
+        return ExecutionResult("ok", "0\n", "", 0)
+
+    monkeypatch.setattr(runner_mod, "execute_program", fake_exec)
+    monkeypatch.setattr(trajectories_mod, "execute_program", fake_exec)
+
+    orig_init = LiveSession.__init__
+
+    def _run_eval_shard(shard_idx: int) -> tuple[Path, Path]:
+        shard_indices = [i for i in range(len(tasks)) if i % 2 == shard_idx]
+        scripts = []
+        for idx in shard_indices:
+            val = expected_vals[idx]
+            scripts.extend(
+                [
+                    f"Final answer: {val}<|im_end|>",
+                    (
+                        f"<tool_call>\n<function=run>\n<parameter=code>\nprint({val})\n"
+                        f"</parameter>\n</function>\n</tool_call>Final answer: {val}<|im_end|>"
+                    ),
+                    (
+                        f"<tool_call>\n<function=run>\n<parameter=code>\nprint({val})\n"
+                        f"</parameter>\n</function>\n</tool_call>Final answer: {val}<|im_end|>"
+                    ),
+                ]
+            )
+        streams = iter(
+            [iter(tokenizer.encode(s, add_special_tokens=False)) for s in scripts]
+        )
+        sessions = 0
+        active = None
+
+        def shard_init(self, model, prompt_ids, **kwargs):
+            nonlocal sessions, active
+            sessions += 1
+            active = next(streams)
+            orig_init(self, model, prompt_ids, **kwargs)
+
+        monkeypatch.setattr(LiveSession, "__init__", shard_init)
+        monkeypatch.setattr(LiveSession, "_next_token", lambda _: next(active))
+
+        shard_out = tmp_path / f"cases.shard{shard_idx}.json"
+        shard_ckpt = tmp_path / f"cases.ckpt.shard{shard_idx}.json"
+        shard_tr = tmp_path / f"transcripts.shard{shard_idx}.json"
+        rc = main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--shard-index",
+                str(shard_idx),
+                "--num-shards",
+                "2",
+                "--checkpoint",
+                str(shard_ckpt),
+                "--dump-transcripts",
+                str(shard_tr),
+                "--output",
+                str(shard_out),
+                "--max-generated-tokens",
+                "256",
+                "--max-calls",
+                "2",
+                "--wall-seconds",
+                "30",
+            ]
+        )
+        assert rc == 0
+        assert sessions == 6
+        assert not shard_ckpt.exists()
+        capsys.readouterr()
+        return shard_out, shard_tr
+
+    s0_out, s0_tr = _run_eval_shard(0)
+    s1_out, s1_tr = _run_eval_shard(1)
+
+    # 2. Merge shards (intentionally passing shard 1 before shard 0) and verify canonical order.
+    merged_out = tmp_path / "merged_cases.json"
+    merged_tr = tmp_path / "merged_transcripts.json"
+    rc = main(
+        [
+            "--merge-eval-shards",
+            str(s1_out),
+            str(s0_out),
+            "--eval-tasks",
+            str(tasks_file),
+            "--merge-transcripts",
+            str(s1_tr),
+            str(s0_tr),
+            "--dump-transcripts",
+            str(merged_tr),
+            "--output",
+            str(merged_out),
+        ]
+    )
+    assert rc == 0
+    merge_report = json.loads(capsys.readouterr().out)
+    assert merge_report["paired_cases"] == 4
+
+    with merged_out.open(encoding="utf-8") as handle:
+        merged_cases = load_case_results(handle)
+    assert len(merged_cases) == 12
+    expected_keys = [
+        (task.case_id, path)
+        for task in tasks
+        for path in ("no_tool", "python_tool", "current_best")
+    ]
+    assert [(c.case_id, c.path) for c in merged_cases] == expected_keys
+    validate_references(tasks, merged_cases)
+
+    t_rows = json.loads(merged_tr.read_text(encoding="utf-8"))["transcripts"]
+    assert [(r["case_id"], r["path"]) for r in t_rows] == expected_keys
+
+    # Duplicate or incomplete shards are rejected by --merge-eval-shards.
+    with pytest.raises(ValueError, match="Duplicate case result"):
+        main(
+            [
+                "--merge-eval-shards",
+                str(s0_out),
+                str(s0_out),
+                "--eval-tasks",
+                str(tasks_file),
+                "--output",
+                str(tmp_path / "dup.json"),
+            ]
+        )
+    with pytest.raises(ValueError, match="Missing case result"):
+        main(
+            [
+                "--merge-eval-shards",
+                str(s0_out),
+                "--eval-tasks",
+                str(tasks_file),
+                "--output",
+                str(tmp_path / "missing.json"),
+            ]
+        )
+
+    # 3. Sharded --collect-trajectories + --merge-trajectories preserve canonical task order.
+    traj_shards = []
+    for shard_idx in (0, 1):
+        shard_indices = [i for i in range(len(tasks)) if i % 2 == shard_idx]
+        scripts = [
+            (
+                f"<tool_call>\n<function=run>\n<parameter=code>\nprint({expected_vals[idx]})\n"
+                f"</parameter>\n</function>\n</tool_call>Final answer: {expected_vals[idx]}<|im_end|>"
+            )
+            for idx in shard_indices
+        ]
+        streams = iter(
+            [iter(tokenizer.encode(s, add_special_tokens=False)) for s in scripts]
+        )
+        active = None
+
+        def collect_init(self, model, prompt_ids, **kwargs):
+            nonlocal active
+            active = next(streams)
+            orig_init(self, model, prompt_ids, **kwargs)
+
+        monkeypatch.setattr(LiveSession, "__init__", collect_init)
+        monkeypatch.setattr(LiveSession, "_next_token", lambda _: next(active))
+
+        shard_traj = tmp_path / f"traj.shard{shard_idx}.jsonl"
+        rc = main(
+            [
+                "--collect-trajectories",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--shard-index",
+                str(shard_idx),
+                "--num-shards",
+                "2",
+                "--num-rollouts",
+                "1",
+                "--seed",
+                "7",
+                "--output",
+                str(shard_traj),
+                "--max-generated-tokens",
+                "256",
+                "--max-calls",
+                "2",
+                "--wall-seconds",
+                "30",
+            ]
+        )
+        assert rc == 0
+        capsys.readouterr()
+        traj_shards.append(shard_traj)
+
+    merged_traj_file = tmp_path / "merged_traj.jsonl"
+    rc = main(
+        [
+            "--merge-trajectories",
+            str(traj_shards[1]),
+            str(traj_shards[0]),
+            "--eval-tasks",
+            str(tasks_file),
+            "--output",
+            str(merged_traj_file),
+        ]
+    )
+    assert rc == 0
+    traj_summary = json.loads(capsys.readouterr().out)
+    assert traj_summary["shards"] == 2
+    assert traj_summary["tasks"] == 4
+    assert traj_summary["saved"] == 4
+    with merged_traj_file.open(encoding="utf-8") as handle:
+        merged_traj = load_trajectories(handle)
+    assert [rec.case_id for rec in merged_traj] == [task.case_id for task in tasks]
+
+
 
