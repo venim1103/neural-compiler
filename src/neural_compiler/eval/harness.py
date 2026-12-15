@@ -923,6 +923,8 @@ def inspect_task_overlap(
 def run_matched(
     tasks: Sequence[Task],
     runners: Mapping[Path, EvaluationHarness],
+    *,
+    on_result: Callable[[CaseResult], None] | None = None,
 ) -> tuple[CaseResult, ...]:
     """Preflight common budgets and task identities before any inference."""
     paths: tuple[Path, ...] = ("no_tool", "python_tool", "current_best")
@@ -930,10 +932,19 @@ def run_matched(
         raise ValueError("Matched evaluation requires all three labelled paths")
     if len({task.case_id for task in tasks}) != len(tasks):
         raise ValueError("Matched tasks must have unique case IDs")
+    if on_result is not None and not callable(on_result):
+        raise ValueError("on_result must be callable or None")
     budget = runners[paths[0]].budgets
     if any(runners[path].budgets != budget for path in paths):
         raise ValueError("Matched paths must use identical resource budgets")
-    return tuple(runners[path].run(task, path) for task in tasks for path in paths)
+    results: list[CaseResult] = []
+    for task in tasks:
+        for path in paths:
+            result = runners[path].run(task, path)
+            results.append(result)
+            if on_result is not None:
+                on_result(result)
+    return tuple(results)
 
 
 def validate_references(

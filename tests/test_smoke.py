@@ -558,6 +558,9 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "baseline_transcripts.json" in out
     assert "grpo_transcripts.json" in out
     assert "dsl_eval_transcripts.json" in out
+    assert "baseline_cases.checkpoint.json" in out
+    assert "grpo_cases.checkpoint.json" in out
+    assert "dsl_eval_cases.checkpoint.json" in out
     dsl_lines = [
         line
         for line in out.splitlines()
@@ -567,6 +570,9 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     dsl_tokens = shlex.split(dsl_lines[0])
     assert dsl_tokens[dsl_tokens.index("--reuse-no-tool-cases") + 1].endswith(
         "grpo_cases.json"
+    )
+    assert dsl_tokens[dsl_tokens.index("--checkpoint") + 1].endswith(
+        "dsl_eval_cases.checkpoint.json"
     )
     grpo_lines = [
         line for line in out.splitlines() if "--train-online-grpo" in line

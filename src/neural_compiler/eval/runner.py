@@ -286,6 +286,88 @@ class _ReusedNoToolHarness:
         return reused
 
 
+def _index_resumed_cases(
+    tasks: Sequence[Task],
+    cases: Sequence[CaseResult],
+    budgets: Budgets,
+    *,
+    reused_no_tool_index: dict[str, CaseResult] | None = None,
+) -> dict[tuple[str, EvalPath], CaseResult]:
+    """Validate and index partial saved CaseResults for mid-eval checkpoint resume."""
+    if not tasks:
+        raise ValueError("Resumed case validation requires at least one task")
+    tasks_by_id = {task.case_id: task for task in tasks}
+    if len(tasks_by_id) != len(tasks):
+        raise ValueError("Matched tasks must have unique case IDs")
+    digests = {case_id: _task_text_digest(task) for case_id, task in tasks_by_id.items()}
+
+    indexed: dict[tuple[str, EvalPath], CaseResult] = {}
+    for case in cases:
+        if not isinstance(case, CaseResult):
+            raise TypeError("resume_cases must contain CaseResult instances")
+        task = tasks_by_id.get(case.case_id)
+        if task is None:
+            raise ValueError(
+                f"Checkpoint case {case.case_id} is not present in active tasks"
+            )
+        key: tuple[str, EvalPath] = (case.case_id, case.path)
+        if key in indexed:
+            raise ValueError(
+                f"Duplicate checkpoint result for {case.case_id}/{case.path}"
+            )
+        if case.family != task.family:
+            raise ValueError(
+                f"Checkpoint family differs for {case.case_id}/{case.path}: "
+                f"{case.family!r} != {task.family!r}"
+            )
+        if case.task_text_sha256 != digests[case.case_id]:
+            raise ValueError(
+                f"Checkpoint task_text_sha256 mismatch for {case.case_id}/{case.path}"
+            )
+        if case.budgets != budgets:
+            raise ValueError(
+                f"Checkpoint budgets differ from active budgets for "
+                f"{case.case_id}/{case.path}"
+            )
+        if case.outcome in ("correct", "wrong_answer", "invalid_answer"):
+            expected_outcome = _answer_outcome(task.checker(case.answer))
+            if case.outcome != expected_outcome:
+                raise ValueError(
+                    f"Checkpoint outcome differs from reference for "
+                    f"{case.case_id}/{case.path}: {case.outcome} != {expected_outcome}"
+                )
+        if (
+            reused_no_tool_index is not None
+            and case.path == "no_tool"
+            and reused_no_tool_index[case.case_id] != case
+        ):
+            raise ValueError(
+                f"Checkpoint no_tool result differs from --reuse-no-tool-cases for "
+                f"{case.case_id}"
+            )
+        indexed[key] = case
+    return indexed
+
+
+class _ResumedHarness:
+    """Return pre-validated checkpoint CaseResults without re-running inference."""
+
+    def __init__(
+        self,
+        inner: EvaluationHarness,
+        resumed_by_key: dict[tuple[str, EvalPath], CaseResult],
+    ) -> None:
+        self.budgets = inner.budgets
+        self._inner = inner
+        self._resumed_by_key = resumed_by_key
+
+    def run(self, task: Task, path: EvalPath) -> CaseResult:
+        cached = self._resumed_by_key.get((task.case_id, path))
+        if cached is not None:
+            return cached
+        return self._inner.run(task, path)
+
+
 def run_matched_model(
     tasks: Sequence[Task],
     tokenizer: PreTrainedTokenizerBase,
@@ -310,6 +392,8 @@ def run_matched_model(
     prompt_mode: PromptMode = "neutral",
     transcript_sink: Callable[[dict[str, object]], None] | None = None,
     reuse_no_tool_cases: Sequence[CaseResult] | None = None,
+    resume_cases: Sequence[CaseResult] | None = None,
+    on_result: Callable[[CaseResult], None] | None = None,
     synchronize: Callable[[], None] | None = None,
 ) -> tuple[CaseResult, ...]:
     """Run matched `no_tool`, `python_tool`, and `current_best` paths on `model`.
@@ -337,11 +421,23 @@ def run_matched_model(
         raise ValueError("current_best_logit_processor must be callable or None")
     if transcript_sink is not None and not callable(transcript_sink):
         raise ValueError("transcript_sink must be callable or None")
+    if on_result is not None and not callable(on_result):
+        raise ValueError("on_result must be callable or None")
     resolved_prompt_mode = _validate_prompt_mode(prompt_mode)
     reused_no_tool_index = (
         None
         if reuse_no_tool_cases is None
         else _index_reusable_no_tool_cases(tasks, reuse_no_tool_cases, budgets)
+    )
+    resumed_index = (
+        None
+        if resume_cases is None
+        else _index_resumed_cases(
+            tasks,
+            resume_cases,
+            budgets,
+            reused_no_tool_index=reused_no_tool_index,
+        )
     )
     best_languages = (
         (current_best_language,)
@@ -427,7 +523,12 @@ def run_matched_model(
             transcript_sink=transcript_sink,
         ),
     }
-    return run_matched(tasks, runners)
+    if resumed_index:
+        runners = {
+            path: _ResumedHarness(runner, resumed_index)  # type: ignore[misc]
+            for path, runner in runners.items()
+        }
+    return run_matched(tasks, runners, on_result=on_result)
 
 
 def export_task_cohort(

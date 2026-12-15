@@ -322,14 +322,17 @@ fi
 DEV_TASKS="${RUN_DIR}/dev_tasks.json"
 EVAL_TASKS="${RUN_DIR}/eval_tasks.json"
 BASELINE_CASES="${RUN_DIR}/baseline_cases.json"
+BASELINE_CHECKPOINT="${RUN_DIR}/baseline_cases.checkpoint.json"
 BASELINE_TRANSCRIPTS="${RUN_DIR}/baseline_transcripts.json"
 SFT_TRAJ="${RUN_DIR}/sft_trajectories.jsonl"
 SFT_LORA="${RUN_DIR}/sft_lora.safetensors"
 GRPO_ROLLOUTS="${RUN_DIR}/grpo_rollouts.jsonl"
 GRPO_LORA="${RUN_DIR}/grpo_lora.safetensors"
 GRPO_CASES="${RUN_DIR}/grpo_cases.json"
+GRPO_CHECKPOINT="${RUN_DIR}/grpo_cases.checkpoint.json"
 GRPO_TRANSCRIPTS="${RUN_DIR}/grpo_transcripts.json"
 DSL_EVAL_CASES="${RUN_DIR}/dsl_eval_cases.json"
+DSL_EVAL_CHECKPOINT="${RUN_DIR}/dsl_eval_cases.checkpoint.json"
 DSL_EVAL_TRANSCRIPTS="${RUN_DIR}/dsl_eval_transcripts.json"
 LOG_DIR="${RUN_DIR}/logs"
 
@@ -464,6 +467,9 @@ if stage_enabled baseline; then
     if [[ "$RESUME" -eq 1 && -s "$BASELINE_CASES" ]]; then
         printf 'Skipping baseline (--resume): %s already exists.\n' "$BASELINE_CASES"
     else
+        if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+            rm -f "$BASELINE_CHECKPOINT"
+        fi
         run_cli_logged "${LOG_DIR}/baseline_report.json" \
             --run-eval "$EVAL_TASKS" \
             "${COMMON_MODEL_FLAGS[@]}" \
@@ -471,6 +477,7 @@ if stage_enabled baseline; then
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
             --current-best-lang "$BASELINE_BEST_LANG" \
             --compiler "$C_COMPILER" \
+            --checkpoint "$BASELINE_CHECKPOINT" \
             --dump-transcripts "$BASELINE_TRANSCRIPTS" \
             --output "$BASELINE_CASES"
     fi
@@ -590,6 +597,9 @@ if stage_enabled eval; then
     if [[ "$RESUME" -eq 1 && -s "$GRPO_CASES" ]]; then
         printf 'Skipping eval (--resume): %s already exists.\n' "$GRPO_CASES"
     else
+        if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+            rm -f "$GRPO_CHECKPOINT"
+        fi
         EVAL_LORA_PATH="$GRPO_LORA"
         if [[ -n "$INIT_LORA" && ! -s "$GRPO_LORA" ]]; then
             EVAL_LORA_PATH="$INIT_LORA"
@@ -602,6 +612,7 @@ if stage_enabled eval; then
             --lora "$EVAL_LORA_PATH" \
             --current-best-lang "$BASELINE_BEST_LANG" \
             --compiler "$C_COMPILER" \
+            --checkpoint "$GRPO_CHECKPOINT" \
             --dump-transcripts "$GRPO_TRANSCRIPTS" \
             --output "$GRPO_CASES"
     fi
@@ -612,6 +623,9 @@ if stage_enabled dsl_eval; then
     if [[ "$RESUME" -eq 1 && -s "$DSL_EVAL_CASES" ]]; then
         printf 'Skipping dsl_eval (--resume): %s already exists.\n' "$DSL_EVAL_CASES"
     else
+        if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+            rm -f "$DSL_EVAL_CHECKPOINT"
+        fi
         DSL_LORA_FLAGS=()
         if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
             DSL_LORA_FLAGS+=(--lora "$GRPO_LORA")
@@ -630,6 +644,7 @@ if stage_enabled dsl_eval; then
             "${DSL_REUSE_FLAGS[@]+"${DSL_REUSE_FLAGS[@]}"}" \
             --current-best-lang dsl \
             --constrain-tool-syntax \
+            --checkpoint "$DSL_EVAL_CHECKPOINT" \
             --dump-transcripts "$DSL_EVAL_TRANSCRIPTS" \
             --output "$DSL_EVAL_CASES"
     fi

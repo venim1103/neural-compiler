@@ -1055,4 +1055,340 @@ def test_cli_reuse_no_tool_cases_validation_and_inference_skip(
     assert "reused" not in t_by_path["current_best"]
 
 
+@pytest.mark.parametrize("transcript_name", ["transcripts.json", "transcripts.jsonl"])
+def test_cli_eval_checkpoint_guards_and_mid_run_resume(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys, transcript_name: str
+):
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.eval.runner as runner_mod
+    from neural_compiler.bridge.session import LiveSession
+    from neural_compiler.eval import dump_case_results, load_tasks, validate_references
+    from neural_compiler.eval.harness import (
+        CaseResult,
+        IntegerChecker,
+        _task_text_digest,
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--checkpoint", str(tmp_path / "ckpt.json")])
+    assert exc.value.code == 2
+    assert "--checkpoint requires --run-eval" in capsys.readouterr().err
+
+    tasks_file = tmp_path / "tasks.json"
+    export_task_cohort(
+        tasks_file, families=("modular_exponentiation",), per_family=2, seed=5
+    )
+    with tasks_file.open(encoding="utf-8") as handle:
+        tasks = load_tasks(handle)
+    assert len(tasks) == 2
+    for task in tasks:
+        assert isinstance(task.checker, IntegerChecker)
+
+    out_file = tmp_path / "cases.json"
+    ckpt_file = tmp_path / "cases.checkpoint.json"
+    transcript_file = tmp_path / transcript_name
+
+    def forbid_load(*args, **kwargs):
+        raise AssertionError("Model must not load for invalid --checkpoint")
+
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", forbid_load)
+
+    # Distinct path checks fail before loading the model.
+    with pytest.raises(ValueError, match="distinct file path from --output"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(out_file),
+                "--checkpoint",
+                str(out_file),
+            ]
+        )
+    with pytest.raises(ValueError, match="distinct file path from --dump-transcripts"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(out_file),
+                "--dump-transcripts",
+                str(transcript_file),
+                "--checkpoint",
+                str(transcript_file),
+            ]
+        )
+
+    # Mismatched budgets or tampered digest in an existing checkpoint fail pre-load.
+    budgets = Budgets(
+        generated_tokens=256,
+        turn_tokens=256,
+        calls=2,
+        wall_seconds=30.0,
+        execution_seconds=20.0,
+    )
+    bad_ckpt = tmp_path / "bad_ckpt.json"
+    bad_case = CaseResult(
+        case_id=tasks[0].case_id,
+        family=tasks[0].family,
+        path="no_tool",
+        outcome="budget_exhausted",
+        diagnostic="x",
+        answer="",
+        elapsed_seconds=1.0,
+        generated_tokens=1,
+        injected_tokens=0,
+        calls=(),
+        prompt_tokens=10,
+        task_text_sha256="0" * 64,
+        budgets=budgets,
+    )
+    with bad_ckpt.open("w", encoding="utf-8") as handle:
+        dump_case_results((bad_case,), handle)
+    with pytest.raises(ValueError, match="Checkpoint task_text_sha256 mismatch"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(out_file),
+                "--checkpoint",
+                str(bad_ckpt),
+                "--max-generated-tokens",
+                "256",
+                "--max-calls",
+                "2",
+                "--wall-seconds",
+                "30",
+            ]
+        )
+    valid_digest_ckpt = tmp_path / "valid_digest_ckpt.json"
+    valid_digest_case = CaseResult(
+        case_id=tasks[0].case_id,
+        family=tasks[0].family,
+        path="no_tool",
+        outcome="budget_exhausted",
+        diagnostic="x",
+        answer="",
+        elapsed_seconds=1.0,
+        generated_tokens=1,
+        injected_tokens=0,
+        calls=(),
+        prompt_tokens=10,
+        task_text_sha256=_task_text_digest(tasks[0]),
+        budgets=budgets,
+    )
+    with valid_digest_ckpt.open("w", encoding="utf-8") as handle:
+        dump_case_results((valid_digest_case,), handle)
+    with pytest.raises(ValueError, match="Checkpoint budgets differ"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(out_file),
+                "--checkpoint",
+                str(valid_digest_ckpt),
+                "--max-generated-tokens",
+                "64",
+                "--max-calls",
+                "2",
+                "--wall-seconds",
+                "30",
+            ]
+        )
+
+    # Build deterministic scripts for all 6 (task, path) pairs.
+    expected_by_task = [task.checker.expected for task in tasks]
+
+    def _scripts_for(expected_val: int) -> list[str]:
+        return [
+            f"Final answer: {expected_val}<|im_end|>",
+            (
+                f"<tool_call>\n<function=run>\n<parameter=code>\nprint({expected_val})\n"
+                f"</parameter>\n</function>\n</tool_call>Final answer: {expected_val}<|im_end|>"
+            ),
+            (
+                f"<tool_call>\n<function=run>\n<parameter=code>\nprint({expected_val})\n"
+                f"</parameter>\n</function>\n</tool_call>Final answer: {expected_val}<|im_end|>"
+            ),
+        ]
+
+    all_scripts = _scripts_for(expected_by_task[0]) + _scripts_for(expected_by_task[1])
+
+    fake_loader = lambda ref, **kw: (tokenizer, hybrid_model)  # noqa: E731
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", fake_loader)
+    monkeypatch.setattr(runner_mod, "load_local_causal_lm", fake_loader)
+    monkeypatch.setattr(
+        runner_mod,
+        "execute_program",
+        lambda lang, code, policy, *, timeout=None: ExecutionResult(
+            "ok",
+            f"{expected_by_task[0] if str(expected_by_task[0]) in code else expected_by_task[1]}\n",
+            "",
+            0,
+        ),
+    )
+
+    # Run 1: crash on the 3rd LiveSession (after 2 of 6 case-paths are checkpointed).
+    run1_streams = iter(
+        [iter(tokenizer.encode(s, add_special_tokens=False)) for s in all_scripts[:2]]
+    )
+    run1_sessions = 0
+    active_stream = None
+    orig_init = LiveSession.__init__
+
+    def flaky_init(self, model, prompt_ids, **kwargs):
+        nonlocal run1_sessions, active_stream
+        run1_sessions += 1
+        if run1_sessions == 3:
+            raise RuntimeError("simulated mid-eval T4 disconnect")
+        active_stream = next(run1_streams)
+        orig_init(self, model, prompt_ids, **kwargs)
+
+    monkeypatch.setattr(LiveSession, "__init__", flaky_init)
+    monkeypatch.setattr(LiveSession, "_next_token", lambda _: next(active_stream))
+
+    cli_args = [
+        "--run-eval",
+        str(tasks_file),
+        "--model",
+        "/fake/qwen",
+        "--checkpoint",
+        str(ckpt_file),
+        "--dump-transcripts",
+        str(transcript_file),
+        "--output",
+        str(out_file),
+        "--max-generated-tokens",
+        "256",
+        "--max-calls",
+        "2",
+        "--wall-seconds",
+        "30",
+    ]
+    with pytest.raises(RuntimeError, match="simulated mid-eval T4 disconnect"):
+        main(cli_args)
+
+    assert not out_file.exists()
+    assert ckpt_file.is_file()
+    assert not list(tmp_path.glob(".*.tmp.*"))
+    with ckpt_file.open(encoding="utf-8") as handle:
+        partial_cases = load_case_results(handle)
+    assert len(partial_cases) == 2
+    assert [(c.case_id, c.path) for c in partial_cases] == [
+        (tasks[0].case_id, "no_tool"),
+        (tasks[0].case_id, "python_tool"),
+    ]
+
+    # Run 2: resume from checkpoint; only the 4 remaining case-paths invoke LiveSession.
+    run2_streams = iter(
+        [iter(tokenizer.encode(s, add_special_tokens=False)) for s in all_scripts[2:]]
+    )
+    run2_sessions = 0
+
+    def resumed_init(self, model, prompt_ids, **kwargs):
+        nonlocal run2_sessions, active_stream
+        run2_sessions += 1
+        active_stream = next(run2_streams)
+        orig_init(self, model, prompt_ids, **kwargs)
+
+    monkeypatch.setattr(LiveSession, "__init__", resumed_init)
+
+    rc = main(cli_args)
+    assert rc == 0
+    assert run2_sessions == 4
+    assert not ckpt_file.exists()
+    assert out_file.is_file()
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["paired_cases"] == 2
+    assert "Resuming --run-eval" in captured.err
+
+    with out_file.open(encoding="utf-8") as handle:
+        final_cases = load_case_results(handle)
+    assert len(final_cases) == 6
+    assert final_cases[:2] == partial_cases
+    assert all(case.outcome == "correct" for case in final_cases)
+    validate_references(tasks, final_cases)
+
+    if transcript_name.endswith(".json"):
+        t_rows = json.loads(transcript_file.read_text(encoding="utf-8"))["transcripts"]
+    else:
+        t_rows = [
+            json.loads(line)
+            for line in transcript_file.read_text(encoding="utf-8").splitlines()
+        ]
+    assert len(t_rows) == 6
+    assert len({(row["case_id"], row["path"]) for row in t_rows}) == 6
+
+    # Verify checkpoint + --reuse-no-tool-cases rejects conflicting cached no_tool.
+    prev_no_tool = CaseResult(
+        case_id=tasks[0].case_id,
+        family=tasks[0].family,
+        path="no_tool",
+        outcome="budget_exhausted",
+        diagnostic="limit",
+        answer="",
+        elapsed_seconds=5.0,
+        generated_tokens=256,
+        injected_tokens=0,
+        calls=(),
+        prompt_tokens=20,
+        task_text_sha256=_task_text_digest(tasks[0]),
+        budgets=budgets,
+    )
+    prev_no_tool_1 = CaseResult(
+        case_id=tasks[1].case_id,
+        family=tasks[1].family,
+        path="no_tool",
+        outcome="budget_exhausted",
+        diagnostic="limit",
+        answer="",
+        elapsed_seconds=5.0,
+        generated_tokens=256,
+        injected_tokens=0,
+        calls=(),
+        prompt_tokens=20,
+        task_text_sha256=_task_text_digest(tasks[1]),
+        budgets=budgets,
+    )
+    reuse_file = tmp_path / "reuse_prev.json"
+    with reuse_file.open("w", encoding="utf-8") as handle:
+        dump_case_results((prev_no_tool, prev_no_tool_1), handle)
+    conflict_ckpt = tmp_path / "conflict.checkpoint.json"
+    with conflict_ckpt.open("w", encoding="utf-8") as handle:
+        dump_case_results((partial_cases[0],), handle)
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", forbid_load)
+    with pytest.raises(ValueError, match="differs from --reuse-no-tool-cases"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--reuse-no-tool-cases",
+                str(reuse_file),
+                "--checkpoint",
+                str(conflict_ckpt),
+                "--output",
+                str(tmp_path / "conflict_out.json"),
+                "--max-generated-tokens",
+                "256",
+                "--max-calls",
+                "2",
+                "--wall-seconds",
+                "30",
+            ]
+        )
+
+
 

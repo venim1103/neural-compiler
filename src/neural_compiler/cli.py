@@ -4,11 +4,81 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
 from neural_compiler import __version__
+
+
+def _write_json_atomic(path: Path, payload: object) -> None:
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True, allow_nan=False)
+            handle.write("\n")
+            handle.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _write_case_results_atomic(path: Path, results: object) -> None:
+    from neural_compiler.eval import dump_case_results
+
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as handle:
+            dump_case_results(results, handle)  # type: ignore[arg-type]
+            handle.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _load_existing_transcripts(
+    path: Path, keep_keys: set[tuple[str, str]]
+) -> list[dict[str, object]]:
+    """Recover prior transcript records matching resumed `(case_id, path)` keys."""
+    if not keep_keys or not path.is_file():
+        return []
+    raw_entries: list[object] = []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    if path.suffix.lower() == ".json":
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            return []
+        if isinstance(payload, dict) and isinstance(payload.get("transcripts"), list):
+            raw_entries = payload["transcripts"]
+    else:
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                raw_entries.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+
+    deduped: dict[tuple[str, str], dict[str, object]] = {}
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        case_id = entry.get("case_id")
+        eval_path = entry.get("path")
+        if isinstance(case_id, str) and isinstance(eval_path, str):
+            key = (case_id, eval_path)
+            if key in keep_keys:
+                deduped[key] = entry
+    return list(deduped.values())
 
 
 def _read_program(path: Path) -> str:
@@ -226,6 +296,13 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         metavar="FILE",
         help="Reuse pre-validated `no_tool` CaseResults from an earlier schema-v1 cases JSON file during --run-eval instead of re-running unconstrained no_tool inference",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Optional schema-v1 JSON checkpoint file for --run-eval; atomically saves after each completed case/path, resumes automatically if present, and removes itself once --output is written",
     )
     parser.add_argument(
         "--sft-only",
@@ -499,6 +576,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--dump-transcripts requires --run-eval")
     if args.reuse_no_tool_cases is not None and args.run_eval is None:
         parser.error("--reuse-no-tool-cases requires --run-eval")
+    if args.checkpoint is not None and args.run_eval is None:
+        parser.error("--checkpoint requires --run-eval")
     if args.languages is not None and not rollout_action:
         parser.error(
             "--languages requires --collect-trajectories or --train-online-grpo"
@@ -620,7 +699,7 @@ def main(argv: list[str] | None = None) -> int:
         from neural_compiler.bridge import BridgePolicy
         from neural_compiler.eval import (
             Budgets,
-            dump_case_results,
+            CaseResult,
             load_case_results,
             load_local_causal_lm,
             load_tasks,
@@ -628,7 +707,10 @@ def main(argv: list[str] | None = None) -> int:
             run_matched_model,
             validate_references,
         )
-        from neural_compiler.eval.runner import _index_reusable_no_tool_cases
+        from neural_compiler.eval.runner import (
+            _index_resumed_cases,
+            _index_reusable_no_tool_cases,
+        )
 
         budget_kwargs: dict[str, object] = {"execution_seconds": args.timeout}
         if args.max_generated_tokens is not None:
@@ -643,6 +725,7 @@ def main(argv: list[str] | None = None) -> int:
         for dest, label in (
             (args.output, "--output"),
             (args.dump_transcripts, "--dump-transcripts"),
+            (args.checkpoint, "--checkpoint"),
         ):
             if dest is None:
                 continue
@@ -661,9 +744,30 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(
                 "--dump-transcripts must be a distinct file path from --output"
             )
+        if args.checkpoint is not None:
+            resolved_ckpt = args.checkpoint.resolve()
+            if resolved_ckpt == args.output.resolve():
+                raise ValueError(
+                    "--checkpoint must be a distinct file path from --output"
+                )
+            if (
+                args.dump_transcripts is not None
+                and resolved_ckpt == args.dump_transcripts.resolve()
+            ):
+                raise ValueError(
+                    "--checkpoint must be a distinct file path from --dump-transcripts"
+                )
+            if (
+                args.reuse_no_tool_cases is not None
+                and resolved_ckpt == args.reuse_no_tool_cases.resolve()
+            ):
+                raise ValueError(
+                    "--checkpoint must be a distinct file path from --reuse-no-tool-cases"
+                )
         with args.run_eval.open(encoding="utf-8") as source:
             tasks = load_tasks(source)
         reused_no_tool_cases = None
+        reused_no_tool_index = None
         if args.reuse_no_tool_cases is not None:
             if not args.reuse_no_tool_cases.is_file():
                 raise FileNotFoundError(
@@ -671,7 +775,23 @@ def main(argv: list[str] | None = None) -> int:
                 )
             with args.reuse_no_tool_cases.open(encoding="utf-8") as reuse_source:
                 reused_no_tool_cases = load_case_results(reuse_source)
-            _index_reusable_no_tool_cases(tasks, reused_no_tool_cases, budgets)
+            reused_no_tool_index = _index_reusable_no_tool_cases(
+                tasks, reused_no_tool_cases, budgets
+            )
+        resumed_cases: tuple[CaseResult, ...] | None = None
+        if (
+            args.checkpoint is not None
+            and args.checkpoint.is_file()
+            and args.checkpoint.stat().st_size > 0
+        ):
+            with args.checkpoint.open(encoding="utf-8") as ckpt_source:
+                resumed_cases = load_case_results(ckpt_source)
+            _index_resumed_cases(
+                tasks,
+                resumed_cases,
+                budgets,
+                reused_no_tool_index=reused_no_tool_index,
+            )
         tokenizer, model = load_local_causal_lm(
             args.model,
             device_map=args.device_map,
@@ -694,31 +814,80 @@ def main(argv: list[str] | None = None) -> int:
             best_constraint = ToolCallSyntaxConstraint(
                 tokenizer, allowed_languages=(best_lang,)
             )
+        checkpoint_results: list[CaseResult] = list(resumed_cases or ())
+        checkpoint_keys: set[tuple[str, str]] = {
+            (case.case_id, case.path) for case in checkpoint_results
+        }
+        total_expected = len(tasks) * 3
+        if args.checkpoint is not None and checkpoint_keys:
+            print(
+                f"[checkpoint] Resuming --run-eval from {args.checkpoint}: "
+                f"{len(checkpoint_keys)}/{total_expected} case-paths already completed.",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        def _on_eval_result(result: CaseResult) -> None:
+            if args.checkpoint is None:
+                return
+            key = (result.case_id, result.path)
+            if key in checkpoint_keys:
+                return
+            checkpoint_keys.add(key)
+            checkpoint_results.append(result)
+            _write_case_results_atomic(args.checkpoint, checkpoint_results)
+            print(
+                f"[checkpoint] Saved {len(checkpoint_keys)}/{total_expected} "
+                f"({result.case_id} [{result.path}] -> {result.outcome})",
+                file=sys.stderr,
+                flush=True,
+            )
+
         with ExitStack() as stack:
             transcript_sink = None
             if args.dump_transcripts is not None:
-                transcript_handle = stack.enter_context(
-                    args.dump_transcripts.open("w", encoding="utf-8")
+                preserved_transcripts = (
+                    _load_existing_transcripts(args.dump_transcripts, checkpoint_keys)
+                    if checkpoint_keys
+                    else []
                 )
                 if args.dump_transcripts.suffix.lower() == ".json":
-                    transcript_records: list[dict[str, object]] = []
+                    transcript_records: list[dict[str, object]] = list(
+                        preserved_transcripts
+                    )
+                    wrote_json_transcript = False
 
                     def _flush_json_transcripts() -> None:
-                        json.dump(
+                        nonlocal wrote_json_transcript
+                        _write_json_atomic(
+                            args.dump_transcripts,
                             {
                                 "schema_version": 1,
                                 "transcripts": transcript_records,
                             },
-                            transcript_handle,
-                            sort_keys=True,
-                            allow_nan=False,
                         )
-                        transcript_handle.write("\n")
-                        transcript_handle.flush()
+                        wrote_json_transcript = True
 
-                    stack.callback(_flush_json_transcripts)
-                    transcript_sink = transcript_records.append
+                    def _append_json_transcript(record: dict[str, object]) -> None:
+                        transcript_records.append(record)
+                        _flush_json_transcripts()
+
+                    def _ensure_json_transcript() -> None:
+                        if not wrote_json_transcript:
+                            _flush_json_transcripts()
+
+                    stack.callback(_ensure_json_transcript)
+                    transcript_sink = _append_json_transcript
                 else:
+                    transcript_handle = stack.enter_context(
+                        args.dump_transcripts.open("w", encoding="utf-8")
+                    )
+                    for prior in preserved_transcripts:
+                        transcript_handle.write(
+                            json.dumps(prior, sort_keys=True, allow_nan=False) + "\n"
+                        )
+                    if preserved_transcripts:
+                        transcript_handle.flush()
 
                     def _write_transcript(record: dict[str, object]) -> None:
                         transcript_handle.write(
@@ -739,9 +908,12 @@ def main(argv: list[str] | None = None) -> int:
                 prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
                 transcript_sink=transcript_sink,
                 reuse_no_tool_cases=reused_no_tool_cases,
+                resume_cases=resumed_cases,
+                on_result=_on_eval_result if args.checkpoint is not None else None,
             )
-        with args.output.open("w", encoding="utf-8") as destination:
-            dump_case_results(results, destination)
+        _write_case_results_atomic(args.output, results)
+        if args.checkpoint is not None:
+            args.checkpoint.unlink(missing_ok=True)
         report = matched_report(results)
         report["reference_validation"] = validate_references(tasks, results)
         print(json.dumps(report, allow_nan=False))
