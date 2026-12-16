@@ -164,6 +164,13 @@ def _build_c_compile_command(
     return base
 
 
+_INT128_HINT = (
+    "Hint: __int128 is not supported in strict C99/tcc; "
+    "use int64_t/uint64_t (long long) with a modular addition/doubling mulmod helper "
+    "to avoid 64-bit multiplication overflow."
+)
+
+
 def run_c(
     code: str,
     timeout: float = 20,
@@ -195,6 +202,18 @@ def run_c(
                 compile_seccomp=compile_seccomp,
                 cgroup=cgroup,
                 sandbox=sandbox_mode,
+            )
+        if (
+            result.status == "compile_error"
+            and ("__int128" in code or "__int128" in result.stderr)
+            and _INT128_HINT not in result.stderr
+        ):
+            stderr = f"{result.stderr}\n{_INT128_HINT}".strip()
+            result = ExecutionResult(
+                result.status,
+                result.stdout,
+                stderr,
+                result.returncode,
             )
         return result
     except OSError as exc:

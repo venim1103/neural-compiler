@@ -709,6 +709,14 @@ def test_container_sandbox_opt_in_limits_seccomp_and_no_auto_fallback(
     cli_out = json.loads(capsys.readouterr().out)
     assert cli_out["status"] == "ok" and cli_out["stdout"] == "42\n"
 
+    # 7b. Container stderr canonicalizes randomized temp paths to /work for deterministic retries.
+    err1 = run_python("raise RuntimeError('boom')\n", timeout=5, sandbox="container")
+    err2 = run_python("raise RuntimeError('boom')\n", timeout=5, sandbox="container")
+    assert err1.status == "runtime_error" and err2.status == "runtime_error"
+    assert 'File "/work/prog.py"' in err1.stderr
+    assert "neural-compiler-" not in err1.stderr
+    assert err1.stderr == err2.stderr
+
     # 8. Seccomp BPF enforcement works in container mode (native launcher + Python fallback).
     if ctypes.util.find_library("seccomp") is not None:
         compute_policy = candidate_python_compute_policy()

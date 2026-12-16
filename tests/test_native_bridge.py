@@ -373,6 +373,37 @@ def test_run_c_supports_tcc_fast_path_inside_jail(monkeypatch) -> None:
     assert commands[1] == ["/work/prog"]
 
 
+def test_run_c_appends_actionable_int128_hint_on_compile_error(monkeypatch) -> None:
+    from neural_compiler.bridge import native
+
+    def fake_run_jailed(command, workdir, timeout=20, **kwargs):
+        return ExecutionResult(
+            "runtime_error",
+            stderr="/work/prog.c:2: error: '__int128' undeclared",
+            returncode=1,
+        )
+
+    monkeypatch.setattr(native, "run_jailed", fake_run_jailed)
+    res = run_c("int main(void){ __int128 x = 1; return (int)x; }", compiler="tcc")
+    assert res.status == "compile_error"
+    assert "'__int128' undeclared" in res.stderr
+    assert "Hint: __int128 is not supported in strict C99/tcc" in res.stderr
+    assert "mulmod" in res.stderr
+
+    # Ordinary compile errors without __int128 remain untouched.
+    def fake_other_error(command, workdir, timeout=20, **kwargs):
+        return ExecutionResult(
+            "runtime_error",
+            stderr="/work/prog.c:1: error: ';' expected",
+            returncode=1,
+        )
+
+    monkeypatch.setattr(native, "run_jailed", fake_other_error)
+    other = run_c("int main(void){ return 0 }", compiler="tcc")
+    assert other.status == "compile_error"
+    assert "Hint: __int128" not in other.stderr
+
+
 def test_native_bridge_real_jail_when_toolchain_available() -> None:
     if shutil.which("bwrap") is None or shutil.which("gcc") is None:
         pytest.skip("bwrap or gcc unavailable on runner")

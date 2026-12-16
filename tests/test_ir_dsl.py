@@ -476,6 +476,103 @@ def solve():
     assert or_res.status == "ok" and int(or_res.stdout.strip()) == 570, or_res
 
 
+def test_r1_dsl_1d_lists_checked_overflow_and_actionable_diagnostics() -> None:
+    # 1. Actionable diagnostics for shadowed intrinsics, float literals, imports, and list misuse.
+    with pytest.raises(DSLCompileError, match="remove the def and call gcd"):
+        compile_dsl_to_wat("def gcd(a, b):\n    return a\ngcd(4, 2)\n")
+    with pytest.raises(DSLCompileError, match="isqrt"):
+        compile_dsl_to_wat("n = 9\nint_root = n ** 0.5\nint_root\n")
+    with pytest.raises(DSLCompileError, match="no imports needed"):
+        compile_dsl_to_wat("import math\nmath.gcd(4, 2)\n")
+    with pytest.raises(DSLCompileError, match="Nested lists"):
+        compile_dsl_to_wat("xs = [[1, 2]]\n0\n")
+    with pytest.raises(DSLCompileError, match="cannot be used as a scalar"):
+        compile_dsl_to_wat("xs = [1, 2]\nprint(xs)\n")
+    with pytest.raises(DSLCompileError, match="cannot change type"):
+        compile_dsl_to_wat("xs = [1, 2]\nxs = 5\nprint(xs)\n")
+
+    # Scalar-only programs should not emit linear memory boilerplate.
+    scalar_wat = compile_dsl_to_wat("powmod(2, 10, 1000)\n")
+    assert "(memory " not in scalar_wat
+
+    _require_jail_and_wasmtime()
+
+    # 2. 1D integer lists: literals, [v] * n, indexing (pos/neg), mutation, augassign,
+    #    append/pop, len/sum, forward & reversed iteration (including continue/break).
+    list_cases: list[tuple[str, str]] = [
+        # Continued fraction [2; 1, 1, 2] -> 13/5 via reversed(list).
+        (
+            """
+cf = [2, 1, 1, 2]
+num = 1
+den = 0
+for a in reversed(cf):
+    num, den = a * num + den, num
+print(num, den)
+""",
+            "13 5",
+        ),
+        # DP array with [0] * n, negative indexing, augmented index assignment, and sum/len.
+        (
+            """
+dp = [0] * 10
+dp[0] = 1
+dp[1] = 1
+for i in range(2, len(dp)):
+    dp[i] = dp[i - 1] + dp[i - 2]
+dp[-1] += 100
+print(dp[-1], sum(dp))
+""",
+            "155 243",
+        ),
+        # Dynamic growth via append/pop (exceeding initial capacity 4) and inline list iteration.
+        (
+            """
+xs = []
+for i in range(1, 13):
+    xs.append(i * i)
+last = xs.pop()
+total = 0
+for v in xs:
+    if v == 16:
+        continue
+    total += v
+for v in [10, 20, 30]:
+    total += v
+print(last, len(xs), total)
+""",
+            f"144 11 {sum(i * i for i in range(1, 12) if i * i != 16) + 60}",
+        ),
+    ]
+    for source, expected in list_cases:
+        res = run_dsl(source, timeout=10)
+        assert res.status == "ok", (source, res)
+        assert res.stdout.strip() == expected, (source, res)
+
+    # Out-of-bounds list indexing traps safely.
+    oob = run_dsl("xs = [1, 2, 3]\nprint(xs[3])\n", timeout=10)
+    assert oob.status == "runtime_error", oob
+    neg_oob = run_dsl("xs = [1, 2, 3]\nprint(xs[-4])\n", timeout=10)
+    assert neg_oob.status == "runtime_error", neg_oob
+
+    # 3. Checked signed 64-bit arithmetic traps on overflow instead of silently wrapping.
+    for overflow_src in (
+        "a = 9223372036854775807\nprint(a + 1)\n",
+        "a = -9223372036854775808\nprint(a - 1)\n",
+        "a = -9223372036854775808\nprint(-a)\n",
+        "a = 10000000000\nprint(a * a)\n",
+        "print(2 ** 63)\n",
+        "print(comb(100, 50))\n",
+    ):
+        ov_res = run_dsl(overflow_src, timeout=10)
+        assert ov_res.status == "runtime_error", (overflow_src, ov_res)
+
+    # Boundary non-overflowing powers (2**62 and (-2)**63 == INT64_MIN) succeed.
+    pow_ok = run_dsl("print(2 ** 62, (-2) ** 63)\n", timeout=10)
+    assert pow_ok.status == "ok", pow_ok
+    assert pow_ok.stdout.strip() == f"{1 << 62} {-(1 << 63)}"
+
+
 def test_tool_call_syntax_constraint_ignores_prompt_tool_call_tokens(
     tokenizer, hybrid_model
 ) -> None:

@@ -406,10 +406,12 @@ def _build_system_prompt(
             "Solve the task by immediately calling the run tool with a short, "
             "top-level dsl script that ends with print(result) for one 64-bit "
             "integer or print(a, b) for multiple 64-bit integers (e.g., numerator "
-            "and denominator). Use only scalar 64-bit integer variables, simple "
-            "loops, and built-in i64 intrinsics directly without redefining them "
+            "and denominator). Use signed 64-bit integers, 1D integer lists "
+            "([1, 2], [0] * n, len, sum, xs[i], append, pop, for x in xs or "
+            "reversed(xs)), integer-only ops ('//' and isqrt, no floats), and "
+            "built-in i64 intrinsics directly without redefining them "
             "(abs, min, max, gcd, lcm, powmod, modinv, isqrt, comb, fibmod; no "
-            "def helpers, imports, lists, tuples, dicts, or strings). If the task "
+            "def helpers, imports, floats, tuples, dicts, or strings). If the task "
             "asks for a result modulo M, apply % M at every intermediate step to "
             "avoid signed 64-bit overflow. Do not do arithmetic by hand or write "
             "markdown code blocks. After receiving the tool result, immediately "
@@ -422,18 +424,26 @@ def _build_system_prompt(
     )
     dsl_clause = (
         " For dsl, write a top-level script ending with print(result) or "
-        "print(a, b) for 64-bit integers using only scalar 64-bit integer "
-        "variables, simple loops, and built-in i64 intrinsics directly "
+        "print(a, b) for 64-bit integers using signed 64-bit integers, 1D "
+        "integer lists ([1, 2], [0] * n, len, sum, xs[i], append, pop, "
+        "for x in xs or reversed(xs)), integer-only ops ('//' and isqrt, no "
+        "floats), and built-in i64 intrinsics directly without redefining them "
         "(abs, min, max, gcd, lcm, powmod, modinv, isqrt, comb, fibmod; no "
-        "def helpers, imports, lists, tuples, dicts, or strings); if the task "
+        "def helpers, imports, floats, tuples, dicts, or strings); if the task "
         "asks for a result modulo M, apply % M at every intermediate step to "
         "avoid signed 64-bit overflow."
         if "dsl" in allowed_languages
         else ""
     )
+    c_clause = (
+        " For c, write strict C99 using int64_t/long long (do not use __int128; "
+        "use a modular addition/doubling loop if products can exceed 64 bits)."
+        if "c" in allowed_languages
+        else ""
+    )
     return (
         f"Solve the task by immediately calling the run tool with a short {lang_hint} "
-        f"program that prints only the final result.{dsl_clause} Do not do arithmetic by hand or "
+        f"program that prints only the final result.{dsl_clause}{c_clause} Do not do arithmetic by hand or "
         "write markdown code blocks. After receiving the tool result, immediately "
         f"respond with Final answer: {task.answer_format}."
     )

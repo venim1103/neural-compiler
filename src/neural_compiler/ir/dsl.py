@@ -101,8 +101,47 @@ _HELPER_WAT: dict[str, tuple[tuple[str, ...], str]] = {
         """  (func $__max2 (param $a i64) (param $b i64) (result i64)
     (select (local.get $a) (local.get $b) (i64.ge_s (local.get $a) (local.get $b))))""",
     ),
-    "__ipow": (
+    "__add_checked": (
         (),
+        """  (func $__add_checked (param $a i64) (param $b i64) (result i64)
+    (local $r i64)
+    (local.set $r (i64.add (local.get $a) (local.get $b)))
+    (if (i64.lt_s (i64.and (i64.xor (local.get $a) (local.get $r))
+                           (i64.xor (local.get $b) (local.get $r)))
+                  (i64.const 0))
+      (then (unreachable)))
+    (local.get $r))""",
+    ),
+    "__sub_checked": (
+        (),
+        """  (func $__sub_checked (param $a i64) (param $b i64) (result i64)
+    (local $r i64)
+    (local.set $r (i64.sub (local.get $a) (local.get $b)))
+    (if (i64.lt_s (i64.and (i64.xor (local.get $a) (local.get $b))
+                           (i64.xor (local.get $a) (local.get $r)))
+                  (i64.const 0))
+      (then (unreachable)))
+    (local.get $r))""",
+    ),
+    "__mul_checked": (
+        (),
+        """  (func $__mul_checked (param $a i64) (param $b i64) (result i64)
+    (local $r i64)
+    (if (i32.or (i64.eqz (local.get $a)) (i64.eqz (local.get $b)))
+      (then (return (i64.const 0))))
+    (if (i32.or
+          (i32.and (i64.eq (local.get $a) (i64.const -9223372036854775808))
+                   (i64.eq (local.get $b) (i64.const -1)))
+          (i32.and (i64.eq (local.get $b) (i64.const -9223372036854775808))
+                   (i64.eq (local.get $a) (i64.const -1))))
+      (then (unreachable)))
+    (local.set $r (i64.mul (local.get $a) (local.get $b)))
+    (if (i64.ne (i64.div_s (local.get $r) (local.get $a)) (local.get $b))
+      (then (unreachable)))
+    (local.get $r))""",
+    ),
+    "__ipow": (
+        ("__mul_checked",),
         """  (func $__ipow (param $base i64) (param $exp i64) (result i64)
     (local $res i64)
     (if (i64.lt_s (local.get $exp) (i64.const 0)) (then (unreachable)))
@@ -111,9 +150,10 @@ _HELPER_WAT: dict[str, tuple[tuple[str, ...], str]] = {
       (loop $loop
         (br_if $done (i64.le_s (local.get $exp) (i64.const 0)))
         (if (i64.ne (i64.and (local.get $exp) (i64.const 1)) (i64.const 0))
-          (then (local.set $res (i64.mul (local.get $res) (local.get $base)))))
-        (local.set $base (i64.mul (local.get $base) (local.get $base)))
+          (then (local.set $res (call $__mul_checked (local.get $res) (local.get $base)))))
         (local.set $exp (i64.shr_u (local.get $exp) (i64.const 1)))
+        (br_if $done (i64.eqz (local.get $exp)))
+        (local.set $base (call $__mul_checked (local.get $base) (local.get $base)))
         (br $loop)))
     (local.get $res))""",
     ),
@@ -178,7 +218,7 @@ _HELPER_WAT: dict[str, tuple[tuple[str, ...], str]] = {
     (local.get $a))""",
     ),
     "__lcm": (
-        ("__abs", "__gcd"),
+        ("__abs", "__gcd", "__mul_checked"),
         """  (func $__lcm (param $a i64) (param $b i64) (result i64)
     (local $g i64)
     (if (i32.or (i64.eqz (local.get $a)) (i64.eqz (local.get $b)))
@@ -186,7 +226,7 @@ _HELPER_WAT: dict[str, tuple[tuple[str, ...], str]] = {
     (local.set $a (call $__abs (local.get $a)))
     (local.set $b (call $__abs (local.get $b)))
     (local.set $g (call $__gcd (local.get $a) (local.get $b)))
-    (i64.mul (i64.div_u (local.get $a) (local.get $g)) (local.get $b)))""",
+    (call $__mul_checked (i64.div_u (local.get $a) (local.get $g)) (local.get $b)))""",
     ),
     "__modinv": (
         ("__mod",),
@@ -246,7 +286,7 @@ _HELPER_WAT: dict[str, tuple[tuple[str, ...], str]] = {
     (local.get $ans))""",
     ),
     "__comb": (
-        ("__gcd",),
+        ("__gcd", "__mul_checked"),
         """  (func $__comb (param $n i64) (param $k i64) (result i64)
     (local $res i64)
     (local $i i64)
@@ -269,7 +309,7 @@ _HELPER_WAT: dict[str, tuple[tuple[str, ...], str]] = {
         (local.set $g (call $__gcd (local.get $num) (local.get $den)))
         (local.set $num (i64.div_u (local.get $num) (local.get $g)))
         (local.set $den (i64.div_u (local.get $den) (local.get $g)))
-        (local.set $res (i64.mul (i64.div_u (local.get $res) (local.get $den)) (local.get $num)))
+        (local.set $res (call $__mul_checked (i64.div_u (local.get $res) (local.get $den)) (local.get $num)))
         (local.set $i (i64.add (local.get $i) (i64.const 1)))
         (br $loop)))
     (local.get $res))""",
@@ -321,7 +361,198 @@ _HELPER_WAT: dict[str, tuple[tuple[str, ...], str]] = {
         (br $loop)))
     (local.get $a))""",
     ),
+    "__alloc_bytes": (
+        (),
+        """  (func $__alloc_bytes (param $bytes i32) (result i32)
+    (local $ptr i32)
+    (local $end i32)
+    (local $cur_bytes i32)
+    (local $need_pages i32)
+    (if (i32.or (i32.lt_s (local.get $bytes) (i32.const 0))
+                (i32.gt_u (local.get $bytes) (i32.const 67108864)))
+      (then (unreachable)))
+    (local.set $bytes (i32.and (i32.add (local.get $bytes) (i32.const 7)) (i32.const -8)))
+    (local.set $ptr (global.get $__heap))
+    (local.set $end (i32.add (local.get $ptr) (local.get $bytes)))
+    (if (i32.or (i32.lt_u (local.get $end) (local.get $ptr))
+                (i32.gt_u (local.get $end) (i32.const 67108864)))
+      (then (unreachable)))
+    (local.set $cur_bytes (i32.shl (memory.size) (i32.const 16)))
+    (if (i32.gt_u (local.get $end) (local.get $cur_bytes))
+      (then
+        (local.set $need_pages
+          (i32.shr_u
+            (i32.add (i32.sub (local.get $end) (local.get $cur_bytes)) (i32.const 65535))
+            (i32.const 16)))
+        (if (i32.eq (memory.grow (local.get $need_pages)) (i32.const -1))
+          (then (unreachable)))))
+    (global.set $__heap (local.get $end))
+    (local.get $ptr))""",
+    ),
+    "__list_new": (
+        ("__alloc_bytes",),
+        """  (func $__list_new (param $length i64) (param $fill i64) (result i64)
+    (local $n i32)
+    (local $cap i32)
+    (local $hdr i32)
+    (local $data i32)
+    (local $i i32)
+    (if (i32.or (i64.lt_s (local.get $length) (i64.const 0))
+                (i64.gt_s (local.get $length) (i64.const 4000000)))
+      (then (unreachable)))
+    (local.set $n (i32.wrap_i64 (local.get $length)))
+    (local.set $cap (select (local.get $n) (i32.const 4) (i32.gt_u (local.get $n) (i32.const 4))))
+    (local.set $hdr (call $__alloc_bytes (i32.const 16)))
+    (local.set $data (call $__alloc_bytes (i32.shl (local.get $cap) (i32.const 3))))
+    (i32.store (local.get $hdr) (local.get $n))
+    (i32.store offset=4 (local.get $hdr) (local.get $cap))
+    (i32.store offset=8 (local.get $hdr) (local.get $data))
+    (if (i64.ne (local.get $fill) (i64.const 0))
+      (then
+        (local.set $i (i32.const 0))
+        (block $done
+          (loop $loop
+            (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+            (i64.store (i32.add (local.get $data) (i32.shl (local.get $i) (i32.const 3)))
+                       (local.get $fill))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $loop)))))
+    (i64.extend_i32_u (local.get $hdr)))""",
+    ),
+    "__list_len": (
+        (),
+        """  (func $__list_len (param $h i64) (result i64)
+    (if (i64.eqz (local.get $h)) (then (unreachable)))
+    (i64.extend_i32_u (i32.load (i32.wrap_i64 (local.get $h)))))""",
+    ),
+    "__list_get": (
+        (),
+        """  (func $__list_get (param $h i64) (param $idx i64) (result i64)
+    (local $hdr i32)
+    (local $n i64)
+    (local $data i32)
+    (if (i64.eqz (local.get $h)) (then (unreachable)))
+    (local.set $hdr (i32.wrap_i64 (local.get $h)))
+    (local.set $n (i64.extend_i32_u (i32.load (local.get $hdr))))
+    (if (i64.lt_s (local.get $idx) (i64.const 0))
+      (then (local.set $idx (i64.add (local.get $idx) (local.get $n)))))
+    (if (i32.or (i64.lt_s (local.get $idx) (i64.const 0))
+                (i64.ge_s (local.get $idx) (local.get $n)))
+      (then (unreachable)))
+    (local.set $data (i32.load offset=8 (local.get $hdr)))
+    (i64.load (i32.add (local.get $data) (i32.shl (i32.wrap_i64 (local.get $idx)) (i32.const 3)))))""",
+    ),
+    "__list_set": (
+        (),
+        """  (func $__list_set (param $h i64) (param $idx i64) (param $val i64)
+    (local $hdr i32)
+    (local $n i64)
+    (local $data i32)
+    (if (i64.eqz (local.get $h)) (then (unreachable)))
+    (local.set $hdr (i32.wrap_i64 (local.get $h)))
+    (local.set $n (i64.extend_i32_u (i32.load (local.get $hdr))))
+    (if (i64.lt_s (local.get $idx) (i64.const 0))
+      (then (local.set $idx (i64.add (local.get $idx) (local.get $n)))))
+    (if (i32.or (i64.lt_s (local.get $idx) (i64.const 0))
+                (i64.ge_s (local.get $idx) (local.get $n)))
+      (then (unreachable)))
+    (local.set $data (i32.load offset=8 (local.get $hdr)))
+    (i64.store (i32.add (local.get $data) (i32.shl (i32.wrap_i64 (local.get $idx)) (i32.const 3)))
+               (local.get $val)))""",
+    ),
+    "__list_append": (
+        ("__alloc_bytes",),
+        """  (func $__list_append (param $h i64) (param $val i64)
+    (local $hdr i32)
+    (local $n i32)
+    (local $cap i32)
+    (local $data i32)
+    (local $new_cap i32)
+    (local $new_data i32)
+    (local $i i32)
+    (if (i64.eqz (local.get $h)) (then (unreachable)))
+    (local.set $hdr (i32.wrap_i64 (local.get $h)))
+    (local.set $n (i32.load (local.get $hdr)))
+    (local.set $cap (i32.load offset=4 (local.get $hdr)))
+    (local.set $data (i32.load offset=8 (local.get $hdr)))
+    (if (i32.ge_u (local.get $n) (local.get $cap))
+      (then
+        (local.set $new_cap
+          (select (i32.const 4) (i32.shl (local.get $cap) (i32.const 1)) (i32.eqz (local.get $cap))))
+        (if (i32.or (i32.le_u (local.get $new_cap) (local.get $cap))
+                    (i32.gt_u (local.get $new_cap) (i32.const 4000000)))
+          (then (unreachable)))
+        (local.set $new_data (call $__alloc_bytes (i32.shl (local.get $new_cap) (i32.const 3))))
+        (local.set $i (i32.const 0))
+        (block $copy_done
+          (loop $copy_loop
+            (br_if $copy_done (i32.ge_u (local.get $i) (local.get $n)))
+            (i64.store
+              (i32.add (local.get $new_data) (i32.shl (local.get $i) (i32.const 3)))
+              (i64.load (i32.add (local.get $data) (i32.shl (local.get $i) (i32.const 3)))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $copy_loop)))
+        (i32.store offset=4 (local.get $hdr) (local.get $new_cap))
+        (i32.store offset=8 (local.get $hdr) (local.get $new_data))
+        (local.set $data (local.get $new_data))))
+    (i64.store (i32.add (local.get $data) (i32.shl (local.get $n) (i32.const 3)))
+               (local.get $val))
+    (i32.store (local.get $hdr) (i32.add (local.get $n) (i32.const 1))))""",
+    ),
+    "__list_pop": (
+        (),
+        """  (func $__list_pop (param $h i64) (result i64)
+    (local $hdr i32)
+    (local $n i32)
+    (local $data i32)
+    (if (i64.eqz (local.get $h)) (then (unreachable)))
+    (local.set $hdr (i32.wrap_i64 (local.get $h)))
+    (local.set $n (i32.load (local.get $hdr)))
+    (if (i32.eqz (local.get $n)) (then (unreachable)))
+    (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+    (i32.store (local.get $hdr) (local.get $n))
+    (local.set $data (i32.load offset=8 (local.get $hdr)))
+    (i64.load (i32.add (local.get $data) (i32.shl (local.get $n) (i32.const 3)))))""",
+    ),
+    "__list_sum": (
+        ("__add_checked",),
+        """  (func $__list_sum (param $h i64) (result i64)
+    (local $hdr i32)
+    (local $n i32)
+    (local $data i32)
+    (local $i i32)
+    (local $acc i64)
+    (if (i64.eqz (local.get $h)) (then (unreachable)))
+    (local.set $hdr (i32.wrap_i64 (local.get $h)))
+    (local.set $n (i32.load (local.get $hdr)))
+    (local.set $data (i32.load offset=8 (local.get $hdr)))
+    (local.set $acc (i64.const 0))
+    (local.set $i (i32.const 0))
+    (block $done
+      (loop $loop
+        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+        (local.set $acc
+          (call $__add_checked
+            (local.get $acc)
+            (i64.load (i32.add (local.get $data) (i32.shl (local.get $i) (i32.const 3))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $loop)))
+    (local.get $acc))""",
+    ),
 }
+
+_MEMORY_HELPERS: frozenset[str] = frozenset(
+    {
+        "__alloc_bytes",
+        "__list_new",
+        "__list_len",
+        "__list_get",
+        "__list_set",
+        "__list_append",
+        "__list_pop",
+        "__list_sum",
+    }
+)
 
 
 @dataclass
@@ -347,6 +578,7 @@ class _FunctionCompiler:
         self.result_arity = result_arity
         self.locals_order: list[str] = []
         self.defined_vars: set[str] = set(params)
+        self.list_vars: set[str] = set()
         self._temp_counter = 0
         self._label_counter = 0
         self._loops: list[_LoopLabels] = []
@@ -359,12 +591,101 @@ class _FunctionCompiler:
             self.used_helpers.add(helper)
         return f"${helper}"
 
-    def _ensure_local(self, var: str) -> str:
+    def _ensure_local(self, var: str, *, is_list: bool = False) -> str:
         _validate_identifier(var, "variable")
-        if var not in self.defined_vars:
+        if var in self.defined_vars:
+            if (var in self.list_vars) != is_list:
+                raise DSLCompileError(
+                    f"Variable {var!r} cannot change type between 64-bit integer and list"
+                )
+        else:
             self.defined_vars.add(var)
             self.locals_order.append(var)
+            if is_list:
+                self.list_vars.add(var)
         return f"${var}"
+
+    def _is_list_expr(self, node: ast.expr) -> bool:
+        if isinstance(node, ast.List):
+            return True
+        if isinstance(node, ast.Name) and node.id in self.list_vars:
+            return True
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            return isinstance(node.left, ast.List) or isinstance(node.right, ast.List)
+        return False
+
+    def _emit_list_init(
+        self, target_local: str, node: ast.expr, indent: int
+    ) -> list[str]:
+        pad = " " * indent
+        if isinstance(node, ast.Name) and node.id in self.list_vars:
+            return [f"{pad}(local.set {target_local} (local.get ${node.id}))"]
+        if isinstance(node, ast.List):
+            for elt in node.elts:
+                if self._is_list_expr(elt):
+                    raise DSLCompileError(
+                        "Nested lists are not supported; only 1D i64 lists are supported"
+                    )
+            lines = [
+                f"{pad}(local.set {target_local} "
+                f"(call {self._use_helper('__list_new')} (i64.const {len(node.elts)}) (i64.const 0)))"
+            ]
+            if node.elts:
+                set_helper = self._use_helper("__list_set")
+                for idx, elt in enumerate(node.elts):
+                    lines.append(
+                        f"{pad}(call {set_helper} (local.get {target_local}) "
+                        f"(i64.const {idx}) {self._emit_expr(elt)})"
+                    )
+            return lines
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            if isinstance(node.left, ast.List) and isinstance(node.right, ast.List):
+                raise DSLCompileError("Cannot multiply two lists")
+            list_node = node.left if isinstance(node.left, ast.List) else node.right
+            count_node = node.right if isinstance(node.left, ast.List) else node.left
+            assert isinstance(list_node, ast.List)
+            if len(list_node.elts) != 1:
+                raise DSLCompileError(
+                    "List repetition only supports single-element templates like [0] * n"
+                )
+            if self._is_list_expr(list_node.elts[0]):
+                raise DSLCompileError(
+                    "Nested lists are not supported; only 1D i64 lists are supported"
+                )
+            fill_expr = self._emit_expr(list_node.elts[0])
+            count_expr = self._emit_expr(count_node)
+            return [
+                f"{pad}(local.set {target_local} "
+                f"(call {self._use_helper('__list_new')} {count_expr} {fill_expr}))"
+            ]
+        raise DSLCompileError(f"Unsupported list initializer: {type(node).__name__}")
+
+    def _emit_binop_expr(self, op: ast.operator, left: str, right: str) -> str:
+        if isinstance(op, ast.Add):
+            return f"(call {self._use_helper('__add_checked')} {left} {right})"
+        if isinstance(op, ast.Sub):
+            return f"(call {self._use_helper('__sub_checked')} {left} {right})"
+        if isinstance(op, ast.Mult):
+            return f"(call {self._use_helper('__mul_checked')} {left} {right})"
+        if isinstance(op, ast.FloorDiv):
+            return f"(call {self._use_helper('__floordiv')} {left} {right})"
+        if isinstance(op, ast.Mod):
+            return f"(call {self._use_helper('__mod')} {left} {right})"
+        if isinstance(op, ast.BitAnd):
+            return f"(i64.and {left} {right})"
+        if isinstance(op, ast.BitOr):
+            return f"(i64.or {left} {right})"
+        if isinstance(op, ast.BitXor):
+            return f"(i64.xor {left} {right})"
+        if isinstance(op, ast.LShift):
+            return f"(i64.shl {left} {right})"
+        if isinstance(op, ast.RShift):
+            return f"(i64.shr_s {left} {right})"
+        if isinstance(op, ast.Pow):
+            return f"(call {self._use_helper('__ipow')} {left} {right})"
+        raise DSLCompileError(
+            f"Unsupported binary operator: {type(op).__name__} (use '//' for integer division)"
+        )
 
     def _fresh_temp(self, prefix: str = "__tmp") -> str:
         self._temp_counter += 1
@@ -386,13 +707,40 @@ class _FunctionCompiler:
                         f"Integer literal {node.value} exceeds signed 64-bit range"
                     )
                 return f"(i64.const {node.value})"
+            if isinstance(node.value, float):
+                raise DSLCompileError(
+                    "Unsupported constant type: float "
+                    "(R1 DSL is integer-only; use '//' for integer division and isqrt(n) instead of ** 0.5)"
+                )
             raise DSLCompileError(
                 f"Unsupported constant type: {type(node.value).__name__}"
             )
         if isinstance(node, ast.Name):
             if node.id not in self.defined_vars:
                 raise DSLCompileError(f"Undefined variable: {node.id!r}")
+            if node.id in self.list_vars:
+                raise DSLCompileError(
+                    f"List variable {node.id!r} cannot be used as a scalar 64-bit integer; "
+                    f"index it with {node.id}[i] or pass it to len()/sum()"
+                )
             return f"(local.get ${node.id})"
+        if isinstance(node, ast.List):
+            raise DSLCompileError(
+                "List literals must be assigned to a variable (e.g. xs = [1, 2]) or "
+                "iterated in a for loop; return scalar 64-bit integer(s) via print(a, b)"
+            )
+        if isinstance(node, ast.Subscript):
+            if not isinstance(node.value, ast.Name) or node.value.id not in self.list_vars:
+                raise DSLCompileError(
+                    "Only 1D integer list variables support indexing (xs[i])"
+                )
+            if isinstance(node.slice, ast.Slice):
+                raise DSLCompileError("List slicing is not supported in the R1 DSL")
+            idx_expr = self._emit_expr(node.slice)
+            return (
+                f"(call {self._use_helper('__list_get')} "
+                f"(local.get ${node.value.id}) {idx_expr})"
+            )
         if isinstance(node, ast.UnaryOp):
             if (
                 isinstance(node.op, ast.USub)
@@ -405,7 +753,9 @@ class _FunctionCompiler:
             if isinstance(node.op, ast.UAdd):
                 return operand
             if isinstance(node.op, ast.USub):
-                return f"(i64.sub (i64.const 0) {operand})"
+                return (
+                    f"(call {self._use_helper('__sub_checked')} (i64.const 0) {operand})"
+                )
             if isinstance(node.op, ast.Invert):
                 return f"(i64.xor {operand} (i64.const -1))"
             if isinstance(node.op, ast.Not):
@@ -416,31 +766,7 @@ class _FunctionCompiler:
         if isinstance(node, ast.BinOp):
             left = self._emit_expr(node.left)
             right = self._emit_expr(node.right)
-            if isinstance(node.op, ast.Add):
-                return f"(i64.add {left} {right})"
-            if isinstance(node.op, ast.Sub):
-                return f"(i64.sub {left} {right})"
-            if isinstance(node.op, ast.Mult):
-                return f"(i64.mul {left} {right})"
-            if isinstance(node.op, ast.FloorDiv):
-                return f"(call {self._use_helper('__floordiv')} {left} {right})"
-            if isinstance(node.op, ast.Mod):
-                return f"(call {self._use_helper('__mod')} {left} {right})"
-            if isinstance(node.op, ast.BitAnd):
-                return f"(i64.and {left} {right})"
-            if isinstance(node.op, ast.BitOr):
-                return f"(i64.or {left} {right})"
-            if isinstance(node.op, ast.BitXor):
-                return f"(i64.xor {left} {right})"
-            if isinstance(node.op, ast.LShift):
-                return f"(i64.shl {left} {right})"
-            if isinstance(node.op, ast.RShift):
-                return f"(i64.shr_s {left} {right})"
-            if isinstance(node.op, ast.Pow):
-                return f"(call {self._use_helper('__ipow')} {left} {right})"
-            raise DSLCompileError(
-                f"Unsupported binary operator: {type(node.op).__name__} (use '//' for integer division)"
-            )
+            return self._emit_binop_expr(node.op, left, right)
         if isinstance(node, ast.BoolOp):
             values = [self._emit_expr(v) for v in node.values]
             if isinstance(node.op, ast.And):
@@ -519,9 +845,34 @@ class _FunctionCompiler:
     def _emit_call(self, node: ast.Call) -> str:
         if node.keywords:
             raise DSLCompileError("Keyword arguments are not supported in the R1 DSL")
+        if isinstance(node.func, ast.Attribute):
+            if (
+                isinstance(node.func.value, ast.Name)
+                and node.func.value.id in self.list_vars
+            ):
+                if node.func.attr == "pop":
+                    if node.args:
+                        raise DSLCompileError("list.pop() takes no arguments in the R1 DSL")
+                    return (
+                        f"(call {self._use_helper('__list_pop')} "
+                        f"(local.get ${node.func.value.id}))"
+                    )
+                if node.func.attr == "append":
+                    raise DSLCompileError(
+                        "list.append() returns None and can only be used as a statement"
+                    )
+            raise DSLCompileError("Only direct function calls and 1D list append/pop are supported")
         if not isinstance(node.func, ast.Name):
             raise DSLCompileError("Only direct function calls are supported")
         name = node.func.id
+        if name in ("len", "sum"):
+            if len(node.args) != 1:
+                raise DSLCompileError(f"{name}() expects 1 list argument, got {len(node.args)}")
+            arg = node.args[0]
+            if not isinstance(arg, ast.Name) or arg.id not in self.list_vars:
+                raise DSLCompileError(f"{name}() expects a 1D integer list variable")
+            helper = "__list_len" if name == "len" else "__list_sum"
+            return f"(call {self._use_helper(helper)} (local.get ${arg.id}))"
         args = [self._emit_expr(arg) for arg in node.args]
 
         fixed_intrinsics: dict[str, tuple[int, str]] = {
@@ -580,9 +931,28 @@ class _FunctionCompiler:
                 raise DSLCompileError("Chained assignments are not supported")
             target = stmt.targets[0]
             if isinstance(target, ast.Name):
+                if self._is_list_expr(stmt.value):
+                    local = self._ensure_local(target.id, is_list=True)
+                    return self._emit_list_init(local, stmt.value, indent)
                 expr = self._emit_expr(stmt.value)
-                local = self._ensure_local(target.id)
+                local = self._ensure_local(target.id, is_list=False)
                 return [f"{pad}(local.set {local} {expr})"]
+            if isinstance(target, ast.Subscript):
+                if (
+                    not isinstance(target.value, ast.Name)
+                    or target.value.id not in self.list_vars
+                ):
+                    raise DSLCompileError(
+                        "Only 1D integer list variables support indexed assignment (xs[i] = v)"
+                    )
+                if isinstance(target.slice, ast.Slice):
+                    raise DSLCompileError("List slicing assignment is not supported in the R1 DSL")
+                idx_expr = self._emit_expr(target.slice)
+                val_expr = self._emit_expr(stmt.value)
+                return [
+                    f"{pad}(call {self._use_helper('__list_set')} "
+                    f"(local.get ${target.value.id}) {idx_expr} {val_expr})"
+                ]
             if isinstance(target, ast.Tuple) and isinstance(stmt.value, ast.Tuple):
                 if len(target.elts) != len(stmt.value.elts):
                     raise DSLCompileError("Tuple unpack arity mismatch")
@@ -604,14 +974,46 @@ class _FunctionCompiler:
                 raise DSLCompileError(
                     "Annotated assignments require a simple variable and value"
                 )
+            if self._is_list_expr(stmt.value):
+                local = self._ensure_local(stmt.target.id, is_list=True)
+                return self._emit_list_init(local, stmt.value, indent)
             expr = self._emit_expr(stmt.value)
-            local = self._ensure_local(stmt.target.id)
+            local = self._ensure_local(stmt.target.id, is_list=False)
             return [f"{pad}(local.set {local} {expr})"]
         if isinstance(stmt, ast.AugAssign):
+            if isinstance(stmt.target, ast.Subscript):
+                if (
+                    not isinstance(stmt.target.value, ast.Name)
+                    or stmt.target.value.id not in self.list_vars
+                ):
+                    raise DSLCompileError(
+                        "Only 1D integer list variables support indexed augmented assignment"
+                    )
+                if isinstance(stmt.target.slice, ast.Slice):
+                    raise DSLCompileError("List slicing is not supported in the R1 DSL")
+                idx_tmp = self._fresh_temp("__idx")
+                cur_tmp = self._fresh_temp("__cur")
+                idx_expr = self._emit_expr(stmt.target.slice)
+                rhs_expr = self._emit_expr(stmt.value)
+                combined = self._emit_binop_expr(
+                    stmt.op, f"(local.get {cur_tmp})", rhs_expr
+                )
+                get_helper = self._use_helper("__list_get")
+                set_helper = self._use_helper("__list_set")
+                return [
+                    f"{pad}(local.set {idx_tmp} {idx_expr})",
+                    f"{pad}(local.set {cur_tmp} (call {get_helper} (local.get ${stmt.target.value.id}) (local.get {idx_tmp})))",
+                    f"{pad}(call {set_helper} (local.get ${stmt.target.value.id}) (local.get {idx_tmp}) {combined})",
+                ]
             if not isinstance(stmt.target, ast.Name):
                 raise DSLCompileError("Augmented assignment target must be a variable")
             if stmt.target.id not in self.defined_vars:
                 raise DSLCompileError(f"Undefined variable: {stmt.target.id!r}")
+            if stmt.target.id in self.list_vars:
+                raise DSLCompileError(
+                    f"Augmented assignment is not supported on list variable {stmt.target.id!r}; "
+                    f"use {stmt.target.id}.append(v)"
+                )
             synth = ast.BinOp(
                 left=ast.Name(id=stmt.target.id, ctx=ast.Load()),
                 op=stmt.op,
@@ -670,7 +1072,7 @@ class _FunctionCompiler:
                 f"{pad}    (br {cont})))",
             ]
         if isinstance(stmt, ast.For):
-            return self._emit_for_range(stmt, indent)
+            return self._emit_for(stmt, indent)
         if isinstance(stmt, ast.Break):
             if not self._loops:
                 raise DSLCompileError("'break' outside loop")
@@ -681,16 +1083,117 @@ class _FunctionCompiler:
             active = self._loops[-1]
             return [*active.step_code, f"{pad}(br {active.continue_label})"]
         if isinstance(stmt, ast.Expr):
+            if (
+                isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+                and isinstance(stmt.value.func.value, ast.Name)
+                and stmt.value.func.value.id in self.list_vars
+                and stmt.value.func.attr == "append"
+            ):
+                if stmt.value.keywords or len(stmt.value.args) != 1:
+                    raise DSLCompileError(
+                        "list.append() expects exactly 1 integer argument"
+                    )
+                val_expr = self._emit_expr(stmt.value.args[0])
+                return [
+                    f"{pad}(call {self._use_helper('__list_append')} "
+                    f"(local.get ${stmt.value.func.value.id}) {val_expr})"
+                ]
             # Allow discarding a call/expr result cleanly.
             return [f"{pad}(drop {self._emit_expr(stmt.value)})"]
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            raise DSLCompileError(
+                f"Unsupported statement: {type(stmt).__name__} "
+                "(no imports needed; call built-in abs, min, max, gcd, lcm, "
+                "powmod, modinv, isqrt, comb, fibmod directly)"
+            )
         raise DSLCompileError(f"Unsupported statement: {type(stmt).__name__}")
 
-    def _emit_for_range(self, stmt: ast.For, indent: int) -> list[str]:
+    def _emit_for_list(
+        self,
+        target_name: str,
+        iter_node: ast.expr,
+        body: list[ast.stmt],
+        indent: int,
+        *,
+        reverse: bool,
+    ) -> list[str]:
+        pad = " " * indent
+        if isinstance(iter_node, ast.Name) and iter_node.id in self.list_vars:
+            list_local = f"${iter_node.id}"
+            init_lines: list[str] = []
+        else:
+            list_local = self._fresh_temp("__list")
+            init_lines = self._emit_list_init(list_local, iter_node, indent)
+        var_local = self._ensure_local(target_name, is_list=False)
+        idx_tmp = self._fresh_temp("__idx")
+        len_helper = self._use_helper("__list_len")
+        get_helper = self._use_helper("__list_get")
+        brk = self._fresh_label("break")
+        cont = self._fresh_label("cont")
+        if reverse:
+            step_line = (
+                f"{pad}    (local.set {idx_tmp} "
+                f"(i64.sub (local.get {idx_tmp}) (i64.const 1)))"
+            )
+            setup_lines = [
+                f"{pad}(local.set {idx_tmp} "
+                f"(i64.sub (call {len_helper} (local.get {list_local})) (i64.const 1)))"
+            ]
+            exit_cond = f"(i64.lt_s (local.get {idx_tmp}) (i64.const 0))"
+        else:
+            len_tmp = self._fresh_temp("__len")
+            step_line = (
+                f"{pad}    (local.set {idx_tmp} "
+                f"(i64.add (local.get {idx_tmp}) (i64.const 1)))"
+            )
+            setup_lines = [
+                f"{pad}(local.set {idx_tmp} (i64.const 0))",
+                f"{pad}(local.set {len_tmp} (call {len_helper} (local.get {list_local})))",
+            ]
+            exit_cond = f"(i64.ge_s (local.get {idx_tmp}) (local.get {len_tmp}))"
+        self._loops.append(_LoopLabels(brk, cont, [step_line]))
+        try:
+            body_lines = self.emit_stmts(body, indent + 4)
+        finally:
+            self._loops.pop()
+        return [
+            *init_lines,
+            *setup_lines,
+            f"{pad}(block {brk}",
+            f"{pad}  (loop {cont}",
+            f"{pad}    (br_if {brk} {exit_cond})",
+            f"{pad}    (local.set {var_local} (call {get_helper} (local.get {list_local}) (local.get {idx_tmp})))",
+            *body_lines,
+            step_line,
+            f"{pad}    (br {cont})))",
+        ]
+
+    def _emit_for(self, stmt: ast.For, indent: int) -> list[str]:
         pad = " " * indent
         if stmt.orelse:
             raise DSLCompileError("for ... else is not supported")
         if not isinstance(stmt.target, ast.Name):
             raise DSLCompileError("for loop target must be a single variable")
+        if self._is_list_expr(stmt.iter):
+            return self._emit_for_list(
+                stmt.target.id, stmt.iter, stmt.body, indent, reverse=False
+            )
+        if (
+            isinstance(stmt.iter, ast.Call)
+            and isinstance(stmt.iter.func, ast.Name)
+            and stmt.iter.func.id == "reversed"
+            and not stmt.iter.keywords
+            and len(stmt.iter.args) == 1
+        ):
+            inner = stmt.iter.args[0]
+            if self._is_list_expr(inner):
+                return self._emit_for_list(
+                    stmt.target.id, inner, stmt.body, indent, reverse=True
+                )
+            raise DSLCompileError(
+                "reversed() only supports 1D integer lists in the R1 DSL"
+            )
         if (
             not isinstance(stmt.iter, ast.Call)
             or not isinstance(stmt.iter.func, ast.Name)
@@ -698,7 +1201,9 @@ class _FunctionCompiler:
             or stmt.iter.keywords
             or not (1 <= len(stmt.iter.args) <= 3)
         ):
-            raise DSLCompileError("for loops only support range(stop | start, stop [, step])")
+            raise DSLCompileError(
+                "for loops only support range(stop | start, stop [, step]), 1D lists, or reversed(list)"
+            )
         args = [self._emit_expr(arg) for arg in stmt.iter.args]
         if len(args) == 1:
             start_expr, stop_expr, step_expr = "(i64.const 0)", args[0], "(i64.const 1)"
@@ -707,7 +1212,7 @@ class _FunctionCompiler:
         else:
             start_expr, stop_expr, step_expr = args[0], args[1], args[2]
 
-        var_local = self._ensure_local(stmt.target.id)
+        var_local = self._ensure_local(stmt.target.id, is_list=False)
         stop_tmp = self._fresh_temp("__stop")
         step_tmp = self._fresh_temp("__step")
         brk = self._fresh_label("break")
@@ -912,7 +1417,8 @@ def compile_dsl_to_wat(code: str) -> str:
             _validate_identifier(arg.arg, "parameter")
         if fn.name in DSL_INTRINSICS:
             raise DSLCompileError(
-                f"Function {fn.name!r} shadows built-in DSL intrinsic"
+                f"Function {fn.name!r} shadows built-in DSL intrinsic; "
+                f"remove the def and call {fn.name}(...) directly"
             )
         user_funcs[fn.name] = len(fn.args.args)
     if user_funcs.get("solve") != 0:
@@ -932,12 +1438,17 @@ def compile_dsl_to_wat(code: str) -> str:
         )
         wat_funcs.append(compiler.build_wat(fn.body, export=(fn.name == "solve")))
 
+    memory_header = (
+        ["  (memory 1 1024)", "  (global $__heap (mut i32) (i32.const 16))"]
+        if used_helpers & _MEMORY_HELPERS
+        else []
+    )
     helper_sections = [
         source
         for name, (_, source) in _HELPER_WAT.items()
         if name in used_helpers
     ]
-    return "\n".join(["(module", *helper_sections, *wat_funcs, ")"]) + "\n"
+    return "\n".join(["(module", *memory_header, *helper_sections, *wat_funcs, ")"]) + "\n"
 
 
 def run_dsl(

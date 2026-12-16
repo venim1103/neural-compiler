@@ -18,6 +18,10 @@ def run_wat(code: str, fuel: int) -> tuple[int, str]:
     # Wasmtime's large default virtual reservations conflict with RLIMIT_AS.
     config.memory_reservation = 0
     config.memory_guard_size = 0
+    if hasattr(type(config), "memory_reservation_for_growth"):
+        config.memory_reservation_for_growth = 0
+    elif hasattr(type(config), "dynamic_memory_reserved_for_growth"):
+        config.dynamic_memory_reserved_for_growth = 0
     engine = wasmtime.Engine(config)
     try:
         module = wasmtime.Module(engine, code)

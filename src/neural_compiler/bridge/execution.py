@@ -303,6 +303,23 @@ def _rewrite_container_command(command: list[str], workdir: Path) -> list[str]:
     return rewritten
 
 
+def _canonicalize_container_stderr(
+    stderr: str, workdir: Path, container_tmp: str | None
+) -> str:
+    """Replace randomized container temp paths in stderr with canonical `/work` and `/tmp`."""
+    if not stderr:
+        return stderr
+    normalized = stderr
+    for raw_work in dict.fromkeys((str(workdir.resolve()), str(workdir))):
+        if raw_work and raw_work != "/work":
+            normalized = normalized.replace(raw_work, "/work")
+    if container_tmp:
+        for raw_tmp in dict.fromkeys((str(Path(container_tmp).resolve()), container_tmp)):
+            if raw_tmp and raw_tmp != "/tmp":
+                normalized = normalized.replace(raw_tmp, "/tmp")
+    return normalized
+
+
 def run_jailed(
     command: list[str],
     workdir: Path,
@@ -548,6 +565,17 @@ def run_jailed(
                         "sandbox_error",
                         result.stdout,
                         diagnostic.decode("utf-8", errors="replace"),
+                        result.returncode,
+                    )
+            if sandbox_mode == "container" and result.stderr:
+                normalized_stderr = _canonicalize_container_stderr(
+                    result.stderr, resolved_workdir, container_tmp
+                )
+                if normalized_stderr != result.stderr:
+                    result = ExecutionResult(
+                        result.status,
+                        result.stdout,
+                        normalized_stderr,
                         result.returncode,
                     )
         return result
