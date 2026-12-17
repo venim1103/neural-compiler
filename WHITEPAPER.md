@@ -12,14 +12,18 @@ This whitepaper presents a two-part synthesis grounded in empirical measurements
 
 ---
 
-**Implementation status (2026-11-12):** Part I describes the target architecture, not a
-production implementation. The repository now contains a supervised, per-request execution
-foundation with in-jail C/assembly compilation and isolated Wasm/unicorn harnesses. Native tool
-turns and live hybrid-cache continuation now have a single-sequence P0 implementation with
-offline regression coverage; seccomp/cgroup hardening, warm pooling, and serving integration
-remain unfinished.
-Historical warm/in-process microbenchmarks exclude these isolation costs; the six-task E3 bridge
-used markdown fences. See [the implementation audit](./docs/review/PROJECT_DIRECTION.md#implementation-audit-2026-11-12).
+**Implementation status (2026-12-17):** The repository now implements the end-to-end
+supervised P0–P4 stack: native `Qwen3.5` `<tool_call>` / `<tool_response>` protocol, live
+KV + Gated DeltaNet continuation and CUDA/CPU hybrid prefix-cache checkpointing, jailed
+out-of-process execution (`bwrap` + `seccomp` + delegated `cgroup2`, plus explicit
+`--sandbox container` for unprivileged cloud containers), multi-tier executors (`python`,
+`c` via `tcc`/`gcc`, `asm`, `wat`, `hex`, and R1 typed `dsl`), masked LoRA SFT + zero-copy
+online GRPO, and schema-v1 offline reference-checked replay. Section 2.5 records the frozen
+`2026-12-17` `n=100` held-out and `n=10` serving benchmark on `Qwen/Qwen3.5-4B` (`2× T4`,
+commit `6ebd52a`). Pre-warmed executor pooling, CFG grammar-constrained decoding for R1/R2,
+autonomous multi-tier routing, and production vLLM/SGLang serving integration remain active
+next milestones. Historical `E1`–`E3b` sections (§2.1–2.4) are preserved verbatim for
+continuity. See [the project direction & dated milestone log](./docs/review/PROJECT_DIRECTION.md#2026-12-17-frozen-100-task-held-out-and-serving-milestone-qwen35-4b-2x-t4-v3).
 
 ## 1. Taxonomy of "In-Weights Compilation" and Precedent Systems
 
@@ -108,6 +112,25 @@ In **Part C (In-Decode-Loop Bridge)** across 6 tasks (`double_palindromes`, `lcg
 | **4,096 tokens** | 63 ms | **99–123 ms** ($\approx 1.7\times$ decode) | **1,489–1,514 ms** (**$12\text{–}15\times$ slower**) |
 
 Because Gated DeltaNet recurrent states $S_t$ cannot be arbitrarily sliced backward like standard softmax KV caches, stateless tool-calling without hybrid state checkpointing forces full sequence recomputation (which consumes 37–40% of forward time in serving benchmarks such as InferCept, `arXiv:2402.01869`). Resuming directly from the live in-memory KV + GDN state (or using hybrid prefix-cache checkpoints at tool-call boundaries, as in SGLang's `extra_buffer` mode and vLLM's hybrid prefix caching) reduces result-injection overhead to **1.2–2 decode steps**.
+
+#### 2.5 Large-Scale Held-Out and Serving Benchmark (`Qwen3.5-4B`, `2× T4`, `2026-12-17`)
+To move beyond the 12-task `E1`–`E3b` prototype, we ran the full reproducible pipeline (`scripts/run_qwen35_pipeline.sh` + `scripts/benchmark_tiers.py` + `scripts/benchmark_serving.py`, commit `6ebd52a`) on `Qwen/Qwen3.5-4B` (`float16`, `2× Tesla T4`, `--sandbox container`) across **100 disjoint held-out tasks** (5 unseen families × 20 instances: `gcd_lcm_pair`, `fibonacci_mod`, `polynomial_eval_mod`, `divisor_sum`, `continued_fraction`; zero case-ID, family, or prompt overlap with the 100-task dev cohort). Training ran 1 epoch of masked LoRA SFT (`lr=1e-5`, 313 verified dev trajectories across `dsl`/`c`/`python`, loss `0.0755 → 0.0127`) followed by 4 iterations of online GRPO on `dsl` (128 rollouts, mean reward `0.653 → 0.884`, `kl_beta=0.05`, zero length/exec penalties). All outcomes were offline reference-verified (`0` protocol, timeout, or sandbox errors).
+
+| Evaluation Path (`n=100` Held-Out) | Accuracy (95% CI) | `s / correct` | Gen / Inj Tokens | Tool Calls | Notable Family Profile |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **`no_tool` (Baseline → Post-GRPO)** | 17% [10.9%, 25.5%] → 16% [10.1%, 24.4%] | 400.96 → 382.25 | 96,395 → 97,313 / 0 | 0 | Only `continued_fraction` (16/20) solved reliably without tools |
+| **`python_tool` (Baseline → Post-GRPO)** | **100%** [96.3%, 100%] → **98%** [93.0%, 99.4%] | 18.03 → **17.65** | 24,352 → 26,624 / 5,200 | 100 | 19–20/20 on all 5 families; 1.00 calls/task |
+| **`current_best: c` (`tcc`, Baseline → Post-GRPO)** | 83% [74.5%, 89.1%] → **88%** [80.2%, 93.0%] | 50.65 → **38.79** | 58,670 → 53,610 / 6,433 | 143 → 140 | **20/20** on `fibonacci_mod` (**16.98 s/corr** vs Python 29.86 s), `polynomial_eval_mod`, `gcd_lcm_pair`; 9/20 on `continued_fraction` |
+| **`current_best: dsl` (R1 → Wasmtime, Post-GRPO)** | **52%** [42.3%, 61.5%] | 58.44 | 46,960 / 11,711 | 223 | **20/20** on `gcd_lcm_pair` (**4.62 s/corr**, 1,162 gen tok vs Python 4.75 s / 1,337 tok); 18/20 `polynomial_eval_mod`; 13/20 `fibonacci_mod`; 1/20 `continued_fraction`; 0/20 `divisor_sum` |
+
+On the paired **3-mode serving benchmark** (`n=10`, 2 tasks per held-out family, GRPO LoRA on `cuda:0` Tesla T4), all three modes achieved **10/10 accuracy** and identical generated token histories (`2,964` gen tokens):
+- **`live_pause_resume`:** 185.71 s total (`18.57 s/corr`), 4,545 prefill tokens, `95.6 ms` p50 response prefill, `0 MB` checkpoint store.
+- **`prefix_cached_resubmission`:** 186.16 s total (`18.62 s/corr`), 4,545 prefill tokens, `106.9 ms` p50 response prefill, `143.13 MB` peak hybrid checkpoint (`10/10` cache hits), and **10/10 exact logit agreement with `live_pause_resume` (`max_abs_diff = 0.0`)**.
+- **`full_reprefill_resubmission`:** 191.86 s total (`19.19 s/corr`), **11,360 prefill tokens ($2.5\times$)**, `723.0 ms` p50 response prefill (**$6.8\text{–}7.6\times$ slower** return path), and `0/10` exact float16 logit matches (`max_abs_diff = 0.0625`).
+
+**Empirical Findings Driving Next Architecture Steps:**
+1. **No single fixed tier dominates every family:** Python provides the highest general reliability (98–100%), C/`tcc` wins wall-clock on tight numeric loops (`fibonacci_mod`: 16.98 s vs 29.86 s), and R1 DSL beats Python in both tokens and latency when intrinsics match the problem (`gcd_lcm_pair`: 4.62 s vs 4.75 s).
+2. **Unconstrained R1 DSL failures are pretraining-prior mismatches, not algorithmic limits:** On `divisor_sum` (0/20, 74 calls, `0.57 ms` p50 execution), the 4B model repeatedly emitted Pythonic `dict`s, tuples, and helper `def`s rather than top-level scalar loops, exhausting the 1,024-token budget on compile retries. Rather than prompt-engineering around held-out failures, the principled next levers are **grammar-constrained decoding (CFG masking on R1/R2)** and **autonomous multi-tier routing (`python`/`c`/`dsl`)**.
 
 ---
 

@@ -1046,6 +1046,62 @@ Shellcheck, and zero-skip Linux `cgroup2` containment CI
 
 [ci-colab-nb-2026-12-13]: https://github.com/venim1103/neural-compiler/actions/runs/49062527721
 
+### 2026-12-17: frozen 100-task held-out and serving milestone (`Qwen3.5-4B`, `2× T4`, v3)
+
+Completed the first full, reference-verified `n=100` held-out + `n=10` serving run on
+`Qwen/Qwen3.5-4B` (`2× Tesla T4`, `float16`, `--sandbox container`, commit `6ebd52a`,
+total runtime `26,072.5 s` / `7h 14m`, zero protocol/timeout/sandbox errors) after fixing
+partial trailing gradient-accumulation chunk scaling, adding `mulmod` + `print(xs)` list
+output to R1 DSL, and adding `--reuse-python-cases` for Stage 7:
+
+- **Tier microbenchmark (`tier_benchmark.json` / `tier_tokens_qwen35.json`, 7 integer families):**
+  - Jailed median latency (5 reps, `7/7` verified each): `c_tcc` **9.80 ms**, `c_gcc`
+    **65.61 ms**, `python` **130.54 ms**, `dsl` **179.28 ms** (`0.113 ms` AST->WAT compile +
+    cold Wasmtime startup), `wat` **180.51 ms**.
+  - `Qwen3.5-4B` tokenizer totals (7 families × 3): `dsl` **974** (`0.89×`), `python`
+    **1,093** (`1.00×`), `c_tcc`/`c_gcc` **3,172** (`2.90×`), `wat` **24,563** (`22.47×`).
+- **Training (`sft_trajectories.jsonl` -> `sft_lora.safetensors` -> `grpo_lora.safetensors`):**
+  - Stage 3 collected **313 verified dev trajectories** (`dsl`: 153, `c`: 60, `python`: 100;
+    mean reward `0.9896`) across 100 disjoint core tasks (`0` overlap with held-out).
+  - Stage 4 SFT (1 epoch, `lr=1e-5`, 20 steps, 63,212 active tokens): loss `0.0755 -> 0.0127`,
+    trailing partial chunk `grad_norm = 0.251` (no tail spike).
+  - Stage 5 Online GRPO (`dsl`, 4 iterations × 8 tasks × 4 rollouts = 128 rollouts, 16 steps,
+    `kl_beta=0.05`, `length_penalty=0.0`, `exec_penalty=0.0`): non-saturated reward progression
+    `0.6531 -> 0.9422 -> 0.9297 -> 0.8844` (`22 -> 31 -> 30 -> 29` / 32 correct; KL
+    `8.2e-5 -> 8.7e-4`).
+- **Held-out evaluation (`n=100`, 5 unseen families × 20, reference-checked):**
+  - `no_tool`: **17%** (`400.96 s/corr`) baseline -> **16%** (`382.25 s/corr`) post-GRPO.
+  - `python_tool`: **100%** (`18.03 s/corr`, 100 calls) baseline -> **98%** (`17.65 s/corr`,
+    100 calls) post-GRPO — eliminating the v2 training regression.
+  - `current_best: c` (`tcc`): **83%** (`50.65 s/corr`, 143 calls) baseline -> **88%**
+    (`38.79 s/corr`, 140 calls) post-GRPO; beat Python on `fibonacci_mod` (**20/20** at
+    **16.98 s/corr** vs Python **19/20** at 29.86 s/corr) while hitting `20/20` on
+    `gcd_lcm_pair` and `polynomial_eval_mod`, `19/20` on `divisor_sum`, and `9/20` on
+    `continued_fraction`.
+  - `current_best: dsl` (R1 -> Wasmtime, post-GRPO): **52%** (`58.44 s/corr`, 223 calls):
+    - `gcd_lcm_pair`: **20/20** (`4.62 s/corr`, 1,162 gen tokens) — **beats Python** (`4.75 s/corr`, 1,337 gen tokens).
+    - `polynomial_eval_mod`: **18/20** (`26.85 s/corr`).
+    - `fibonacci_mod`: **13/20** (`45.66 s/corr`, p50 `20.04 s` vs Python p50 `29.24 s`).
+    - `continued_fraction`: **1/20** (59 calls, 19 wrong manual recurrences).
+    - `divisor_sum`: **0/20** (74 calls, 20 `budget_exhausted`, `0.57 ms` p50 exec — pure compile-error loops from Pythonic `dict`/`tuple`/`def` syntax prior).
+- **Serving continuation benchmark (`n=10`, 2 per held-out family, GRPO LoRA, `cuda:0` T4):**
+  - All 3 modes achieved **10/10 accuracy** and identical `2,964` generated tokens.
+  - `live_pause_resume` (`185.71 s`, `95.6 ms` p50 response) and `prefix_cached_resubmission`
+    (`186.16 s`, `106.9 ms` p50 response, `143.13 MB` peak checkpoint, `10/10` hits) matched
+    with **10/10 exact logit tensors (`max_abs_diff = 0.0`)**.
+  - `full_reprefill_resubmission` (`191.86 s`, `723.0 ms` p50 response, `11,360` vs `4,545`
+    prefill tokens) was **$6.8\text{–}7.6\times$ slower** on tool-response resumption with
+    `0/10` exact float16 logit matches (`max_abs_diff = 0.0625`).
+- **Methodological freeze & next architectural experiments:**
+  - **Prompt & held-out benchmark freeze:** Compiler prompts and the 5 held-out families are
+    frozen at commit `6ebd52a` to prevent overfitting to held-out transcript failure modes.
+  - **Experiment 1 (P4/R1–R2):** Add formal CFG grammar-constrained decoding for R1 DSL
+    inside `<parameter=code>` and run a controlled unconstrained-vs-constrained A/B on the
+    frozen v3 adapter (`--reuse-no-tool-cases` + `--reuse-python-cases`, ~25 min on `2× T4`).
+  - **Experiment 2 (Autonomous Multi-Tier Routing):** Enable `allowed_languages = ("python", "c", "dsl")`
+    with correctness-gated efficiency rewards and a compute-bound evaluation slice where
+    CPython loop latency actually bottlenecks total wall time.
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints
