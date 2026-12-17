@@ -1835,9 +1835,12 @@ def test_compiler_prompt_mode_guides_tool_paths_and_validates_mode(
     assert "Solve the task concisely." in seen_prompts["no_tool:python"]
     assert "calling the run tool" not in seen_prompts["no_tool:python"]
     assert "short python program" in seen_prompts["python_tool:python"]
+    assert "fractions.Fraction" in seen_prompts["python_tool:python"]
     assert "short c program" in seen_prompts["current_best:c"]
     assert "do not use __int128" in seen_prompts["current_best:c"]
+    assert "keep helpers like gcd separate" in seen_prompts["current_best:c"]
     assert "one of (python, c)" in seen_prompts["current_best:python,c"]
+    assert "fractions.Fraction" in seen_prompts["current_best:python,c"]
     assert "do not use __int128" in seen_prompts["current_best:python,c"]
     assert "For dsl," not in seen_prompts["current_best:python,c"]
 
@@ -1845,21 +1848,33 @@ def test_compiler_prompt_mode_guides_tool_paths_and_validates_mode(
     assert "top-level dsl script" in dsl_only
     assert "print(result)" in dsl_only
     assert "print(a, b)" in dsl_only
+    assert "a, b = b, a % b" in dsl_only
     assert "1D integer lists" in dsl_only
-    assert "no def helpers, imports, floats, tuples, dicts, or strings" in dsl_only
+    assert "no def helpers, imports, floats, tuple values, dicts, or strings" in dsl_only
     assert "If the task asks for a result modulo M, apply % M" in dsl_only
     assert "def solve():" not in dsl_only
-    assert "powmod" in dsl_only and "modinv" in dsl_only and "fibmod" in dsl_only
+    assert (
+        "powmod(a, e, m)" in dsl_only
+        and "mulmod(a, b, m)" in dsl_only
+        and "modinv(a, m)" in dsl_only
+        and "fibmod(n, m)" in dsl_only
+    )
 
     py_dsl = seen_prompts["current_best:python,dsl"]
     assert "one of (python, dsl)" in py_dsl
     assert "For dsl, write a top-level script" in py_dsl
     assert "print(a, b)" in py_dsl
+    assert "a, b = b, a % b" in py_dsl
     assert "1D integer lists" in py_dsl
-    assert "no def helpers, imports, floats, tuples, dicts, or strings" in py_dsl
+    assert "no def helpers, imports, floats, tuple values, dicts, or strings" in py_dsl
     assert "if the task asks for a result modulo M, apply % M" in py_dsl
     assert "def solve():" not in py_dsl
-    assert "powmod" in py_dsl and "modinv" in py_dsl and "fibmod" in py_dsl
+    assert (
+        "powmod(a, e, m)" in py_dsl
+        and "mulmod(a, b, m)" in py_dsl
+        and "modinv(a, m)" in py_dsl
+        and "fibmod(n, m)" in py_dsl
+    )
 
     with pytest.raises(ValueError, match="Unsupported prompt_mode"):
         EvaluationHarness(

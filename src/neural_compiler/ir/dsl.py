@@ -1,10 +1,10 @@
 """R1 research track: compact typed surface DSL lowered to jailed Wasmtime (WAT).
 
 Parses a statically-typed `i64` Python-subset via stdlib `ast` with lowered
-math/number-theory intrinsics (`powmod`, `gcd`, `lcm`, `modinv`, `isqrt`,
-`comb`, `fibmod`, `abs`, `min`, `max`), emits valid WebAssembly Text (WAT)
-exporting `solve() -> i64`, and executes inside the existing jailed `run_wat`
-sandbox (`bwrap` + `wasmtime` Cranelift + fuel limits).
+math/number-theory intrinsics (`powmod`, `mulmod`, `gcd`, `lcm`, `modinv`,
+`isqrt`, `comb`, `fibmod`, `abs`, `min`, `max`), emits valid WebAssembly Text
+(WAT) exporting `solve() -> i64`, and executes inside the existing jailed
+`run_wat` sandbox (`bwrap` + `wasmtime` Cranelift + fuel limits).
 """
 
 from __future__ import annotations
@@ -29,6 +29,16 @@ from neural_compiler.bridge.seccomp import SeccompPolicy
 _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
 _VALID_DSL_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+DEFAULT_DSL_FUEL = 2_000_000_000
+_DSL_TRAP_HINT = (
+    "Hint: Wasm unreachable trap in R1 DSL — check for signed 64-bit overflow "
+    "(apply % M or use mulmod(a, b, M)), division/modulo by zero, negative exponent, "
+    "or out-of-bounds list index."
+)
+_DSL_FUEL_HINT = (
+    "Hint: R1 DSL ran out of execution fuel — check for an infinite loop or use an "
+    "O(sqrt(n)) / O(log n) algorithm or built-in intrinsic (e.g., fibmod, powmod)."
+)
 
 DSL_INTRINSICS: tuple[str, ...] = (
     "abs",
@@ -37,6 +47,7 @@ DSL_INTRINSICS: tuple[str, ...] = (
     "gcd",
     "lcm",
     "powmod",
+    "mulmod",
     "modinv",
     "isqrt",
     "comb",
@@ -624,7 +635,8 @@ class _FunctionCompiler:
             for elt in node.elts:
                 if self._is_list_expr(elt):
                     raise DSLCompileError(
-                        "Nested lists are not supported; only 1D i64 lists are supported"
+                        "Nested lists are not supported; only 1D i64 lists are supported "
+                        "(use scalar variables or built-in intrinsics like fibmod(n, m) instead of 2D matrices)"
                     )
             lines = [
                 f"{pad}(local.set {target_local} "
@@ -650,7 +662,8 @@ class _FunctionCompiler:
                 )
             if self._is_list_expr(list_node.elts[0]):
                 raise DSLCompileError(
-                    "Nested lists are not supported; only 1D i64 lists are supported"
+                    "Nested lists are not supported; only 1D i64 lists are supported "
+                    "(use scalar variables or built-in intrinsics like fibmod(n, m) instead of 2D matrices)"
                 )
             fill_expr = self._emit_expr(list_node.elts[0])
             count_expr = self._emit_expr(count_node)
@@ -880,6 +893,7 @@ class _FunctionCompiler:
             "gcd": (2, "__gcd"),
             "lcm": (2, "__lcm"),
             "powmod": (3, "__powmod"),
+            "mulmod": (3, "__mulmod"),
             "modinv": (2, "__modinv"),
             "isqrt": (1, "__isqrt"),
             "comb": (2, "__comb"),
@@ -968,6 +982,11 @@ class _FunctionCompiler:
                     local = self._ensure_local(elt.id)
                     lines.append(f"{pad}(local.set {local} (local.get {tmp}))")
                 return lines
+            if isinstance(target, ast.Tuple):
+                raise DSLCompileError(
+                    "Tuple unpacking only supports literal right-hand tuples like "
+                    "'a, b = b, a % b'; to unpack a list, index elements explicitly (a = xs[0]; b = xs[1])"
+                )
             raise DSLCompileError("Unsupported assignment target")
         if isinstance(stmt, ast.AnnAssign):
             if not isinstance(stmt.target, ast.Name) or stmt.value is None:
@@ -1454,7 +1473,7 @@ def compile_dsl_to_wat(code: str) -> str:
 def run_dsl(
     code: str,
     *,
-    fuel: int = 20_000_000_000,
+    fuel: int = DEFAULT_DSL_FUEL,
     timeout: float = 20,
     output_limit: int = MAX_OUTPUT_BYTES,
     seccomp: SeccompPolicy | None = None,
@@ -1476,7 +1495,7 @@ def run_dsl(
         return ExecutionResult(
             "timeout", stderr="DSL compilation exhausted the wall-clock deadline"
         )
-    return run_wat(
+    result = run_wat(
         wat,
         fuel=fuel,
         timeout=remaining,
@@ -1485,9 +1504,25 @@ def run_dsl(
         cgroup=cgroup,
         sandbox=sandbox_mode,
     )
+    if (
+        result.status == "runtime_error"
+        and "unreachable" in result.stderr.lower()
+        and _DSL_TRAP_HINT not in result.stderr
+    ):
+        stderr = f"{result.stderr.rstrip()}\n{_DSL_TRAP_HINT}".strip()
+        return ExecutionResult(result.status, result.stdout, stderr, result.returncode)
+    if (
+        result.status == "timeout"
+        and "fuel" in result.stderr.lower()
+        and _DSL_FUEL_HINT not in result.stderr
+    ):
+        stderr = f"{result.stderr.rstrip()}\n{_DSL_FUEL_HINT}".strip()
+        return ExecutionResult(result.status, result.stdout, stderr, result.returncode)
+    return result
 
 
 __all__ = [
+    "DEFAULT_DSL_FUEL",
     "DSLCompileError",
     "DSL_INTRINSICS",
     "compile_dsl_to_wat",

@@ -406,44 +406,58 @@ def _build_system_prompt(
             "Solve the task by immediately calling the run tool with a short, "
             "top-level dsl script that ends with print(result) for one 64-bit "
             "integer or print(a, b) for multiple 64-bit integers (e.g., numerator "
-            "and denominator). Use signed 64-bit integers, 1D integer lists "
-            "([1, 2], [0] * n, len, sum, xs[i], append, pop, for x in xs or "
-            "reversed(xs)), integer-only ops ('//' and isqrt, no floats), and "
-            "built-in i64 intrinsics directly without redefining them "
-            "(abs, min, max, gcd, lcm, powmod, modinv, isqrt, comb, fibmod; no "
-            "def helpers, imports, floats, tuples, dicts, or strings). If the task "
-            "asks for a result modulo M, apply % M at every intermediate step to "
-            "avoid signed 64-bit overflow. Do not do arithmetic by hand or write "
-            "markdown code blocks. After receiving the tool result, immediately "
-            f"respond with Final answer: {task.answer_format}."
+            "and denominator). Use signed 64-bit integers, simultaneous scalar "
+            "swaps (a, b = b, a % b), 1D integer lists ([1, 2], [0] * n, len, "
+            "sum, xs[i], append, pop, for x in xs or reversed(xs)), integer-only "
+            "ops ('//' and isqrt(n), no floats), and built-in i64 intrinsics "
+            "directly without redefining them: abs(x), min(a, b), max(a, b), "
+            "gcd(a, b), lcm(a, b), powmod(a, e, m), mulmod(a, b, m), "
+            "modinv(a, m), isqrt(n), comb(n, k), fibmod(n, m) (no def helpers, "
+            "imports, floats, tuple values, dicts, or strings). If the task "
+            "asks for a result modulo M, apply % M at every intermediate step "
+            "(or use mulmod(a, b, M) for large products) to avoid signed 64-bit "
+            "overflow. Do not do arithmetic by hand or write markdown code "
+            "blocks. After receiving the tool result, immediately respond with "
+            f"Final answer: {task.answer_format}."
         )
     lang_hint = (
         allowed_languages[0]
         if len(allowed_languages) == 1
         else f"one of ({', '.join(allowed_languages)})"
     )
+    python_clause = (
+        " For python, prefer exact stdlib arithmetic (e.g., math and "
+        "fractions.Fraction for rational numbers) over floating-point or "
+        "manual fraction loops."
+        if "python" in allowed_languages
+        else ""
+    )
     dsl_clause = (
         " For dsl, write a top-level script ending with print(result) or "
-        "print(a, b) for 64-bit integers using signed 64-bit integers, 1D "
-        "integer lists ([1, 2], [0] * n, len, sum, xs[i], append, pop, "
-        "for x in xs or reversed(xs)), integer-only ops ('//' and isqrt, no "
-        "floats), and built-in i64 intrinsics directly without redefining them "
-        "(abs, min, max, gcd, lcm, powmod, modinv, isqrt, comb, fibmod; no "
-        "def helpers, imports, floats, tuples, dicts, or strings); if the task "
-        "asks for a result modulo M, apply % M at every intermediate step to "
+        "print(a, b) for 64-bit integers using signed 64-bit integers, "
+        "simultaneous scalar swaps (a, b = b, a % b), 1D integer lists "
+        "([1, 2], [0] * n, len, sum, xs[i], append, pop, for x in xs or "
+        "reversed(xs)), integer-only ops ('//' and isqrt(n), no floats), and "
+        "built-in i64 intrinsics directly without redefining them: abs(x), "
+        "min(a, b), max(a, b), gcd(a, b), lcm(a, b), powmod(a, e, m), "
+        "mulmod(a, b, m), modinv(a, m), isqrt(n), comb(n, k), fibmod(n, m) "
+        "(no def helpers, imports, floats, tuple values, dicts, or strings); "
+        "if the task asks for a result modulo M, apply % M at every "
+        "intermediate step (or use mulmod(a, b, M) for large products) to "
         "avoid signed 64-bit overflow."
         if "dsl" in allowed_languages
         else ""
     )
     c_clause = (
         " For c, write strict C99 using int64_t/long long (do not use __int128; "
-        "use a modular addition/doubling loop if products can exceed 64 bits)."
+        "use a modular addition/doubling loop if products can exceed 64 bits; "
+        "keep helpers like gcd separate so live variables are not overwritten)."
         if "c" in allowed_languages
         else ""
     )
     return (
         f"Solve the task by immediately calling the run tool with a short {lang_hint} "
-        f"program that prints only the final result.{dsl_clause}{c_clause} Do not do arithmetic by hand or "
+        f"program that prints only the final result.{python_clause}{dsl_clause}{c_clause} Do not do arithmetic by hand or "
         "write markdown code blocks. After receiving the tool result, immediately "
         f"respond with Final answer: {task.answer_format}."
     )

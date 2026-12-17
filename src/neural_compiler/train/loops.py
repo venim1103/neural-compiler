@@ -315,6 +315,7 @@ def run_sft_training(
                     order[idx : idx + config.batch_size]
                     for idx in range(0, len(order), config.batch_size)
                 ]
+                grad_scale = float(min(config.grad_accum_steps, len(microbatches)))
                 for start in range(0, len(microbatches), config.grad_accum_steps):
                     chunk = microbatches[start : start + config.grad_accum_steps]
                     divisor = float(len(chunk))
@@ -322,7 +323,7 @@ def run_sft_training(
                     chunk_tokens = 0
                     for microbatch in chunk:
                         out = masked_sft_backward(
-                            model, microbatch, loss_scale=divisor
+                            model, microbatch, loss_scale=grad_scale
                         )
                         chunk_loss += out.mean_nll / divisor
                         chunk_tokens += out.active_tokens
@@ -417,6 +418,7 @@ def run_grpo_training(
                 microbatches = _group_batches(
                     trainable_records, config.batch_size, rng
                 )
+                grad_scale = float(min(config.grad_accum_steps, len(microbatches)))
                 for start in range(0, len(microbatches), config.grad_accum_steps):
                     chunk = microbatches[start : start + config.grad_accum_steps]
                     divisor = float(len(chunk))
@@ -431,7 +433,7 @@ def run_grpo_training(
                             model,
                             microbatch,
                             grpo_config,
-                            loss_scale=divisor,
+                            loss_scale=grad_scale,
                             ref_model=resolved_ref,
                             ref_lora_state=ref_lora_state,
                             use_base_as_ref=use_base_ref,

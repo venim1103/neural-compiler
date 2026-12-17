@@ -1344,4 +1344,67 @@ def test_online_grpo_flushes_checkpoint_and_rollouts_per_iteration(
     assert len(saved_records) == 2
 
 
+def test_partial_trailing_accum_chunk_scales_by_full_accum_divisor(
+    hybrid_model, monkeypatch
+):
+    import neural_compiler.train.loops as loops_mod
+
+    records = [
+        _make_record(
+            case_id=f"c{i // 2}",
+            rollout_index=i % 2,
+            token_ids=(5, 6, 7 + (i % 3), 8),
+            loss_mask=(0, 0, 1, 1),
+            reward=float(i % 2),
+        )
+        for i in range(6)
+    ]
+
+    seen_sft_scales: list[float] = []
+    orig_sft = loops_mod.masked_sft_backward
+
+    def spy_sft(model, batch, **kwargs):
+        seen_sft_scales.append(kwargs["loss_scale"])
+        return orig_sft(model, batch, **kwargs)
+
+    monkeypatch.setattr(loops_mod, "masked_sft_backward", spy_sft)
+    # 6 records, batch_size=2 => 3 microbatches; grad_accum_steps=2 => chunks of [2, 1].
+    sft_summary = run_sft_training(
+        copy.deepcopy(hybrid_model).eval(),
+        records,
+        TrainConfig(
+            epochs=1,
+            batch_size=2,
+            grad_accum_steps=2,
+            lora=LoRAConfig(rank=4, alpha=8.0),
+        ),
+    )
+    assert sft_summary.steps == 2
+    assert seen_sft_scales == [2.0, 2.0, 2.0]
+
+    seen_grpo_scales: list[float] = []
+    orig_grpo = loops_mod.grpo_backward
+
+    def spy_grpo(model, batch, config, **kwargs):
+        seen_grpo_scales.append(kwargs["loss_scale"])
+        return orig_grpo(model, batch, config, **kwargs)
+
+    monkeypatch.setattr(loops_mod, "grpo_backward", spy_grpo)
+    # 3 groups of 2 records, batch_size=2 => 3 microbatches; grad_accum_steps=2 => chunks [2, 1].
+    grpo_summary = run_grpo_training(
+        copy.deepcopy(hybrid_model).eval(),
+        records,
+        TrainConfig(
+            epochs=1,
+            batch_size=2,
+            grad_accum_steps=2,
+            lora=LoRAConfig(rank=4, alpha=8.0),
+        ),
+        GRPOConfig(clip_eps=0.2, kl_beta=0.0),
+    )
+    assert grpo_summary.steps == 2
+    assert seen_grpo_scales == [2.0, 2.0, 2.0]
+
+
+
 

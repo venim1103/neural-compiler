@@ -392,6 +392,8 @@ def run_hex(
 
 Language = Literal["python", "c", "asm", "wat", "hex", "dsl"]
 ALL_LANGUAGES: tuple[Language, ...] = ("python", "c", "asm", "wat", "hex", "dsl")
+DEFAULT_WAT_FUEL = 20_000_000_000
+DEFAULT_DSL_FUEL = 2_000_000_000
 
 
 @dataclass(frozen=True)
@@ -410,7 +412,8 @@ class BridgePolicy:
     allow_unresolved_imports: bool = False
     c_compiler: CCompiler = "gcc"
     c_sanitizer: CSanitizer = "none"
-    wat_fuel: int = 20_000_000_000
+    wat_fuel: int = DEFAULT_WAT_FUEL
+    dsl_fuel: int | None = None
     hex_max_insns: int = 200_000_000
     sandbox: SandboxMode = "bwrap"
 
@@ -419,6 +422,8 @@ class BridgePolicy:
         _validate_sandbox_mode(self.sandbox)
         _build_c_compile_command(self.c_compiler, self.c_sanitizer)
         _validate_runtime_budget("wat", self.wat_fuel, "wat_fuel")
+        if self.dsl_fuel is not None:
+            _validate_runtime_budget("wat", self.dsl_fuel, "dsl_fuel")
         _validate_runtime_budget("hex", self.hex_max_insns, "hex_max_insns")
         if self.allowed_imports is not None:
             object.__setattr__(self, "allowed_imports", frozenset(self.allowed_imports))
@@ -489,9 +494,18 @@ def execute_program(
     if language == "dsl":
         from neural_compiler.ir import dsl as ir_dsl
 
+        effective_fuel = (
+            policy.dsl_fuel
+            if policy.dsl_fuel is not None
+            else (
+                policy.wat_fuel
+                if policy.wat_fuel != DEFAULT_WAT_FUEL
+                else DEFAULT_DSL_FUEL
+            )
+        )
         return ir_dsl.run_dsl(
             code,
-            fuel=policy.wat_fuel,
+            fuel=effective_fuel,
             timeout=effective_timeout,
             output_limit=policy.output_limit,
             seccomp=policy.seccomp,

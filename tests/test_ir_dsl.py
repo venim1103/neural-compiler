@@ -484,8 +484,10 @@ def test_r1_dsl_1d_lists_checked_overflow_and_actionable_diagnostics() -> None:
         compile_dsl_to_wat("n = 9\nint_root = n ** 0.5\nint_root\n")
     with pytest.raises(DSLCompileError, match="no imports needed"):
         compile_dsl_to_wat("import math\nmath.gcd(4, 2)\n")
-    with pytest.raises(DSLCompileError, match="Nested lists"):
+    with pytest.raises(DSLCompileError, match="fibmod"):
         compile_dsl_to_wat("xs = [[1, 2]]\n0\n")
+    with pytest.raises(DSLCompileError, match="index elements explicitly"):
+        compile_dsl_to_wat("xs = [1, 2]\na, b = xs\nprint(a, b)\n")
     with pytest.raises(DSLCompileError, match="cannot be used as a scalar"):
         compile_dsl_to_wat("xs = [1, 2]\nprint(xs)\n")
     with pytest.raises(DSLCompileError, match="cannot change type"):
@@ -566,11 +568,49 @@ print(last, len(xs), total)
     ):
         ov_res = run_dsl(overflow_src, timeout=10)
         assert ov_res.status == "runtime_error", (overflow_src, ov_res)
+        assert "mulmod(a, b, M)" in ov_res.stderr, (overflow_src, ov_res)
+
+    # 4. Built-in mulmod(a, b, m) avoids i64 overflow even for moduli > 3e9,
+    #    and fuel exhaustion attaches an actionable hint.
+    large_m = 1000000000000037
+    large_a = 987654321012345
+    large_b = 876543210987654
+    mulmod_res = run_dsl(
+        f"print(mulmod({large_a}, {large_b}, {large_m}))\n", timeout=10
+    )
+    assert mulmod_res.status == "ok", mulmod_res
+    assert int(mulmod_res.stdout.strip()) == (large_a * large_b) % large_m
+
+    fuel_res = run_dsl("i = 0\nwhile 1:\n    i += 1\nprint(i)\n", fuel=50_000, timeout=10)
+    assert fuel_res.status == "timeout", fuel_res
+    assert "execution fuel" in fuel_res.stderr, fuel_res
 
     # Boundary non-overflowing powers (2**62 and (-2)**63 == INT64_MIN) succeed.
     pow_ok = run_dsl("print(2 ** 62, (-2) ** 63)\n", timeout=10)
     assert pow_ok.status == "ok", pow_ok
     assert pow_ok.stdout.strip() == f"{1 << 62} {-(1 << 63)}"
+
+
+def test_bridge_policy_dsl_fuel_default_and_overrides(monkeypatch) -> None:
+    import neural_compiler.ir.dsl as ir_dsl
+    from neural_compiler.bridge import BridgePolicy, ExecutionResult, execute_program
+
+    seen_fuels: list[int] = []
+
+    def spy_run_dsl(code: str, **kwargs):
+        seen_fuels.append(kwargs["fuel"])
+        return ExecutionResult("ok", "42\n", "", 0)
+
+    monkeypatch.setattr(ir_dsl, "run_dsl", spy_run_dsl)
+
+    execute_program("dsl", "42", BridgePolicy())
+    execute_program("dsl", "42", BridgePolicy(wat_fuel=1_000_000))
+    execute_program("dsl", "42", BridgePolicy(dsl_fuel=500_000))
+    execute_program("dsl", "42", BridgePolicy(wat_fuel=1_000_000, dsl_fuel=500_000))
+    assert seen_fuels == [ir_dsl.DEFAULT_DSL_FUEL, 1_000_000, 500_000, 500_000]
+
+    with pytest.raises(ValueError, match="dsl_fuel"):
+        BridgePolicy(dsl_fuel=0)
 
 
 def test_tool_call_syntax_constraint_ignores_prompt_tool_call_tokens(
