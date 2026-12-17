@@ -340,6 +340,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Reuse pre-validated `no_tool` CaseResults from an earlier schema-v1 cases JSON file during --run-eval instead of re-running unconstrained no_tool inference",
     )
     parser.add_argument(
+        "--reuse-python-cases",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Reuse pre-validated `python_tool` CaseResults from an earlier schema-v1 cases JSON file (same model/adapter) during --run-eval instead of re-running python_tool inference",
+    )
+    parser.add_argument(
         "--checkpoint",
         type=Path,
         default=None,
@@ -700,6 +707,8 @@ def main(argv: list[str] | None = None) -> int:
             )
     if args.reuse_no_tool_cases is not None and args.run_eval is None:
         parser.error("--reuse-no-tool-cases requires --run-eval")
+    if args.reuse_python_cases is not None and args.run_eval is None:
+        parser.error("--reuse-python-cases requires --run-eval")
     if args.checkpoint is not None and args.run_eval is None:
         parser.error("--checkpoint requires --run-eval")
     if args.languages is not None and not rollout_action:
@@ -835,6 +844,7 @@ def main(argv: list[str] | None = None) -> int:
         from neural_compiler.eval.runner import (
             _index_resumed_cases,
             _index_reusable_no_tool_cases,
+            _index_reusable_python_cases,
         )
 
         budget_kwargs: dict[str, object] = {"execution_seconds": args.timeout}
@@ -893,6 +903,13 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(
                     "--checkpoint must be a distinct file path from --reuse-no-tool-cases"
                 )
+            if (
+                args.reuse_python_cases is not None
+                and resolved_ckpt == args.reuse_python_cases.resolve()
+            ):
+                raise ValueError(
+                    "--checkpoint must be a distinct file path from --reuse-python-cases"
+                )
         with args.run_eval.open(encoding="utf-8") as source:
             all_tasks = load_tasks(source)
         if args.num_shards is not None:
@@ -919,6 +936,26 @@ def main(argv: list[str] | None = None) -> int:
             reused_no_tool_index = _index_reusable_no_tool_cases(
                 tasks, reused_no_tool_cases, budgets
             )
+        reused_python_cases = None
+        reused_python_index = None
+        if args.reuse_python_cases is not None:
+            if not args.reuse_python_cases.is_file():
+                raise FileNotFoundError(
+                    f"--reuse-python-cases file not found: {args.reuse_python_cases}"
+                )
+            if (
+                reused_no_tool_cases is not None
+                and args.reuse_no_tool_cases is not None
+                and args.reuse_python_cases.resolve()
+                == args.reuse_no_tool_cases.resolve()
+            ):
+                reused_python_cases = reused_no_tool_cases
+            else:
+                with args.reuse_python_cases.open(encoding="utf-8") as reuse_source:
+                    reused_python_cases = load_case_results(reuse_source)
+            reused_python_index = _index_reusable_python_cases(
+                tasks, reused_python_cases, budgets
+            )
         resumed_cases: tuple[CaseResult, ...] | None = None
         if (
             args.checkpoint is not None
@@ -932,6 +969,7 @@ def main(argv: list[str] | None = None) -> int:
                 resumed_cases,
                 budgets,
                 reused_no_tool_index=reused_no_tool_index,
+                reused_python_index=reused_python_index,
             )
         tokenizer, model = load_local_causal_lm(
             args.model,
@@ -1049,6 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
                 prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
                 transcript_sink=transcript_sink,
                 reuse_no_tool_cases=reused_no_tool_cases,
+                reuse_python_cases=reused_python_cases,
                 resume_cases=resumed_cases,
                 on_result=_on_eval_result if args.checkpoint is not None else None,
             )

@@ -1345,9 +1345,12 @@ def test_online_grpo_flushes_checkpoint_and_rollouts_per_iteration(
 
 
 def test_partial_trailing_accum_chunk_scales_by_full_accum_divisor(
-    hybrid_model, monkeypatch
+    tokenizer, hybrid_model, monkeypatch
 ):
     import neural_compiler.train.loops as loops_mod
+    import neural_compiler.train.online as online_mod
+    from neural_compiler.bridge import SamplingConfig
+    from neural_compiler.eval import Budgets, generate_family_tasks
 
     records = [
         _make_record(
@@ -1404,6 +1407,38 @@ def test_partial_trailing_accum_chunk_scales_by_full_accum_divisor(
     )
     assert grpo_summary.steps == 2
     assert seen_grpo_scales == [2.0, 2.0, 2.0]
+
+    seen_online_scales: list[float] = []
+    orig_online_grpo = online_mod.grpo_backward
+
+    def spy_online_grpo(model, batch, config, **kwargs):
+        seen_online_scales.append(kwargs["loss_scale"])
+        return orig_online_grpo(model, batch, config, **kwargs)
+
+    monkeypatch.setattr(online_mod, "grpo_backward", spy_online_grpo)
+    monkeypatch.setattr(online_mod, "collect_trajectories", lambda *a, **kw: tuple(records))
+    online_tasks = generate_family_tasks("gcd_lcm_pair", count=3, seed=5)
+    online_summary = run_online_grpo(
+        online_tasks,
+        tokenizer,
+        copy.deepcopy(hybrid_model).eval(),
+        OnlineGRPOConfig(
+            iterations=1,
+            tasks_per_iter=3,
+            num_rollouts=2,
+            sampling=SamplingConfig(temperature=0.7, top_p=0.95, top_k=16, seed=1),
+            budgets=Budgets(generated_tokens=4, turn_tokens=4, calls=1),
+            train=TrainConfig(
+                epochs=1,
+                batch_size=2,
+                grad_accum_steps=2,
+                lora=LoRAConfig(rank=4, alpha=8.0),
+            ),
+            grpo=GRPOConfig(clip_eps=0.2, kl_beta=0.0),
+        ),
+    )
+    assert online_summary.total_steps == 2
+    assert seen_online_scales == [2.0, 2.0, 2.0]
 
 
 

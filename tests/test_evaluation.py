@@ -1848,6 +1848,7 @@ def test_compiler_prompt_mode_guides_tool_paths_and_validates_mode(
     assert "top-level dsl script" in dsl_only
     assert "print(result)" in dsl_only
     assert "print(a, b)" in dsl_only
+    assert "print(xs)" in dsl_only
     assert "a, b = b, a % b" in dsl_only
     assert "1D integer lists" in dsl_only
     assert "no def helpers, imports, floats, tuple values, dicts, or strings" in dsl_only
@@ -1864,6 +1865,7 @@ def test_compiler_prompt_mode_guides_tool_paths_and_validates_mode(
     assert "one of (python, dsl)" in py_dsl
     assert "For dsl, write a top-level script" in py_dsl
     assert "print(a, b)" in py_dsl
+    assert "print(xs)" in py_dsl
     assert "a, b = b, a % b" in py_dsl
     assert "1D integer lists" in py_dsl
     assert "no def helpers, imports, floats, tuple values, dicts, or strings" in py_dsl

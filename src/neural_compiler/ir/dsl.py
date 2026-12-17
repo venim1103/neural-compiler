@@ -590,6 +590,9 @@ class _FunctionCompiler:
         self.locals_order: list[str] = []
         self.defined_vars: set[str] = set(params)
         self.list_vars: set[str] = set()
+        self.returns_list: bool = False
+        self._saw_scalar_return: bool = False
+        self._saw_list_return: bool = False
         self._temp_counter = 0
         self._label_counter = 0
         self._loops: list[_LoopLabels] = []
@@ -1048,6 +1051,39 @@ class _FunctionCompiler:
                     raise DSLCompileError(
                         f"Function {self.name!r} expects 1 return value, got {len(stmt.value.elts)}"
                     )
+                if isinstance(stmt.value, ast.Starred):
+                    if self.name != "solve" or not self._is_list_expr(stmt.value.value):
+                        raise DSLCompileError(
+                            "print(*xs) requires a 1D integer list in the R1 DSL"
+                        )
+                    list_target = stmt.value.value
+                elif self.name == "solve" and self._is_list_expr(stmt.value):
+                    list_target = stmt.value
+                else:
+                    list_target = None
+
+                if list_target is not None:
+                    if self._saw_scalar_return:
+                        raise DSLCompileError(
+                            "solve() cannot mix scalar and list return values"
+                        )
+                    self._saw_list_return = True
+                    self._use_helper("__list_len")
+                    if (
+                        isinstance(list_target, ast.Name)
+                        and list_target.id in self.list_vars
+                    ):
+                        return [f"{pad}(return (local.get ${list_target.id}))"]
+                    tmp = self._fresh_temp("__ret_list")
+                    lines = self._emit_list_init(tmp, list_target, indent)
+                    lines.append(f"{pad}(return (local.get {tmp}))")
+                    return lines
+
+                if self._saw_list_return:
+                    raise DSLCompileError(
+                        "solve() cannot mix scalar and list return values"
+                    )
+                self._saw_scalar_return = True
                 return [f"{pad}(return {self._emit_expr(stmt.value)})"]
             if not isinstance(stmt.value, ast.Tuple):
                 raise DSLCompileError(
@@ -1265,7 +1301,9 @@ class _FunctionCompiler:
 
     def build_wat(self, body: list[ast.stmt], *, export: bool = False) -> str:
         body_lines = self.emit_stmts(body, indent=4)
-        export_clause = f' (export "{self.name}")' if export else ""
+        self.returns_list = self._saw_list_return
+        export_name = "solve_list" if (export and self.returns_list) else self.name
+        export_clause = f' (export "{export_name}")' if export else ""
         param_clause = "".join(f" (param ${p} i64)" for p in self.params)
         result_types = " ".join(["i64"] * self.result_arity)
         fallback_zeros = " ".join(["(i64.const 0)"] * self.result_arity)
@@ -1378,16 +1416,23 @@ def _extract_functions(tree: ast.Module) -> list[ast.FunctionDef]:
                 raise DSLCompileError(
                     "Keyword arguments are not supported in print() in the R1 DSL"
                 )
-            if not (1 <= len(value.args) <= _MAX_DSL_RESULTS):
-                raise DSLCompileError(
-                    f"print() expects 1 to {_MAX_DSL_RESULTS} integer arguments, "
-                    f"got {len(value.args)}"
+            if any(isinstance(arg, ast.Starred) for arg in value.args):
+                if len(value.args) != 1:
+                    raise DSLCompileError(
+                        "Starred print(*xs) only supports a single 1D integer list"
+                    )
+                value = value.args[0]
+            else:
+                if not (1 <= len(value.args) <= _MAX_DSL_RESULTS):
+                    raise DSLCompileError(
+                        f"print() expects 1 to {_MAX_DSL_RESULTS} integer arguments, "
+                        f"got {len(value.args)}"
+                    )
+                value = (
+                    value.args[0]
+                    if len(value.args) == 1
+                    else ast.Tuple(elts=list(value.args), ctx=ast.Load())
                 )
-            value = (
-                value.args[0]
-                if len(value.args) == 1
-                else ast.Tuple(elts=list(value.args), ctx=ast.Load())
-            )
         body = [*top_stmts[:-1], ast.Return(value=value)]
     else:
         raise DSLCompileError(
@@ -1445,6 +1490,7 @@ def compile_dsl_to_wat(code: str) -> str:
 
     used_helpers: set[str] = set()
     wat_funcs: list[str] = []
+    exports_list = False
     for fn in funcs:
         params = [arg.arg for arg in fn.args.args]
         result_arity = _infer_result_arity(fn)
@@ -1456,9 +1502,16 @@ def compile_dsl_to_wat(code: str) -> str:
             result_arity=result_arity,
         )
         wat_funcs.append(compiler.build_wat(fn.body, export=(fn.name == "solve")))
+        if fn.name == "solve" and compiler.returns_list:
+            exports_list = True
 
+    memory_decl = (
+        '  (memory (export "memory") 1 1024)'
+        if exports_list
+        else "  (memory 1 1024)"
+    )
     memory_header = (
-        ["  (memory 1 1024)", "  (global $__heap (mut i32) (i32.const 16))"]
+        [memory_decl, "  (global $__heap (mut i32) (i32.const 16))"]
         if used_helpers & _MEMORY_HELPERS
         else []
     )

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import struct
 import sys
 from pathlib import Path
+
+_MAX_LIST_OUTPUT_ELEMENTS = 1024
 
 
 def run_wat(code: str, fuel: int) -> tuple[int, str]:
@@ -32,21 +35,54 @@ def run_wat(code: str, fuel: int) -> tuple[int, str]:
     store.set_limits(memory_size=64 * 1024 * 1024, table_elements=100_000, instances=1)
     try:
         instance = wasmtime.Instance(store, module, [])
-        solve = instance.exports(store).get("solve")
-        if not isinstance(solve, wasmtime.Func):
-            return 1, "Module must export a function named solve"
-        signature = solve.type(store)
+        exports = instance.exports(store)
+        solve = exports.get("solve")
         i64_type = wasmtime.ValType.i64()
+        if isinstance(solve, wasmtime.Func):
+            signature = solve.type(store)
+            if (
+                signature.params
+                or not (1 <= len(signature.results) <= 16)
+                or any(res_type != i64_type for res_type in signature.results)
+            ):
+                return 1, "solve must take no arguments and return 1 to 16 i64 values"
+            result = solve(store)
+            if len(signature.results) == 1:
+                return 0, str(result)
+            return 0, " ".join(str(v) for v in result)
+
+        solve_list = exports.get("solve_list")
+        if not isinstance(solve_list, wasmtime.Func):
+            return 1, "Module must export a function named solve"
+        signature = solve_list.type(store)
         if (
             signature.params
-            or not (1 <= len(signature.results) <= 16)
-            or any(res_type != i64_type for res_type in signature.results)
+            or len(signature.results) != 1
+            or signature.results[0] != i64_type
         ):
-            return 1, "solve must take no arguments and return 1 to 16 i64 values"
-        result = solve(store)
-        if len(signature.results) == 1:
-            return 0, str(result)
-        return 0, " ".join(str(v) for v in result)
+            return 1, "solve_list must take no arguments and return one i64 handle"
+        memory = exports.get("memory")
+        if not isinstance(memory, wasmtime.Memory):
+            return 1, "solve_list module must export linear memory"
+        hdr = int(solve_list(store))
+        mem_len = memory.data_len(store)
+        if hdr <= 0 or hdr + 12 > mem_len:
+            return 1, f"solve_list returned invalid list handle: {hdr}"
+        length, _cap, data_ptr = struct.unpack(
+            "<III", memory.read(store, hdr, hdr + 12)
+        )
+        if length > _MAX_LIST_OUTPUT_ELEMENTS:
+            return (
+                1,
+                f"List output length {length} exceeds maximum ({_MAX_LIST_OUTPUT_ELEMENTS})",
+            )
+        if length == 0:
+            return 0, ""
+        end_ptr = data_ptr + length * 8
+        if end_ptr > mem_len:
+            return 1, "solve_list data pointer out of bounds"
+        values = struct.unpack(f"<{length}q", memory.read(store, data_ptr, end_ptr))
+        return 0, " ".join(str(v) for v in values)
     except wasmtime.Trap as exc:
         return (3 if exc.trap_code == wasmtime.TrapCode.OUT_OF_FUEL else 1), str(exc)
     except wasmtime.WasmtimeError as exc:

@@ -1054,6 +1054,81 @@ def test_cli_reuse_no_tool_cases_validation_and_inference_skip(
     assert t_by_path["no_tool"]["elapsed_seconds"] == 12.5
     assert "reused" not in t_by_path["current_best"]
 
+    # CLI guard + combined --reuse-no-tool-cases & --reuse-python-cases skips both
+    # no_tool and python_tool sessions (only 1 session for current_best).
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--reuse-python-cases", str(tmp_path / "prev.json")])
+    assert exc.value.code == 2
+    assert "--reuse-python-cases requires --run-eval" in capsys.readouterr().err
+
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", forbid_load)
+    with pytest.raises(FileNotFoundError, match="--reuse-python-cases"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(tmp_path / "out_py_missing.json"),
+                "--reuse-python-cases",
+                str(tmp_path / "missing_py.json"),
+            ]
+        )
+
+    session_count = 0
+    streams = iter([iter(tokenizer.encode(dsl_script, add_special_tokens=False))])
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", fake_loader)
+    monkeypatch.setattr(runner_mod, "load_local_causal_lm", fake_loader)
+
+    out_both = tmp_path / "dsl_both_reused.json"
+    transcript_both = tmp_path / "dsl_both_transcripts.json"
+    rc = main(
+        [
+            "--run-eval",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--current-best-lang",
+            "dsl",
+            "--reuse-no-tool-cases",
+            str(out_file),
+            "--reuse-python-cases",
+            str(out_file),
+            "--dump-transcripts",
+            str(transcript_both),
+            "--output",
+            str(out_both),
+            "--max-generated-tokens",
+            "256",
+            "--max-calls",
+            "2",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc == 0
+    assert session_count == 1
+    capsys.readouterr()
+
+    with out_both.open(encoding="utf-8") as handle:
+        reloaded_both = load_case_results(handle)
+    by_path_both = {row.path: row for row in reloaded_both}
+    assert by_path_both["no_tool"] == by_path["no_tool"]
+    assert by_path_both["python_tool"] == by_path["python_tool"]
+    assert by_path_both["current_best"].outcome == "correct"
+    validate_references(tasks, reloaded_both)
+
+    t_both = {
+        entry["path"]: entry
+        for entry in json.loads(transcript_both.read_text(encoding="utf-8"))[
+            "transcripts"
+        ]
+    }
+    assert t_both["no_tool"]["reused"] is True
+    assert t_both["python_tool"]["reused"] is True
+    assert "reused" not in t_both["current_best"]
+
 
 @pytest.mark.parametrize("transcript_name", ["transcripts.json", "transcripts.jsonl"])
 def test_cli_eval_checkpoint_guards_and_mid_run_resume(

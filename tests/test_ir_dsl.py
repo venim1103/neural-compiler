@@ -489,7 +489,11 @@ def test_r1_dsl_1d_lists_checked_overflow_and_actionable_diagnostics() -> None:
     with pytest.raises(DSLCompileError, match="index elements explicitly"):
         compile_dsl_to_wat("xs = [1, 2]\na, b = xs\nprint(a, b)\n")
     with pytest.raises(DSLCompileError, match="cannot be used as a scalar"):
-        compile_dsl_to_wat("xs = [1, 2]\nprint(xs)\n")
+        compile_dsl_to_wat("xs = [1, 2]\nprint(xs + 1)\n")
+    with pytest.raises(DSLCompileError, match="only supports a single 1D integer list"):
+        compile_dsl_to_wat("xs = [1, 2]\nprint(1, *xs)\n")
+    with pytest.raises(DSLCompileError, match="requires a 1D integer list"):
+        compile_dsl_to_wat("x = 5\nprint(*x)\n")
     with pytest.raises(DSLCompileError, match="cannot change type"):
         compile_dsl_to_wat("xs = [1, 2]\nxs = 5\nprint(xs)\n")
 
@@ -545,11 +549,37 @@ print(last, len(xs), total)
 """,
             f"144 11 {sum(i * i for i in range(1, 12) if i * i != 16) + 60}",
         ),
+        # Recurrence prefix printed directly via print(xs) and print(*xs).
+        (
+            """
+seq = [1, 2]
+for i in range(4):
+    seq.append(3 * seq[-1] - seq[-2])
+print(seq)
+""",
+            "1 2 5 13 34 89",
+        ),
+        (
+            """
+seq = [1, 2]
+for i in range(4):
+    seq.append(3 * seq[-1] - seq[-2])
+print(*seq)
+""",
+            "1 2 5 13 34 89",
+        ),
+        ("print([3, -7, 42])\n", "3 -7 42"),
+        ("print([])\n", ""),
     ]
     for source, expected in list_cases:
         res = run_dsl(source, timeout=10)
         assert res.status == "ok", (source, res)
         assert res.stdout.strip() == expected, (source, res)
+
+    # Returning a list exceeding the 1,024-element runtime cap fails cleanly.
+    oversize_list = run_dsl("xs = [0] * 1025\nprint(xs)\n", timeout=10)
+    assert oversize_list.status == "runtime_error", oversize_list
+    assert "exceeds maximum" in oversize_list.stderr, oversize_list
 
     # Out-of-bounds list indexing traps safely.
     oob = run_dsl("xs = [1, 2, 3]\nprint(xs[3])\n", timeout=10)

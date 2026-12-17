@@ -571,6 +571,9 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert dsl_tokens[dsl_tokens.index("--reuse-no-tool-cases") + 1].endswith(
         "grpo_cases.json"
     )
+    assert dsl_tokens[dsl_tokens.index("--reuse-python-cases") + 1].endswith(
+        "grpo_cases.json"
+    )
     assert dsl_tokens[dsl_tokens.index("--checkpoint") + 1].endswith(
         "dsl_eval_cases.checkpoint.json"
     )
@@ -699,6 +702,7 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     )
     assert dsl_only_dry.returncode == 0, dsl_only_dry.stderr
     assert "--reuse-no-tool-cases" not in dsl_only_dry.stdout
+    assert "--reuse-python-cases" not in dsl_only_dry.stdout
 
     # 4. Real offline execution of the `cohorts` stage exports disjoint schema-v1 JSON.
     cohort_dir = tmp_path / "cohort_run"
@@ -851,13 +855,14 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         'SFT_LANGUAGES = "dsl,c,python"',
         "SFT_EPOCHS = 1",
         'SFT_LR = "1e-5"',
+        "GRPO_ITERATIONS = 4",
         'GRPO_LR = "5e-6"',
         'GRPO_LANGUAGES = "dsl"',
         "KL_BETA = 0.05",
         "GRPO_ADV_STD_FLOOR = 0.1",
         "LENGTH_PENALTY = 0.0",
         "EXEC_PENALTY = 0.0",
-        "RUN_SFT_EVAL = True",
+        "RUN_SFT_EVAL = False",
         "--sft-languages",
         "--grpo-adv-std-floor",
         "results_no_weights.zip",

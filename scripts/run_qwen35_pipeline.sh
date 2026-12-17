@@ -959,7 +959,7 @@ if stage_enabled dsl_eval; then
         fi
         DSL_REUSE_FLAGS=()
         if [[ -s "$GRPO_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled eval; }; then
-            DSL_REUSE_FLAGS+=(--reuse-no-tool-cases "$GRPO_CASES")
+            DSL_REUSE_FLAGS+=(--reuse-no-tool-cases "$GRPO_CASES" --reuse-python-cases "$GRPO_CASES")
         fi
         run_sharded_eval \
             "${LOG_DIR}/dsl_eval_report.json" \

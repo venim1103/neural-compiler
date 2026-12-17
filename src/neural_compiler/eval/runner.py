@@ -194,23 +194,26 @@ def _policy_language_executor(
     return _run
 
 
-def _index_reusable_no_tool_cases(
+def _index_reusable_cases(
     tasks: Sequence[Task],
     cases: Sequence[CaseResult],
     budgets: Budgets,
+    *,
+    path: EvalPath,
+    param_name: str,
 ) -> dict[str, CaseResult]:
-    """Validate and index saved `no_tool` results for reuse against `tasks` and `budgets`."""
+    """Validate and index saved `path` results for reuse against `tasks` and `budgets`."""
     if not tasks:
-        raise ValueError("Reusable no_tool validation requires at least one task")
+        raise ValueError(f"Reusable {path} validation requires at least one task")
     reused_by_id: dict[str, CaseResult] = {}
     for case in cases:
         if not isinstance(case, CaseResult):
-            raise TypeError("reuse_no_tool_cases must contain CaseResult instances")
-        if case.path != "no_tool":
+            raise TypeError(f"{param_name} must contain CaseResult instances")
+        if case.path != path:
             continue
         if case.case_id in reused_by_id:
             raise ValueError(
-                f"Duplicate no_tool result for {case.case_id} in reuse_no_tool_cases"
+                f"Duplicate {path} result for {case.case_id} in {param_name}"
             )
         reused_by_id[case.case_id] = case
 
@@ -219,50 +222,82 @@ def _index_reusable_no_tool_cases(
         reused = reused_by_id.get(task.case_id)
         if reused is None:
             raise ValueError(
-                f"Missing reusable no_tool result for task {task.case_id}"
+                f"Missing reusable {path} result for task {task.case_id}"
             )
         if reused.family != task.family:
             raise ValueError(
-                f"Reusable no_tool family differs for {task.case_id}: "
+                f"Reusable {path} family differs for {task.case_id}: "
                 f"{reused.family!r} != {task.family!r}"
             )
         expected_digest = _task_text_digest(task)
         if reused.task_text_sha256 != expected_digest:
             raise ValueError(
-                f"Reusable no_tool task_text_sha256 mismatch for {task.case_id}"
+                f"Reusable {path} task_text_sha256 mismatch for {task.case_id}"
             )
         if reused.budgets != budgets:
             raise ValueError(
-                f"Reusable no_tool budgets differ from active budgets for {task.case_id}"
+                f"Reusable {path} budgets differ from active budgets for {task.case_id}"
             )
         if reused.outcome in ("correct", "wrong_answer", "invalid_answer"):
             expected_outcome = _answer_outcome(task.checker(reused.answer))
             if reused.outcome != expected_outcome:
                 raise ValueError(
-                    f"Reusable no_tool outcome differs from reference for "
+                    f"Reusable {path} outcome differs from reference for "
                     f"{task.case_id}: {reused.outcome} != {expected_outcome}"
                 )
         indexed[task.case_id] = reused
     return indexed
 
 
-class _ReusedNoToolHarness:
-    """Replay pre-validated `no_tool` CaseResults without running model inference."""
+def _index_reusable_no_tool_cases(
+    tasks: Sequence[Task],
+    cases: Sequence[CaseResult],
+    budgets: Budgets,
+) -> dict[str, CaseResult]:
+    """Validate and index saved `no_tool` results for reuse against `tasks` and `budgets`."""
+    return _index_reusable_cases(
+        tasks,
+        cases,
+        budgets,
+        path="no_tool",
+        param_name="reuse_no_tool_cases",
+    )
+
+
+def _index_reusable_python_cases(
+    tasks: Sequence[Task],
+    cases: Sequence[CaseResult],
+    budgets: Budgets,
+) -> dict[str, CaseResult]:
+    """Validate and index saved `python_tool` results for reuse against `tasks` and `budgets`."""
+    return _index_reusable_cases(
+        tasks,
+        cases,
+        budgets,
+        path="python_tool",
+        param_name="reuse_python_cases",
+    )
+
+
+class _ReusedPathHarness:
+    """Replay pre-validated CaseResults for a single path without running inference."""
 
     def __init__(
         self,
+        expected_path: EvalPath,
         budgets: Budgets,
         reused_by_id: dict[str, CaseResult],
         transcript_sink: Callable[[dict[str, object]], None] | None = None,
     ) -> None:
+        self._expected_path = expected_path
         self.budgets = budgets
         self._reused_by_id = reused_by_id
         self._transcript_sink = transcript_sink
 
     def run(self, task: Task, path: EvalPath) -> CaseResult:
-        if path != "no_tool":
+        if path != self._expected_path:
             raise ValueError(
-                f"_ReusedNoToolHarness only supports no_tool, got {path!r}"
+                f"_ReusedPathHarness only supports {self._expected_path}, got {path!r}"
             )
         reused = self._reused_by_id[task.case_id]
         if self._transcript_sink is not None:
@@ -292,6 +327,7 @@ def _index_resumed_cases(
     budgets: Budgets,
     *,
     reused_no_tool_index: dict[str, CaseResult] | None = None,
+    reused_python_index: dict[str, CaseResult] | None = None,
 ) -> dict[tuple[str, EvalPath], CaseResult]:
     """Validate and index partial saved CaseResults for mid-eval checkpoint resume."""
     if not tasks:
@@ -345,6 +381,15 @@ def _index_resumed_cases(
                 f"Checkpoint no_tool result differs from --reuse-no-tool-cases for "
                 f"{case.case_id}"
             )
+        if (
+            reused_python_index is not None
+            and case.path == "python_tool"
+            and reused_python_index[case.case_id] != case
+        ):
+            raise ValueError(
+                f"Checkpoint python_tool result differs from --reuse-python-cases for "
+                f"{case.case_id}"
+            )
         indexed[key] = case
     return indexed
 
@@ -392,6 +437,7 @@ def run_matched_model(
     prompt_mode: PromptMode = "neutral",
     transcript_sink: Callable[[dict[str, object]], None] | None = None,
     reuse_no_tool_cases: Sequence[CaseResult] | None = None,
+    reuse_python_cases: Sequence[CaseResult] | None = None,
     resume_cases: Sequence[CaseResult] | None = None,
     on_result: Callable[[CaseResult], None] | None = None,
     synchronize: Callable[[], None] | None = None,
@@ -429,6 +475,11 @@ def run_matched_model(
         if reuse_no_tool_cases is None
         else _index_reusable_no_tool_cases(tasks, reuse_no_tool_cases, budgets)
     )
+    reused_python_index = (
+        None
+        if reuse_python_cases is None
+        else _index_reusable_python_cases(tasks, reuse_python_cases, budgets)
+    )
     resumed_index = (
         None
         if resume_cases is None
@@ -437,6 +488,7 @@ def run_matched_model(
             resume_cases,
             budgets,
             reused_no_tool_index=reused_no_tool_index,
+            reused_python_index=reused_python_index,
         )
     )
     best_languages = (
@@ -487,7 +539,7 @@ def run_matched_model(
         return _factory
 
     no_tool_runner: EvaluationHarness = (
-        _ReusedNoToolHarness(budgets, reused_no_tool_index, transcript_sink)  # type: ignore[assignment]
+        _ReusedPathHarness("no_tool", budgets, reused_no_tool_index, transcript_sink)  # type: ignore[assignment]
         if reused_no_tool_index is not None
         else EvaluationHarness(
             tokenizer,
@@ -499,9 +551,10 @@ def run_matched_model(
             transcript_sink=transcript_sink,
         )
     )
-    runners: dict[EvalPath, EvaluationHarness] = {
-        "no_tool": no_tool_runner,
-        "python_tool": EvaluationHarness(
+    python_runner: EvaluationHarness = (
+        _ReusedPathHarness("python_tool", budgets, reused_python_index, transcript_sink)  # type: ignore[assignment]
+        if reused_python_index is not None
+        else EvaluationHarness(
             tokenizer,
             make_factory(tool_logit_processor),
             sync,
@@ -509,7 +562,11 @@ def run_matched_model(
             executor=py_exec,
             prompt_mode=resolved_prompt_mode,
             transcript_sink=transcript_sink,
-        ),
+        )
+    )
+    runners: dict[EvalPath, EvaluationHarness] = {
+        "no_tool": no_tool_runner,
+        "python_tool": python_runner,
         "current_best": EvaluationHarness(
             tokenizer,
             make_factory(best_processor),

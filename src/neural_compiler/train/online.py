@@ -277,6 +277,9 @@ def run_online_grpo(
                         microbatches = _group_batches(
                             trainable_records, config.train.batch_size, rng
                         )
+                        grad_scale = float(
+                            min(config.train.grad_accum_steps, len(microbatches))
+                        )
                         for start in range(
                             0, len(microbatches), config.train.grad_accum_steps
                         ):
@@ -292,7 +295,7 @@ def run_online_grpo(
                                     model,
                                     microbatch,
                                     config.grpo,
-                                    loss_scale=divisor,
+                                    loss_scale=grad_scale,
                                     ref_model=resolved_ref,
                                     ref_lora_state=ref_lora_state,
                                     use_base_as_ref=use_base_ref,
