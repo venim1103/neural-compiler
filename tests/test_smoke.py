@@ -1125,3 +1125,30 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         assert expected in combined, f"Missing expected reference: {expected}"
 
 
+def test_benchmark_serving_dry_run_accepts_router_prompt_mode() -> None:
+    import subprocess
+    import sys
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_serving.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--model",
+            "/tmp/fake-model",
+            "--prompt-mode",
+            "router",
+            "--per-family",
+            "1",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["dry_run"] is True
+    assert plan["environment"]["prompt_mode"] == "router"
+
+
