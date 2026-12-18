@@ -73,11 +73,11 @@ _DSL_ALWAYS_FORBIDDEN_KEYWORDS = frozenset(
         "is",
     }
 )
-_DSL_TOPLEVEL_FORBIDDEN_KEYWORDS = _DSL_ALWAYS_FORBIDDEN_KEYWORDS | frozenset(
-    {"def", "return"}
-)
+_DSL_DEF_KEYWORDS = frozenset({"def", "return"})
+_DSL_TOPLEVEL_FORBIDDEN_KEYWORDS = _DSL_ALWAYS_FORBIDDEN_KEYWORDS | _DSL_DEF_KEYWORDS
 _DSL_CLOSE_TAG = "</parameter>"
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_DEF_SOLVE_RE = re.compile(r"^[ \t]*def[ \t]+solve[ \t]*\(", flags=re.MULTILINE)
 _FLOAT_RE = re.compile(r"(?:\d\.(?!\.)|\.\d)")
 _SINGLE_SLASH_RE = re.compile(r"(?<![/<])/(?![/])")
 _LANG_PARAM_RE = re.compile(
@@ -170,7 +170,8 @@ def _is_valid_completed_dsl_prefix(completed_code: str) -> bool:
         indent_len = len(last_code_line) - len(last_code_line.lstrip(" \t"))
         indent_prefix = last_code_line[:indent_len]
         suffix_lines.append(f"{indent_prefix}    pass\n")
-    suffix_lines.append("print(0)\n")
+    if _DEF_SOLVE_RE.search(completed_code) is None:
+        suffix_lines.append("print(0)\n")
 
     closed = (
         completed_code
@@ -182,6 +183,32 @@ def _is_valid_completed_dsl_prefix(completed_code: str) -> bool:
         return True
     except DSLCompileError:
         return False
+
+
+def _has_balanced_closable_body(src: str) -> bool:
+    """Return True if `src` has non-empty code, balanced `()`/`[]`, and no dangling `:` header."""
+    code = _strip_comments_preserve_newlines(src)
+    if not code.strip():
+        return False
+    stack: list[str] = []
+    for ch in code:
+        if ch in "([":
+            stack.append(ch)
+        elif ch == ")":
+            if not stack or stack[-1] != "(":
+                return False
+            stack.pop()
+        elif ch == "]":
+            if not stack or stack[-1] != "[":
+                return False
+            stack.pop()
+    if stack:
+        return False
+    for raw_line in reversed(code.splitlines()):
+        stripped = raw_line.strip()
+        if stripped:
+            return not stripped.endswith(":")
+    return False
 
 
 def _is_valid_dsl_code_prefix(
@@ -288,6 +315,10 @@ def _is_valid_dsl_code_prefix(
                     in_list_depth > 0 or in_append_depth > 0
                 ):
                     return False
+        elif ch == ":":
+            # List slicing (`xs[:-1]`, `xs[1:3]`) is unsupported in R1 DSL.
+            if stack and stack[-1][0] == "[":
+                return False
         elif ch == "]":
             if not stack or stack[-1][0] != "[":
                 return False
@@ -302,6 +333,11 @@ def _is_valid_dsl_code_prefix(
                 in_append_depth -= 1
 
     # Validate forbidden keywords (once complete) and direct function calls.
+    allowed_kw = (
+        _DSL_ALLOWED_KEYWORDS | _DSL_DEF_KEYWORDS
+        if allow_def
+        else _DSL_ALLOWED_KEYWORDS
+    )
     forbidden_kw = (
         _DSL_ALWAYS_FORBIDDEN_KEYWORDS
         if allow_def
@@ -315,7 +351,7 @@ def _is_valid_dsl_code_prefix(
             if not preceded_by_dot and word in forbidden_kw:
                 return False
             # Check for direct call `word(`.
-            if not preceded_by_dot and word not in _DSL_ALLOWED_KEYWORDS:
+            if not preceded_by_dot and word not in allowed_kw:
                 k = end
                 while k < n and code[k] in " \t":
                     k += 1
@@ -323,8 +359,11 @@ def _is_valid_dsl_code_prefix(
                     if word not in _DSL_ALLOWED_CALLS:
                         if not allow_def:
                             return False
-                        # When allow_def=True, allow calls to already-defined `def name(` functions.
-                        if f"def {word}" not in code:
+                        # When allow_def=True, allow calls to `def word(` definitions.
+                        if (
+                            re.search(rf"\bdef[ \t]+{re.escape(word)}\b", code)
+                            is None
+                        ):
                             return False
 
     # Reject multi-variable `for` loop targets (`for i, c in ...`).
@@ -571,8 +610,11 @@ class DslGrammarConstraint:
     illegal characters (`{}`, quotes, non-ASCII), single `/` float division, float
     literals, unsupported attributes, and forbidden keywords.
     Stage 2 validates the top-`lookahead_k` candidate tokens across BPE boundaries with
-    incremental lexical/bracket/call checking and `compile_dsl_to_wat` verification on
-    completed lines and closing `</parameter>` tags.
+    incremental lexical/bracket/slice/call checking. By default (`allow_def=True`,
+    `require_compile_on_close=False`, `check_completed_lines=False`), `def`/`return`
+    helpers are permitted to match `ir/dsl.py` and `</parameter>` may close any non-empty,
+    bracket-balanced script not ending on a dangling `:` header so the model never locks
+    into token-budget exhaustion if a semantic error needs compiler feedback.
     """
 
     def __init__(
@@ -582,7 +624,9 @@ class DslGrammarConstraint:
         allowed_languages: Sequence[Language] = ("dsl",),
         start_index: int = 0,
         lookahead_k: int = 32,
-        allow_def: bool = False,
+        allow_def: bool = True,
+        require_compile_on_close: bool = False,
+        check_completed_lines: bool = False,
     ) -> None:
         if type(start_index) is not int or start_index < 0:
             raise ValueError("start_index must be a nonnegative integer")
@@ -592,6 +636,8 @@ class DslGrammarConstraint:
         self.start_index = start_index
         self.lookahead_k = lookahead_k
         self.allow_def = bool(allow_def)
+        self.require_compile_on_close = bool(require_compile_on_close)
+        self.check_completed_lines = bool(check_completed_lines)
         self._tokenizer = tokenizer
 
         markers: dict[str, int] = {}
@@ -822,9 +868,12 @@ class DslGrammarConstraint:
             cached = close_cache.get(src)
             if cached is not None:
                 return cached
-            if not src.strip():
+            if not _has_balanced_closable_body(src):
                 close_cache[src] = False
                 return False
+            if not self.require_compile_on_close:
+                close_cache[src] = True
+                return True
             try:
                 compile_dsl_to_wat(src)
                 ok = True
@@ -849,7 +898,9 @@ class DslGrammarConstraint:
                 if _is_valid_dsl_code_prefix(
                     candidate,
                     allow_def=self.allow_def,
-                    check_completed_lines=("\n" in piece),
+                    check_completed_lines=(
+                        self.check_completed_lines and "\n" in piece
+                    ),
                     can_close_fn=_can_close,
                 ):
                     kept += 1

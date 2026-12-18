@@ -737,19 +737,34 @@ def test_dsl_grammar_constraint_blocks_v3_failure_modes_and_preserves_valid_dsl(
     assert m_float[0, _tok(".")].item() == float("-inf")
     assert torch.isfinite(m_float[0, _tok("0")])
 
-    # 4. Forbidden keywords (`def`, `import`, `from`, `return`) blocked once complete.
-    m_def = _masked(constraint, header + "def", boost_chars=(" ", "_"))
-    assert m_def[0, _tok(" ")].item() == float("-inf")
-    assert torch.isfinite(m_def[0, _tok("_")])  # e.g., variable `def_val`
+    # 4. Forbidden keywords (`import`, `from`) blocked once complete; `def`/`return` allowed
+    #    by default (matching `ir/dsl.py`) and blocked when `allow_def=False`.
+    m_def_default = _masked(constraint, header + "def", boost_chars=(" ", "_"))
+    assert torch.isfinite(m_def_default[0, _tok(" ")])
+    m_ret_paren = _masked(
+        constraint, header + "def f(x):\n    return", boost_chars=("(", " ")
+    )
+    assert torch.isfinite(m_ret_paren[0, _tok("(")])
+
+    no_def_constraint = DslGrammarConstraint(
+        tokenizer, allowed_languages=("dsl",), lookahead_k=32, allow_def=False
+    )
+    m_def_blocked = _masked(no_def_constraint, header + "def", boost_chars=(" ", "_"))
+    assert m_def_blocked[0, _tok(" ")].item() == float("-inf")
+    assert torch.isfinite(m_def_blocked[0, _tok("_")])  # e.g., variable `def_val`
 
     m_from = _masked(constraint, header + "from", boost_chars=(" ", "_"))
     assert m_from[0, _tok(" ")].item() == float("-inf")
 
-    # 5. Nested lists, tuples inside `.append(` / `[...]`, and invalid `.attr` blocked;
-    #    1D list subscripting inside `.append(ys[i])` and `.append`/`.pop` allowed.
+    # 5. Nested lists, list slicing (`xs[:-1]`), tuples inside `.append(` / `[...]`, and
+    #    invalid `.attr` blocked; 1D list subscripting inside `.append(ys[i])` and `.append`/`.pop` allowed.
     m_nested = _masked(constraint, header + "xs = [", boost_chars=("[", "1"))
     assert m_nested[0, _tok("[")].item() == float("-inf")
     assert torch.isfinite(m_nested[0, _tok("1")])
+
+    m_slice = _masked(constraint, header + "xs = [1, 2]\ny = xs[", boost_chars=(":", "0"))
+    assert m_slice[0, _tok(":")].item() == float("-inf")
+    assert torch.isfinite(m_slice[0, _tok("0")])
 
     m_append_tuple = _masked(
         constraint, header + "xs = []\nxs.append((1", boost_chars=(",", ")")
@@ -786,13 +801,42 @@ def test_dsl_grammar_constraint_blocks_v3_failure_modes_and_preserves_valid_dsl(
     m_intrinsic = _masked(constraint, header + "x = mulmod", boost_chars=("(",))
     assert torch.isfinite(m_intrinsic[0, _tok("(")])
 
-    # 7. Premature closing `<` blocked until the script compiles cleanly via `compile_dsl_to_wat`.
-    m_early_close = _masked(constraint, header + "x = 5\n", boost_chars=("<", "p"))
-    assert m_early_close[0, _tok("<")].item() == float("-inf")
-    assert torch.isfinite(m_early_close[0, _tok("p")])
+    # 7. Closing `<` blocked on empty body, unbalanced delimiters, or dangling `:` header;
+    #    allowed by default on non-empty balanced code (preventing close-tag lock-in), while
+    #    opt-in `require_compile_on_close=True` still enforces `compile_dsl_to_wat`.
+    m_empty_close = _masked(constraint, header + "\n", boost_chars=("<", "x"))
+    assert m_empty_close[0, _tok("<")].item() == float("-inf")
+    assert torch.isfinite(m_empty_close[0, _tok("x")])
+
+    # Inside an unclosed `[...]`, `<` may still be a comparison (`2 < 3`), while `</`
+    # closing-tag continuation is blocked until delimiters are balanced.
+    m_unbalanced_close = _masked(
+        constraint, header + "xs = [1, 2\n<", boost_chars=("/", "3")
+    )
+    assert m_unbalanced_close[0, _tok("/")].item() == float("-inf")
+    assert torch.isfinite(m_unbalanced_close[0, _tok("3")])
+
+    m_dangling_block_close = _masked(
+        constraint, header + "if 1:\n", boost_chars=("<", " ")
+    )
+    assert m_dangling_block_close[0, _tok("<")].item() == float("-inf")
+
+    m_nonempty_close = _masked(constraint, header + "x = 5\n", boost_chars=("<", "p"))
+    assert torch.isfinite(m_nonempty_close[0, _tok("<")])
+    assert torch.isfinite(m_nonempty_close[0, _tok("p")])
+
+    strict_close = DslGrammarConstraint(
+        tokenizer,
+        allowed_languages=("dsl",),
+        lookahead_k=32,
+        require_compile_on_close=True,
+    )
+    m_strict_early = _masked(strict_close, header + "x = 5\n", boost_chars=("<", "p"))
+    assert m_strict_early[0, _tok("<")].item() == float("-inf")
+    assert torch.isfinite(m_strict_early[0, _tok("p")])
 
     m_valid_close = _masked(
-        constraint, header + "xs = [1, 2]\nprint(xs)\n", boost_chars=("<",)
+        strict_close, header + "xs = [1, 2]\nprint(xs)\n", boost_chars=("<",)
     )
     assert torch.isfinite(m_valid_close[0, _tok("<")])
 
@@ -809,27 +853,45 @@ def test_dsl_grammar_constraint_blocks_v3_failure_modes_and_preserves_valid_dsl(
     assert torch.isfinite(m_comment[0, _tok("/")])
     assert torch.isfinite(m_comment[0, _tok("\n")])
 
-    # 9. Valid full DSL script (swaps + 1D list + mulmod + print(xs)) passes every token step.
-    valid_script = (
-        "a, b = 12, 18\n"
-        "while b != 0:\n"
-        "    a, b = b, a % b\n"
-        "xs = [a, mulmod(7, 9, 13)]\n"
-        "xs.append(xs[0] + 1)\n"
-        "print(xs)\n"
-        "</parameter>"
-    )
-    prefix_ids = list(tokenizer.encode(header, add_special_tokens=False))
-    script_ids = tokenizer.encode(valid_script, add_special_tokens=False)
-    for tid in script_ids:
-        logits = uniform.clone()
-        logits[0, tid] = 5.0
-        masked = constraint(tuple(prefix_ids), logits)
-        assert torch.isfinite(masked[0, tid]), (
-            f"Valid DSL token {tokenizer.decode([tid])!r} masked after "
-            f"{tokenizer.decode(prefix_ids)!r}"
-        )
-        prefix_ids.append(tid)
+    # 9. Valid full DSL scripts (swaps + 1D list + helper `def` + `def solve()` + continued
+    #    fraction `reversed(terms)`) pass every token step.
+    for valid_script in (
+        (
+            "a, b = 12, 18\n"
+            "while b != 0:\n"
+            "    a, b = b, a % b\n"
+            "xs = [a, mulmod(7, 9, 13)]\n"
+            "xs.append(xs[0] + 1)\n"
+            "print(xs)\n"
+            "</parameter>"
+        ),
+        (
+            "def step(a, b, m):\n"
+            "    return (a + b) % m\n"
+            "def solve():\n"
+            "    return step(5, 8, 11)\n"
+            "</parameter>"
+        ),
+        (
+            "terms = [3, 7, 15, 1]\n"
+            "p, q = 1, 0\n"
+            "for a in reversed(terms):\n"
+            "    p, q = a * p + q, p\n"
+            "print(p, q)\n"
+            "</parameter>"
+        ),
+    ):
+        prefix_ids = list(tokenizer.encode(header, add_special_tokens=False))
+        script_ids = tokenizer.encode(valid_script, add_special_tokens=False)
+        for tid in script_ids:
+            logits = uniform.clone()
+            logits[0, tid] = 5.0
+            masked = constraint(tuple(prefix_ids), logits)
+            assert torch.isfinite(masked[0, tid]), (
+                f"Valid DSL token {tokenizer.decode([tid])!r} masked after "
+                f"{tokenizer.decode(prefix_ids)!r}"
+            )
+            prefix_ids.append(tid)
 
     # 10. Multi-tier isolation: activates on `language=dsl`, leaves `language=python` untouched.
     multi = DslGrammarConstraint(
