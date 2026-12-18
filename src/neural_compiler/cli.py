@@ -277,6 +277,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Execution language for the `current_best` path in --run-eval (default: python)",
     )
     parser.add_argument(
+        "--current-best-langs",
+        type=str,
+        default=None,
+        help="Comma-separated allowed execution languages for multi-tier `current_best` routing in --run-eval (e.g. `python,c,dsl`); mutually exclusive with --current-best-lang",
+    )
+    parser.add_argument(
         "--languages",
         type=str,
         default=None,
@@ -362,6 +368,11 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=None,
         help="Per-second tool execution time reward penalty for --collect-trajectories or --train-online-grpo (default: 0.0)",
+    )
+    parser.add_argument(
+        "--gate-efficiency-on-correct",
+        action="store_true",
+        help="Apply --length-penalty / --exec-penalty only on correct rollouts (capped at 0.5*correct_reward) during --collect-trajectories or --train-online-grpo",
     )
     parser.add_argument(
         "--dump-transcripts",
@@ -709,6 +720,10 @@ def main(argv: list[str] | None = None) -> int:
             )
     if args.current_best_lang is not None and args.run_eval is None:
         parser.error("--current-best-lang requires --run-eval")
+    if args.current_best_langs is not None and args.run_eval is None:
+        parser.error("--current-best-langs requires --run-eval")
+    if args.current_best_lang is not None and args.current_best_langs is not None:
+        parser.error("--current-best-lang and --current-best-langs are mutually exclusive")
     if args.dump_transcripts is not None and not (
         args.run_eval or args.merge_eval_shards
     ):
@@ -786,6 +801,10 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(
                 f"{flag} requires --collect-trajectories or --train-online-grpo"
             )
+    if args.gate_efficiency_on_correct and not rollout_action:
+        parser.error(
+            "--gate-efficiency-on-correct requires --collect-trajectories or --train-online-grpo"
+        )
     if args.sft_only and args.collect_trajectories is None:
         parser.error("--sft-only requires --collect-trajectories")
     if args.require_tool_call and not args.sft_only:
@@ -1025,9 +1044,16 @@ def main(argv: list[str] | None = None) -> int:
             lora_path=args.lora,
             merge_adapter=not args.no_merge_lora,
         )
-        best_lang = (
-            "python" if args.current_best_lang is None else args.current_best_lang
-        )
+        from neural_compiler.bridge.protocol import _validate_allowed_languages
+
+        if args.current_best_langs is not None:
+            best_languages = _validate_allowed_languages(
+                tuple(part.strip() for part in args.current_best_langs.split(","))  # type: ignore[arg-type]
+            )
+        else:
+            best_languages = (
+                "python" if args.current_best_lang is None else args.current_best_lang,
+            )
         tool_constraint = _build_logit_constraint(
             tokenizer,
             allowed_languages=("python",),
@@ -1036,7 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         best_constraint = _build_logit_constraint(
             tokenizer,
-            allowed_languages=(best_lang,),
+            allowed_languages=best_languages,
             constrain_tool_syntax=args.constrain_tool_syntax,
             constrain_dsl_grammar=args.constrain_dsl_grammar,
         )
@@ -1128,7 +1154,10 @@ def main(argv: list[str] | None = None) -> int:
                 model,
                 budgets=budgets,
                 python_policy=policy,
-                current_best_language=best_lang,
+                current_best_language=best_languages[0],
+                current_best_languages=(
+                    best_languages if args.current_best_langs is not None else None
+                ),
                 tool_logit_processor=tool_constraint,
                 current_best_logit_processor=best_constraint,
                 prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
@@ -1189,6 +1218,7 @@ def main(argv: list[str] | None = None) -> int:
             execution_penalty_per_second=(
                 0.0 if args.exec_penalty is None else args.exec_penalty
             ),
+            gate_efficiency_on_correct=args.gate_efficiency_on_correct,
         )
         from neural_compiler.bridge.protocol import _validate_allowed_languages
 
@@ -1433,6 +1463,7 @@ def main(argv: list[str] | None = None) -> int:
             execution_penalty_per_second=(
                 0.0 if args.exec_penalty is None else args.exec_penalty
             ),
+            gate_efficiency_on_correct=args.gate_efficiency_on_correct,
         )
         online_cfg = OnlineGRPOConfig(
             iterations=1 if args.iterations is None else args.iterations,

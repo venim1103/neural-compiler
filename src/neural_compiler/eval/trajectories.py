@@ -49,6 +49,7 @@ class RewardConfig:
     protocol_error_penalty: float = 0.2
     length_penalty_per_token: float = 0.0
     execution_penalty_per_second: float = 0.0
+    gate_efficiency_on_correct: bool = False
 
     def __post_init__(self) -> None:
         for name in (
@@ -67,6 +68,8 @@ class RewardConfig:
                 or value < 0.0
             ):
                 raise ValueError(f"{name} must be a finite nonnegative number")
+        if not isinstance(self.gate_efficiency_on_correct, bool):
+            raise ValueError("gate_efficiency_on_correct must be a boolean")
 
 
 def compute_execution_reward(
@@ -87,8 +90,15 @@ def compute_execution_reward(
     failed_calls = sum(1 for call in case.calls if call.status != "ok")
     exec_seconds = sum(call.execution_seconds for call in case.calls)
     reward -= config.tool_error_penalty * failed_calls
-    reward -= config.length_penalty_per_token * case.generated_tokens
-    reward -= config.execution_penalty_per_second * exec_seconds
+    efficiency_penalty = (
+        config.length_penalty_per_token * case.generated_tokens
+        + config.execution_penalty_per_second * exec_seconds
+    )
+    if config.gate_efficiency_on_correct:
+        if case.outcome == "correct":
+            reward -= min(efficiency_penalty, 0.5 * config.correct_reward)
+    else:
+        reward -= efficiency_penalty
     return float(reward)
 
 

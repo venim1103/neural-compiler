@@ -17,7 +17,7 @@ from transformers import PreTrainedTokenizerBase
 
 from neural_compiler.bridge import ExecutionResult, run_python
 from neural_compiler.bridge.execution import _validate_execution_status
-from neural_compiler.bridge.native import Language
+from neural_compiler.bridge.native import ALL_LANGUAGES, Language
 from neural_compiler.bridge.protocol import (
     ProtocolError,
     QwenToolProtocol,
@@ -288,6 +288,7 @@ class CallRecord:
     execution_seconds: float
     response_tokens: int
     response_seconds: float | None = None
+    language: Language | None = None
 
     def __post_init__(self) -> None:
         _validate_execution_status(self.status)
@@ -305,6 +306,8 @@ class CallRecord:
             or self.response_seconds < 0
         ):
             raise ValueError("Call response time must be finite and nonnegative")
+        if self.language is not None and self.language not in ALL_LANGUAGES:
+            raise ValueError(f"Unsupported execution language: {self.language!r}")
 
 
 @dataclass(frozen=True)
@@ -674,7 +677,9 @@ class EvaluationHarness:
                 else:
                     result = self.executor(call.code, timeout=call_timeout)
                 execution_time = time.perf_counter() - exec_start
-                calls.append(CallRecord(result.status, execution_time, 0))
+                calls.append(
+                    CallRecord(result.status, execution_time, 0, language=call.language)
+                )
                 if self._transcript_sink is not None:
                     transcript_calls.append(
                         {
@@ -716,6 +721,7 @@ class EvaluationHarness:
                         execution_time,
                         response_count,
                         time.perf_counter() - response_start,
+                        language=call.language,
                     )
             else:
                 raise _RunFailure(
@@ -839,6 +845,18 @@ def summarize(results: Sequence[CaseResult]) -> dict[str, object]:
         result.prompt_tokens for result in results if result.prompt_tokens is not None
     ]
     tool_calls = sum(len(result.calls) for result in results)
+    calls_by_lang_raw: dict[str, int] = {}
+    for result in results:
+        for call in result.calls:
+            if call.language is not None:
+                calls_by_lang_raw[call.language] = (
+                    calls_by_lang_raw.get(call.language, 0) + 1
+                )
+    calls_by_language = {
+        lang: calls_by_lang_raw[lang]
+        for lang in ALL_LANGUAGES
+        if lang in calls_by_lang_raw
+    }
     exec_list = [call.execution_seconds for result in results for call in result.calls]
     execution_seconds = sum(exec_list)
     response_list = [
@@ -888,6 +906,7 @@ def summarize(results: Sequence[CaseResult]) -> dict[str, object]:
         "budget_samples": sum(result.budgets is not None for result in results),
         "total_tokens": generated_tokens + injected_tokens,
         "tool_calls": tool_calls,
+        "calls_by_language": calls_by_language,
         "outcomes": outcomes,
     }
 

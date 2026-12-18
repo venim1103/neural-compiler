@@ -10,6 +10,7 @@ import math
 import random
 from collections.abc import Callable, Sequence
 from fractions import Fraction
+from itertools import compress
 
 from .harness import (
     IntegerChecker,
@@ -241,6 +242,105 @@ def _sample_continued_fraction(
     return terms, task
 
 
+def _prime_sum_sieve(n: int) -> int:
+    """Exact sum of all primes <= n using an odd-only bytearray slice sieve."""
+    if n < 2:
+        return 0
+    if n == 2:
+        return 2
+    size = (n - 1) // 2
+    sieve = bytearray(b"\x01") * size
+    limit = math.isqrt(n)
+    for i in range((limit - 3) // 2 + 1):
+        if sieve[i]:
+            p = 2 * i + 3
+            start = (p * p - 3) // 2
+            sieve[start::p] = bytearray(((size - 1 - start) // p) + 1)
+    return 2 + sum(compress(range(3, n + 1, 2), sieve))
+
+
+def _sample_prime_sum_sieve(
+    rng: random.Random, case_id: str, family: str
+) -> tuple[tuple[int, ...], Task]:
+    n = rng.randrange(2_000_000, 5_000_001)
+    expected = _prime_sum_sieve(n)
+    task = Task(
+        case_id=case_id,
+        family=family,
+        prompt=f"Compute the sum of all prime numbers less than or equal to {n}.",
+        checker=IntegerChecker(expected),
+    )
+    return (n,), task
+
+
+def _totient_sum(n: int) -> int:
+    """Exact sum_{k=1}^n phi(k) via sublinear Dirichlet hyperbola recursion."""
+    cache: dict[int, int] = {0: 0, 1: 1}
+
+    def _solve(m: int) -> int:
+        cached = cache.get(m)
+        if cached is not None:
+            return cached
+        total = m * (m + 1) // 2
+        d = 2
+        while d <= m:
+            q = m // d
+            r = m // q
+            total -= (r - d + 1) * _solve(q)
+            d = r + 1
+        cache[m] = total
+        return total
+
+    return _solve(n)
+
+
+def _sample_totient_sum(
+    rng: random.Random, case_id: str, family: str
+) -> tuple[tuple[int, ...], Task]:
+    n = rng.randrange(1_000_000, 3_000_001)
+    expected = _totient_sum(n)
+    task = Task(
+        case_id=case_id,
+        family=family,
+        prompt=(
+            f"Compute the sum of Euler's totient function sum_(k=1..{n}) phi(k)."
+        ),
+        checker=IntegerChecker(expected),
+    )
+    return (n,), task
+
+
+def _divisor_sum_prefix_mod(n: int, modulus: int) -> int:
+    """Exact (sum_{k=1}^n sigma(k)) mod modulus via O(sqrt(n)) quotient grouping."""
+    total = 0
+    left = 1
+    while left <= n:
+        q = n // left
+        right = n // q
+        range_sum = (left + right) * (right - left + 1) // 2
+        total = (total + (q % modulus) * (range_sum % modulus)) % modulus
+        left = right + 1
+    return total
+
+
+def _sample_divisor_sum_prefix(
+    rng: random.Random, case_id: str, family: str
+) -> tuple[tuple[int, ...], Task]:
+    n = rng.randrange(5_000_000, 20_000_001)
+    modulus = rng.choice(_PRIMES_LARGE[:3])
+    expected = _divisor_sum_prefix_mod(n, modulus)
+    task = Task(
+        case_id=case_id,
+        family=family,
+        prompt=(
+            f"With sigma(k) denoting the sum of all positive divisors of k, "
+            f"compute sum_(k=1..{n}) sigma(k) modulo {modulus}."
+        ),
+        checker=IntegerChecker(expected),
+    )
+    return (n, modulus), task
+
+
 _CORE_GENERATORS: dict[
     str, Callable[[random.Random, str, str], tuple[tuple[int, ...], Task]]
 ] = {
@@ -261,23 +361,33 @@ _HELD_OUT_GENERATORS: dict[
     "continued_fraction": _sample_continued_fraction,
 }
 
+_COMPUTE_BOUND_GENERATORS: dict[
+    str, Callable[[random.Random, str, str], tuple[tuple[int, ...], Task]]
+] = {
+    "prime_sum_sieve": _sample_prime_sum_sieve,
+    "totient_sum": _sample_totient_sum,
+    "divisor_sum_prefix": _sample_divisor_sum_prefix,
+}
+
 _GENERATORS: dict[
     str, Callable[[random.Random, str, str], tuple[tuple[int, ...], Task]]
-] = {**_CORE_GENERATORS, **_HELD_OUT_GENERATORS}
+] = {**_CORE_GENERATORS, **_HELD_OUT_GENERATORS, **_COMPUTE_BOUND_GENERATORS}
 
 SYNTHETIC_FAMILIES: tuple[str, ...] = tuple(_CORE_GENERATORS)
 HELD_OUT_FAMILIES: tuple[str, ...] = tuple(_HELD_OUT_GENERATORS)
+COMPUTE_BOUND_FAMILIES: tuple[str, ...] = tuple(_COMPUTE_BOUND_GENERATORS)
 ALL_SYNTHETIC_FAMILIES: tuple[str, ...] = SYNTHETIC_FAMILIES + HELD_OUT_FAMILIES
 
 
 def resolve_family_selection(selection: str) -> tuple[str, ...]:
-    """Resolve a preset (`core`, `held_out`, `all`) or comma-separated family list."""
+    """Resolve a preset (`core`, `held_out`, `compute_bound`, `all`) or comma-separated family list."""
     if not isinstance(selection, str) or not selection.strip():
         raise ValueError("Family selection must be a nonempty string")
     token = selection.strip()
     presets = {
         "core": SYNTHETIC_FAMILIES,
         "held_out": HELD_OUT_FAMILIES,
+        "compute_bound": COMPUTE_BOUND_FAMILIES,
         "all": ALL_SYNTHETIC_FAMILIES,
     }
     if token in presets:

@@ -13,9 +13,11 @@ from neural_compiler.bridge import BridgePolicy, ExecutionResult
 from neural_compiler.cli import main
 from neural_compiler.eval import (
     ALL_SYNTHETIC_FAMILIES,
+    COMPUTE_BOUND_FAMILIES,
     HELD_OUT_FAMILIES,
     SYNTHETIC_FAMILIES,
     Budgets,
+    CallRecord,
     IntegerChecker,
     RationalChecker,
     Task,
@@ -1746,6 +1748,232 @@ def test_cli_eval_and_collect_sharding_and_canonical_merge(
     with merged_traj_file.open(encoding="utf-8") as handle:
         merged_traj = load_trajectories(handle)
     assert [rec.case_id for rec in merged_traj] == [task.case_id for task in tasks]
+
+
+def test_compute_bound_families_are_exact_disjoint_and_exportable() -> None:
+    import math
+
+    from neural_compiler.eval.families import (
+        _divisor_sum_prefix_mod,
+        _prime_sum_sieve,
+        _totient_sum,
+    )
+
+    assert COMPUTE_BOUND_FAMILIES == (
+        "prime_sum_sieve",
+        "totient_sum",
+        "divisor_sum_prefix",
+    )
+    assert set(COMPUTE_BOUND_FAMILIES).isdisjoint(SYNTHETIC_FAMILIES)
+    assert set(COMPUTE_BOUND_FAMILIES).isdisjoint(HELD_OUT_FAMILIES)
+    assert ALL_SYNTHETIC_FAMILIES == SYNTHETIC_FAMILIES + HELD_OUT_FAMILIES
+    assert resolve_family_selection("compute_bound") == COMPUTE_BOUND_FAMILIES
+
+    # Cross-check fast reference implementations against brute-force formulas on small N.
+    for n in (1, 2, 3, 10, 37, 120):
+        brute_primes = sum(
+            k
+            for k in range(2, n + 1)
+            if all(k % d != 0 for d in range(2, math.isqrt(k) + 1))
+        )
+        assert _prime_sum_sieve(n) == brute_primes
+
+        brute_phi = sum(
+            sum(1 for a in range(1, k + 1) if math.gcd(a, k) == 1)
+            for k in range(1, n + 1)
+        )
+        assert _totient_sum(n) == brute_phi
+
+        mod = 1_000_000_007
+        brute_sigma = (
+            sum(
+                sum(d for d in range(1, k + 1) if k % d == 0)
+                for k in range(1, n + 1)
+            )
+            % mod
+        )
+        assert _divisor_sum_prefix_mod(n, mod) == brute_sigma
+
+    for family in COMPUTE_BOUND_FAMILIES:
+        batch_a = generate_family_tasks(family, count=2, seed=11)
+        batch_b = generate_family_tasks(family, count=2, seed=11)
+        batch_c = generate_family_tasks(family, count=2, seed=29)
+        assert batch_a == batch_b
+        assert [t.prompt for t in batch_a] != [t.prompt for t in batch_c]
+        for task in batch_a:
+            assert task.family == family
+            assert isinstance(task.checker, IntegerChecker)
+            assert task.checker(f"Final answer: {task.checker.expected}").correct
+            assert not task.checker(
+                f"Final answer: {task.checker.expected + 1}"
+            ).correct
+
+    buf = io.StringIO()
+    suite = tuple(
+        t
+        for family in COMPUTE_BOUND_FAMILIES
+        for t in generate_family_tasks(family, count=1, seed=5)
+    )
+    dump_tasks(suite, buf)
+    buf.seek(0)
+    assert load_tasks(buf) == suite
+
+
+def test_cli_current_best_langs_routing_telemetry_and_legacy_records(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+) -> None:
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.eval.runner as runner_mod
+    from neural_compiler.bridge.session import LiveSession
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--current-best-langs", "python,c,dsl"])
+    assert exc.value.code == 2
+    assert "--current-best-langs requires --run-eval" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "--run-eval",
+                str(tmp_path / "tasks.json"),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(tmp_path / "out.json"),
+                "--current-best-lang",
+                "c",
+                "--current-best-langs",
+                "python,c,dsl",
+            ]
+        )
+    assert exc.value.code == 2
+    assert "mutually exclusive" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--gate-efficiency-on-correct"])
+    assert exc.value.code == 2
+    assert "--gate-efficiency-on-correct requires" in capsys.readouterr().err
+
+    tasks = (
+        Task("route-0", "gcd_lcm_pair", "Compute lcm(6, 10).", IntegerChecker(30)),
+        Task("route-1", "divisor_sum", "Compute sum of divisors of 6.", IntegerChecker(12)),
+    )
+    tasks_file = tmp_path / "route_tasks.json"
+    with tasks_file.open("w", encoding="utf-8") as handle:
+        dump_tasks(tasks, handle)
+
+    scripts = [
+        # task 0: no_tool, python_tool, current_best (routes to dsl)
+        "Final answer: 30<|im_end|>",
+        (
+            "<tool_call>\n<function=run>\n<parameter=code>\nprint(30)\n"
+            "</parameter>\n</function>\n</tool_call>Final answer: 30<|im_end|>"
+        ),
+        (
+            "<tool_call>\n<function=run>\n<parameter=language>\ndsl\n</parameter>\n"
+            "<parameter=code>\nprint(lcm(6, 10))\n</parameter>\n</function>\n</tool_call>"
+            "Final answer: 30<|im_end|>"
+        ),
+        # task 1: no_tool, python_tool, current_best (routes to python)
+        "Final answer: 12<|im_end|>",
+        (
+            "<tool_call>\n<function=run>\n<parameter=code>\nprint(12)\n"
+            "</parameter>\n</function>\n</tool_call>Final answer: 12<|im_end|>"
+        ),
+        (
+            "<tool_call>\n<function=run>\n<parameter=language>\npython\n</parameter>\n"
+            "<parameter=code>\nprint(1 + 2 + 3 + 6)\n</parameter>\n</function>\n</tool_call>"
+            "Final answer: 12<|im_end|>"
+        ),
+    ]
+    streams = iter(
+        [iter(tokenizer.encode(script, add_special_tokens=False)) for script in scripts]
+    )
+    active = None
+    orig_init = LiveSession.__init__
+
+    def fake_init(self, model, prompt_ids, **kwargs):
+        nonlocal active
+        active = next(streams)
+        orig_init(self, model, prompt_ids, **kwargs)
+
+    monkeypatch.setattr(LiveSession, "__init__", fake_init)
+    monkeypatch.setattr(LiveSession, "_next_token", lambda _: next(active))
+    monkeypatch.setattr(
+        eval_pkg,
+        "load_local_causal_lm",
+        lambda *a, **kw: (tokenizer, hybrid_model.eval()),
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "load_local_causal_lm",
+        lambda *a, **kw: (tokenizer, hybrid_model.eval()),
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "execute_program",
+        lambda lang, code, policy, timeout=None: ExecutionResult(
+            "ok", "30\n" if lang == "dsl" else "12\n"
+        ),
+    )
+
+    out_file = tmp_path / "router_cases.json"
+    rc = main(
+        [
+            "--run-eval",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--current-best-langs",
+            "python,dsl",
+            "--constrain-tool-syntax",
+            "--constrain-dsl-grammar",
+            "--output",
+            str(out_file),
+            "--max-generated-tokens",
+            "256",
+            "--max-calls",
+            "2",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["by_path"]["current_best"]["correct"] == 2
+    assert report["by_path"]["current_best"]["calls_by_language"] == {
+        "python": 1,
+        "dsl": 1,
+    }
+    assert report["by_family"]["gcd_lcm_pair"]["current_best"][
+        "calls_by_language"
+    ] == {"dsl": 1}
+    assert report["by_family"]["divisor_sum"]["current_best"][
+        "calls_by_language"
+    ] == {"python": 1}
+    assert report["by_path"]["python_tool"]["calls_by_language"] == {"python": 2}
+
+    with out_file.open(encoding="utf-8") as handle:
+        loaded = load_case_results(handle)
+    best_by_id = {r.case_id: r for r in loaded if r.path == "current_best"}
+    assert best_by_id["route-0"].calls[0].language == "dsl"
+    assert best_by_id["route-1"].calls[0].language == "python"
+
+    # Legacy schema-v1 JSON lacking `CallRecord.language` still loads cleanly.
+    raw_doc = json.loads(out_file.read_text(encoding="utf-8"))
+    for case in raw_doc["cases"]:
+        for call in case["calls"]:
+            call.pop("language", None)
+    legacy_loaded = load_case_results(io.StringIO(json.dumps(raw_doc)))
+    assert all(
+        call.language is None for row in legacy_loaded for call in row.calls
+    )
+    assert matched_report(legacy_loaded)["by_path"]["current_best"][
+        "calls_by_language"
+    ] == {}
+    with pytest.raises(ValueError, match="Unsupported execution language"):
+        CallRecord("ok", 0.01, 2, language="rust")  # type: ignore[arg-type]
+
 
 
 

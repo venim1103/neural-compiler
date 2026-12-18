@@ -2,6 +2,7 @@
 
 from .families import (
     ALL_SYNTHETIC_FAMILIES,
+    COMPUTE_BOUND_FAMILIES,
     HELD_OUT_FAMILIES,
     SYNTHETIC_FAMILIES,
     generate_family_tasks,
@@ -68,6 +69,7 @@ __all__ = [
     "ALL_SERVING_MODES",
     "ALL_SYNTHETIC_FAMILIES",
     "Budgets",
+    "COMPUTE_BOUND_FAMILIES",
     "CallRecord",
     "CaseResult",
     "EvaluationHarness",

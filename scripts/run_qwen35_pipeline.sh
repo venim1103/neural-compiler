@@ -57,8 +57,10 @@ GRPO_BATCH_SIZE=4
 GRPO_GRAD_ACCUM=2
 GRPO_LR="2e-5"
 GRPO_LANGUAGES="python,c"
+ROUTER_LANGUAGES="python,c,dsl"
 LENGTH_PENALTY="0.0"
 EXEC_PENALTY="0.0"
+GATE_EFFICIENCY_ON_CORRECT=0
 KL_BETA="0.02"
 CLIP_EPS="0.2"
 GRPO_ADV_STD_FLOOR="0.0"
@@ -77,7 +79,7 @@ RESUME=0
 STAGES="all"
 
 ALL_STAGES=(preflight cohorts baseline collect sft grpo eval dsl_eval summary)
-VALID_STAGES=("${ALL_STAGES[@]}" sft_eval dsl_eval_constrained)
+VALID_STAGES=("${ALL_STAGES[@]}" sft_eval dsl_eval_constrained router_eval)
 
 usage() {
     cat <<'EOF'
@@ -96,7 +98,7 @@ Core options:
   --setup-colab                 Opt-in: install bwrap/tcc/wabt/libseccomp2/wasmtime + editable pkg
   --stages LIST                 'all' or comma list of:
                                 preflight,cohorts,baseline,collect,sft,grpo,eval,dsl_eval,summary
-                                (plus optional opt-in stages: sft_eval,dsl_eval_constrained)
+                                (plus optional opt-in stages: sft_eval,dsl_eval_constrained,router_eval)
   --resume                      Skip stages whose primary output file already exists
   --dry-run                     Print commands without executing them
   -h, --help                    Show this help message and exit
@@ -134,8 +136,10 @@ Training options:
   --grpo-grad-accum N           GRPO gradient accumulation steps (default: 2)
   --grpo-lr FLOAT               GRPO learning rate (default: 2e-5)
   --grpo-languages LIST         Comma-separated languages for online GRPO (default: python,c)
+  --router-languages LIST       Comma-separated languages for opt-in router_eval (default: python,c,dsl)
   --length-penalty FLOAT        Per-generated-token reward penalty for collect/GRPO (default: 0.0)
   --exec-penalty FLOAT          Per-second tool execution reward penalty for collect/GRPO (default: 0.0)
+  --gate-efficiency-on-correct  Apply length/exec penalties only on correct rollouts (capped at 0.5*correct_reward)
   --kl-beta FLOAT               GRPO reference KL weight (default: 0.02)
   --clip-eps FLOAT              GRPO clip epsilon (default: 0.2)
   --grpo-adv-std-floor FLOAT    Minimum std denominator floor for GRPO advantages (default: 0.0)
@@ -189,8 +193,10 @@ while [[ $# -gt 0 ]]; do
         --grpo-grad-accum) require_value "$1" "$#"; GRPO_GRAD_ACCUM="$2"; shift 2 ;;
         --grpo-lr) require_value "$1" "$#"; GRPO_LR="$2"; shift 2 ;;
         --grpo-languages) require_value "$1" "$#"; GRPO_LANGUAGES="$2"; shift 2 ;;
+        --router-languages) require_value "$1" "$#"; ROUTER_LANGUAGES="$2"; shift 2 ;;
         --length-penalty) require_value "$1" "$#"; LENGTH_PENALTY="$2"; shift 2 ;;
         --exec-penalty) require_value "$1" "$#"; EXEC_PENALTY="$2"; shift 2 ;;
+        --gate-efficiency-on-correct) GATE_EFFICIENCY_ON_CORRECT=1; shift ;;
         --kl-beta) require_value "$1" "$#"; KL_BETA="$2"; shift 2 ;;
         --clip-eps) require_value "$1" "$#"; CLIP_EPS="$2"; shift 2 ;;
         --grpo-adv-std-floor) require_value "$1" "$#"; GRPO_ADV_STD_FLOOR="$2"; shift 2 ;;
@@ -264,6 +270,21 @@ for lang in "${raw_grpo_langs[@]}"; do
         python|c|asm|wat|hex|dsl) ;;
         *)
             printf 'Error: unsupported language %s in --grpo-languages (valid: python,c,asm,wat,hex,dsl)\n' "$lang" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ -z "$ROUTER_LANGUAGES" || "$ROUTER_LANGUAGES" == ,* || "$ROUTER_LANGUAGES" == *, || "$ROUTER_LANGUAGES" == *,,* ]]; then
+    printf 'Error: invalid --router-languages %s (must be comma-separated list from: python,c,asm,wat,hex,dsl)\n' "$ROUTER_LANGUAGES" >&2
+    exit 2
+fi
+IFS=',' read -r -a raw_router_langs <<< "$ROUTER_LANGUAGES"
+for lang in "${raw_router_langs[@]}"; do
+    case "$lang" in
+        python|c|asm|wat|hex|dsl) ;;
+        *)
+            printf 'Error: unsupported language %s in --router-languages (valid: python,c,asm,wat,hex,dsl)\n' "$lang" >&2
             exit 2
             ;;
     esac
@@ -567,6 +588,11 @@ if [[ "$GRADIENT_CHECKPOINTING" -eq 1 ]]; then
     GC_FLAGS+=(--gradient-checkpointing)
 fi
 
+REWARD_GATE_FLAGS=()
+if [[ "$GATE_EFFICIENCY_ON_CORRECT" -eq 1 ]]; then
+    REWARD_GATE_FLAGS+=(--gate-efficiency-on-correct)
+fi
+
 DEV_TASKS="${RUN_DIR}/dev_tasks.json"
 EVAL_TASKS="${RUN_DIR}/eval_tasks.json"
 BASELINE_CASES="${RUN_DIR}/baseline_cases.json"
@@ -588,6 +614,9 @@ DSL_EVAL_TRANSCRIPTS="${RUN_DIR}/dsl_eval_transcripts.json"
 DSL_CONSTRAINED_CASES="${RUN_DIR}/dsl_constrained_cases.json"
 DSL_CONSTRAINED_CHECKPOINT="${RUN_DIR}/dsl_constrained_cases.checkpoint.json"
 DSL_CONSTRAINED_TRANSCRIPTS="${RUN_DIR}/dsl_constrained_transcripts.json"
+ROUTER_EVAL_CASES="${RUN_DIR}/router_eval_cases.json"
+ROUTER_EVAL_CHECKPOINT="${RUN_DIR}/router_eval_cases.checkpoint.json"
+ROUTER_EVAL_TRANSCRIPTS="${RUN_DIR}/router_eval_transcripts.json"
 LOG_DIR="${RUN_DIR}/logs"
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
@@ -758,6 +787,7 @@ if stage_enabled collect; then
             --compiler "$C_COMPILER" \
             --length-penalty "$LENGTH_PENALTY" \
             --exec-penalty "$EXEC_PENALTY" \
+            "${REWARD_GATE_FLAGS[@]+"${REWARD_GATE_FLAGS[@]}"}" \
             --num-rollouts "$NUM_ROLLOUTS" \
             --temperature "$TEMPERATURE" \
             --top-p "$TOP_P" \
@@ -801,6 +831,7 @@ if stage_enabled collect; then
                     --compiler "$C_COMPILER" \
                     --length-penalty "$LENGTH_PENALTY" \
                     --exec-penalty "$EXEC_PENALTY" \
+                    "${REWARD_GATE_FLAGS[@]+"${REWARD_GATE_FLAGS[@]}"}" \
                     --num-rollouts "$lang_rollouts" \
                     --temperature "$TEMPERATURE" \
                     --top-p "$TOP_P" \
@@ -912,6 +943,7 @@ if stage_enabled grpo; then
             --compiler "$C_COMPILER" \
             --length-penalty "$LENGTH_PENALTY" \
             --exec-penalty "$EXEC_PENALTY" \
+            "${REWARD_GATE_FLAGS[@]+"${REWARD_GATE_FLAGS[@]}"}" \
             --iterations "$GRPO_ITERATIONS" \
             --tasks-per-iter "$GRPO_TASKS_PER_ITER" \
             --num-rollouts "$NUM_ROLLOUTS" \
@@ -1023,6 +1055,44 @@ if stage_enabled dsl_eval_constrained; then
     fi
 fi
 
+if stage_enabled router_eval; then
+    log_section "Stage 7c (opt-in): Autonomous multi-tier routing evaluation (--current-best-langs ${ROUTER_LANGUAGES})"
+    if [[ "$RESUME" -eq 1 && -s "$ROUTER_EVAL_CASES" ]]; then
+        printf 'Skipping router_eval (--resume): %s already exists.\n' "$ROUTER_EVAL_CASES"
+    else
+        ROUTER_LORA_FLAGS=()
+        if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
+            ROUTER_LORA_FLAGS+=(--lora "$GRPO_LORA")
+        elif [[ -n "$INIT_LORA" ]]; then
+            ROUTER_LORA_FLAGS+=(--lora "$INIT_LORA")
+        fi
+        ROUTER_REUSE_FLAGS=()
+        if [[ -s "$GRPO_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled eval; }; then
+            ROUTER_REUSE_FLAGS+=(--reuse-no-tool-cases "$GRPO_CASES" --reuse-python-cases "$GRPO_CASES")
+        elif [[ -s "$DSL_EVAL_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled dsl_eval; }; then
+            ROUTER_REUSE_FLAGS+=(--reuse-no-tool-cases "$DSL_EVAL_CASES" --reuse-python-cases "$DSL_EVAL_CASES")
+        fi
+        ROUTER_GRAMMAR_FLAGS=()
+        if [[ "$CONSTRAIN_DSL_GRAMMAR" -eq 1 ]]; then
+            ROUTER_GRAMMAR_FLAGS+=(--constrain-dsl-grammar)
+        fi
+        run_sharded_eval \
+            "${LOG_DIR}/router_eval_report.json" \
+            "$ROUTER_EVAL_CASES" \
+            "$ROUTER_EVAL_CHECKPOINT" \
+            "$ROUTER_EVAL_TRANSCRIPTS" \
+            --run-eval "$EVAL_TASKS" \
+            "${COMMON_MODEL_FLAGS[@]}" \
+            "${COMMON_BUDGET_FLAGS[@]}" \
+            "${ROUTER_LORA_FLAGS[@]+"${ROUTER_LORA_FLAGS[@]}"}" \
+            "${ROUTER_REUSE_FLAGS[@]+"${ROUTER_REUSE_FLAGS[@]}"}" \
+            "${ROUTER_GRAMMAR_FLAGS[@]+"${ROUTER_GRAMMAR_FLAGS[@]}"}" \
+            --current-best-langs "$ROUTER_LANGUAGES" \
+            --compiler "$C_COMPILER" \
+            --constrain-tool-syntax
+    fi
+fi
+
 if stage_enabled summary; then
     log_section "Stage 8: Offline reference-checked report replay"
     SUMMARY_PAIRS=(
@@ -1035,6 +1105,9 @@ if stage_enabled summary; then
     fi
     if [[ -s "$DSL_CONSTRAINED_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled dsl_eval_constrained; }; then
         SUMMARY_PAIRS+=("dsl_constrained:${DSL_CONSTRAINED_CASES}")
+    fi
+    if [[ -s "$ROUTER_EVAL_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled router_eval; }; then
+        SUMMARY_PAIRS+=("router_eval:${ROUTER_EVAL_CASES}")
     fi
     for pair in "${SUMMARY_PAIRS[@]}"; do
         label="${pair%%:*}"

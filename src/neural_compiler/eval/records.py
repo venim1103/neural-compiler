@@ -13,6 +13,8 @@ from typing import NoReturn, TextIO
 
 import torch
 
+from neural_compiler.bridge.native import ALL_LANGUAGES, Language
+
 from .harness import (
     ALL_OUTCOMES,
     Budgets,
@@ -126,9 +128,18 @@ def _call(value: object) -> CallRecord:
         value,
         "call",
         {"status", "execution_seconds", "response_tokens"},
-        ("response_seconds",),
+        ("response_seconds", "language"),
     )
     response_seconds = data.get("response_seconds")
+    raw_language = data.get("language")
+    resolved_language: Language | None = None
+    if raw_language is not None:
+        lang_str = _string(raw_language, "language")
+        resolved_language = next(
+            (item for item in ALL_LANGUAGES if item == lang_str), None
+        )
+        if resolved_language is None:
+            raise ValueError(f"Unsupported execution language: {lang_str!r}")
     return CallRecord(
         status=_string(data["status"], "status"),
         execution_seconds=_number(data["execution_seconds"], "execution_seconds"),
@@ -136,6 +147,7 @@ def _call(value: object) -> CallRecord:
         response_seconds=None
         if response_seconds is None
         else _number(response_seconds, "response_seconds"),
+        language=resolved_language,
     )
 
 

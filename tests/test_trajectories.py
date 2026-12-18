@@ -372,3 +372,82 @@ def test_live_session_record_logprobs_handles_masked_raw_neg_inf(
     assert len(bad_session.loss_mask) == len(before_tokens)
     assert len(bad_session.token_logprobs) == len(before_tokens)
 
+
+def test_correctness_gated_efficiency_reward_preserves_ordering_and_prevents_abstention():
+    cfg = RewardConfig(
+        correct_reward=1.0,
+        tool_error_penalty=0.05,
+        length_penalty_per_token=0.005,
+        execution_penalty_per_second=0.1,
+        gate_efficiency_on_correct=True,
+    )
+    fast_correct = CaseResult(
+        "c1",
+        "unit",
+        "current_best",
+        "correct",
+        "",
+        "Final answer: 42",
+        0.5,
+        20,
+        5,
+        (CallRecord("ok", 0.05, 5, 0.01, language="dsl"),),
+        prompt_tokens=10,
+    )
+    slow_correct = CaseResult(
+        "c1",
+        "unit",
+        "current_best",
+        "correct",
+        "",
+        "Final answer: 42",
+        10.0,
+        500,
+        10,
+        (CallRecord("ok", 9.0, 10, 0.01, language="python"),),
+        prompt_tokens=10,
+    )
+    long_wrong = CaseResult(
+        "c1",
+        "unit",
+        "current_best",
+        "wrong_answer",
+        "mismatch",
+        "Final answer: 0",
+        10.0,
+        500,
+        10,
+        (CallRecord("ok", 9.0, 10, 0.01, language="python"),),
+        prompt_tokens=10,
+    )
+    short_wrong = CaseResult(
+        "c1",
+        "unit",
+        "current_best",
+        "wrong_answer",
+        "mismatch",
+        "Final answer: 0",
+        0.1,
+        5,
+        0,
+        (),
+        prompt_tokens=10,
+    )
+
+    r_fast = compute_execution_reward(fast_correct, cfg)
+    r_slow = compute_execution_reward(slow_correct, cfg)
+    r_long_wrong = compute_execution_reward(long_wrong, cfg)
+    r_short_wrong = compute_execution_reward(short_wrong, cfg)
+
+    # Fast correct beats slow correct (1.0 - 0.105 = 0.895 vs capped 1.0 - 0.5 = 0.5).
+    assert math.isclose(r_fast, 0.895)
+    assert math.isclose(r_slow, 0.5)
+    # Efficiency penalties are gated off for wrong rollouts, preventing short-abstention hacking.
+    assert r_long_wrong == 0.0
+    assert r_short_wrong == 0.0
+    assert r_fast > r_slow > r_short_wrong
+
+    with pytest.raises(ValueError, match="gate_efficiency_on_correct"):
+        RewardConfig(gate_efficiency_on_correct="yes")  # type: ignore[arg-type]
+
+

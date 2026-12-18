@@ -733,6 +733,44 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--reuse-python-cases" in constr_lines[0]
     assert "replay_dsl_constrained.json" in dsl_constr_dry.stdout
 
+    # Opt-in autonomous multi-tier routing stage (`router_eval`) + `--gate-efficiency-on-correct`.
+    router_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--run-dir",
+            str(run_dir),
+            "--stages",
+            "grpo,eval,router_eval,summary",
+            "--router-languages",
+            "python,c,dsl",
+            "--constrain-dsl-grammar",
+            "--gate-efficiency-on-correct",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert router_dry.returncode == 0, router_dry.stderr
+    router_lines = [
+        line
+        for line in router_dry.stdout.splitlines()
+        if "router_eval_cases.json" in line and "--run-eval" in line
+    ]
+    assert len(router_lines) == 1, router_dry.stdout
+    router_tokens = shlex.split(router_lines[0])
+    assert (
+        router_tokens[router_tokens.index("--current-best-langs") + 1]
+        == "python,c,dsl"
+    )
+    assert "--constrain-dsl-grammar" in router_tokens
+    assert "--reuse-no-tool-cases" in router_tokens
+    assert "--reuse-python-cases" in router_tokens
+    assert "--gate-efficiency-on-correct" in router_dry.stdout
+    assert "replay_router_eval.json" in router_dry.stdout
+
     # 4. Real offline execution of the `cohorts` stage exports disjoint schema-v1 JSON.
     cohort_dir = tmp_path / "cohort_run"
     cohort_proc = subprocess.run(
@@ -891,13 +929,20 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "GRPO_ADV_STD_FLOOR = 0.1",
         "LENGTH_PENALTY = 0.0",
         "EXEC_PENALTY = 0.0",
+        "GATE_EFFICIENCY_ON_CORRECT = False",
         "RUN_SFT_EVAL = False",
         "RUN_DSL_CONSTRAINED_EVAL = False",
+        "RUN_ROUTER_EVAL = False",
+        'ROUTER_LANGUAGES = "python,c,dsl"',
         "CONSTRAIN_DSL_GRAMMAR = False",
         'PIPELINE_STAGES = ""',
         "dsl_eval_constrained",
+        "router_eval",
+        "--router-languages",
         "--constrain-dsl-grammar",
+        "--gate-efficiency-on-correct",
         "replay_dsl_constrained.json",
+        "replay_router_eval.json",
         "--sft-languages",
         "--grpo-adv-std-floor",
         "results_no_weights.zip",
