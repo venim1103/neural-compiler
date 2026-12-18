@@ -704,20 +704,32 @@ class DslGrammarConstraint:
 
         self._code_disallow_cpu = code_disallow
         self._comment_disallow_cpu = comment_disallow
-        self._code_disallow_by_device: dict[torch.device, torch.Tensor] = {}
-        self._comment_disallow_by_device: dict[torch.device, torch.Tensor] = {}
+        self._code_disallow_by_device: dict[
+            tuple[torch.device, int], torch.Tensor
+        ] = {}
+        self._comment_disallow_by_device: dict[
+            tuple[torch.device, int], torch.Tensor
+        ] = {}
 
-    def _get_device_mask(self, *, in_comment: bool, device: torch.device) -> torch.Tensor:
+    def _get_device_mask(
+        self, *, in_comment: bool, device: torch.device, vocab: int
+    ) -> torch.Tensor:
         cache = (
             self._comment_disallow_by_device
             if in_comment
             else self._code_disallow_by_device
         )
-        mask = cache.get(device)
+        key = (device, vocab)
+        mask = cache.get(key)
         if mask is None:
             src = self._comment_disallow_cpu if in_comment else self._code_disallow_cpu
-            mask = src.to(device=device)
-            cache[device] = mask
+            if vocab > self.vocab_size:
+                padded = torch.ones(vocab, dtype=torch.bool)
+                padded[: self.vocab_size] = src
+                mask = padded.to(device=device)
+            else:
+                mask = src.to(device=device)
+            cache[key] = mask
         return mask
 
     def _extract_active_dsl_code(self, tokens: tuple[int, ...]) -> str | None:
@@ -764,9 +776,9 @@ class DslGrammarConstraint:
             return logits
 
         vocab = logits.shape[-1]
-        if vocab != self.vocab_size:
+        if vocab < self.vocab_size:
             raise ValueError(
-                f"Logits vocab_size {vocab} != constraint vocab_size {self.vocab_size}"
+                f"Logits vocab_size {vocab} < constraint vocab_size {self.vocab_size}"
             )
 
         # If already mid-closing-tag (`</...` or line-leading `<`), deterministically
@@ -795,10 +807,12 @@ class DslGrammarConstraint:
                 if any_allowed:
                     return out
 
-        # Stage 1: O(1) vectorized vocabulary mask.
+        # Stage 1: O(1) vectorized vocabulary mask (also masks padded lm_head slots).
         last_line = code_prefix.rsplit("\n", 1)[-1]
         in_comment = "#" in last_line
-        disallow = self._get_device_mask(in_comment=in_comment, device=logits.device)
+        disallow = self._get_device_mask(
+            in_comment=in_comment, device=logits.device, vocab=vocab
+        )
         stage1 = logits.masked_fill(disallow.unsqueeze(0), float("-inf"))
 
         # Stage 2: Exact cross-token & AST/compiler lookahead on top-K candidates.
@@ -827,6 +841,9 @@ class DslGrammarConstraint:
             for val_t, tid_t in zip(top_vals.tolist(), top_ids.tolist()):
                 if val_t == float("-inf"):
                     break
+                if tid_t >= self.vocab_size:
+                    out[0, tid_t] = float("-inf")
+                    continue
                 piece = self._pieces[tid_t]
                 candidate = code_prefix + piece
                 if _is_valid_dsl_code_prefix(

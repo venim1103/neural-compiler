@@ -863,6 +863,36 @@ def test_dsl_grammar_constraint_blocks_v3_failure_modes_and_preserves_valid_dsl(
     with pytest.raises(ValueError, match="lookahead_k"):
         DslGrammarConstraint(tokenizer, lookahead_k=0)
 
+    # 12. Padded lm_head vocab (e.g. Qwen3.5-4B: 248320 logits vs 248077 tokenizer tokens).
+    padded_vocab = vocab_size + 243
+    padded_logits = torch.zeros((1, padded_vocab), dtype=torch.float32)
+    padded_logits[0, vocab_size:] = 50.0  # high logits on alignment tail must be masked
+    padded_logits[0, _tok("{")] = 20.0
+    padded_logits[0, _tok("1")] = 5.0
+    m_padded = constraint(
+        tuple(tokenizer.encode(header + "x = ", add_special_tokens=False)),
+        padded_logits,
+    )
+    assert m_padded.shape == (1, padded_vocab)
+    assert bool(torch.isneginf(m_padded[0, vocab_size:]).all().item())
+    assert m_padded[0, _tok("{")].item() == float("-inf")
+    assert torch.isfinite(m_padded[0, _tok("1")])
+
+    # Mid-closing-tag branch also masks padded slots to -inf.
+    m_padded_close = constraint(
+        tuple(tokenizer.encode(header + "print(1)\n<", add_special_tokens=False)),
+        padded_logits,
+    )
+    assert bool(torch.isneginf(m_padded_close[0, vocab_size:]).all().item())
+    assert torch.isfinite(m_padded_close[0, _tok("/")])
+
+    # Vocab smaller than tokenizer still raises ValueError.
+    with pytest.raises(ValueError, match="Logits vocab_size"):
+        constraint(
+            tuple(tokenizer.encode(header + "x = ", add_special_tokens=False)),
+            torch.zeros((1, vocab_size - 1), dtype=torch.float32),
+        )
+
 
 def test_cli_constrain_dsl_grammar_guards_and_builder(tokenizer, capsys) -> None:
     from neural_compiler.cli import _build_logit_constraint
