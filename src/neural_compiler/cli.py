@@ -13,6 +13,39 @@ from pathlib import Path
 from neural_compiler import __version__
 
 
+def _build_logit_constraint(
+    tokenizer: object,
+    *,
+    allowed_languages: tuple[str, ...],
+    constrain_tool_syntax: bool,
+    constrain_dsl_grammar: bool,
+) -> object | None:
+    constraints: list[object] = []
+    if constrain_tool_syntax:
+        from neural_compiler.ir import ToolCallSyntaxConstraint
+
+        constraints.append(
+            ToolCallSyntaxConstraint(
+                tokenizer, allowed_languages=allowed_languages  # type: ignore[arg-type]
+            )
+        )
+    if constrain_dsl_grammar and "dsl" in allowed_languages:
+        from neural_compiler.ir import DslGrammarConstraint
+
+        constraints.append(
+            DslGrammarConstraint(
+                tokenizer, allowed_languages=allowed_languages  # type: ignore[arg-type]
+            )
+        )
+    if not constraints:
+        return None
+    if len(constraints) == 1:
+        return constraints[0]
+    from neural_compiler.ir import CompositeLogitConstraint
+
+    return CompositeLogitConstraint(constraints)  # type: ignore[arg-type]
+
+
 def _write_json_atomic(path: Path, payload: object) -> None:
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     try:
@@ -253,6 +286,11 @@ def main(argv: list[str] | None = None) -> int:
         "--constrain-tool-syntax",
         action="store_true",
         help="Apply ToolCallSyntaxConstraint during tool-enabled decoding in --run-eval, --collect-trajectories, or --train-online-grpo",
+    )
+    parser.add_argument(
+        "--constrain-dsl-grammar",
+        action="store_true",
+        help="Apply DslGrammarConstraint inside `dsl` <parameter=code> spans during --run-eval, --collect-trajectories, or --train-online-grpo",
     )
     parser.add_argument(
         "--max-generated-tokens",
@@ -723,6 +761,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--constrain-tool-syntax cannot be combined with --path no_tool"
         )
+    if args.constrain_dsl_grammar and not (args.run_eval or rollout_action):
+        parser.error(
+            "--constrain-dsl-grammar requires --run-eval, --collect-trajectories, or --train-online-grpo"
+        )
+    if args.constrain_dsl_grammar and args.path == "no_tool":
+        parser.error(
+            "--constrain-dsl-grammar cannot be combined with --path no_tool"
+        )
     if args.prompt_mode is not None and not (args.run_eval or rollout_action):
         parser.error(
             "--prompt-mode requires --run-eval, --collect-trajectories, or --train-online-grpo"
@@ -982,17 +1028,18 @@ def main(argv: list[str] | None = None) -> int:
         best_lang = (
             "python" if args.current_best_lang is None else args.current_best_lang
         )
-        tool_constraint = None
-        best_constraint = None
-        if args.constrain_tool_syntax:
-            from neural_compiler.ir import ToolCallSyntaxConstraint
-
-            tool_constraint = ToolCallSyntaxConstraint(
-                tokenizer, allowed_languages=("python",)
-            )
-            best_constraint = ToolCallSyntaxConstraint(
-                tokenizer, allowed_languages=(best_lang,)
-            )
+        tool_constraint = _build_logit_constraint(
+            tokenizer,
+            allowed_languages=("python",),
+            constrain_tool_syntax=args.constrain_tool_syntax,
+            constrain_dsl_grammar=False,
+        )
+        best_constraint = _build_logit_constraint(
+            tokenizer,
+            allowed_languages=(best_lang,),
+            constrain_tool_syntax=args.constrain_tool_syntax,
+            constrain_dsl_grammar=args.constrain_dsl_grammar,
+        )
         checkpoint_results: list[CaseResult] = list(resumed_cases or ())
         checkpoint_keys: set[tuple[str, str]] = {
             (case.case_id, case.path) for case in checkpoint_results
@@ -1182,13 +1229,12 @@ def main(argv: list[str] | None = None) -> int:
             lora_path=args.lora,
             merge_adapter=not args.no_merge_lora,
         )
-        constraint = None
-        if args.constrain_tool_syntax:
-            from neural_compiler.ir import ToolCallSyntaxConstraint
-
-            constraint = ToolCallSyntaxConstraint(
-                tokenizer, allowed_languages=allowed_langs
-            )
+        constraint = _build_logit_constraint(
+            tokenizer,
+            allowed_languages=allowed_langs,
+            constrain_tool_syntax=args.constrain_tool_syntax,
+            constrain_dsl_grammar=args.constrain_dsl_grammar,
+        )
         records = collect_trajectories(
             tasks,
             tokenizer,
@@ -1417,13 +1463,12 @@ def main(argv: list[str] | None = None) -> int:
             dtype="auto" if args.dtype is None else args.dtype,
             local_files_only=not args.allow_download,
         )
-        constraint = None
-        if args.constrain_tool_syntax:
-            from neural_compiler.ir import ToolCallSyntaxConstraint
-
-            constraint = ToolCallSyntaxConstraint(
-                tokenizer, allowed_languages=allowed_langs
-            )
+        constraint = _build_logit_constraint(
+            tokenizer,
+            allowed_languages=allowed_langs,
+            constrain_tool_syntax=args.constrain_tool_syntax,
+            constrain_dsl_grammar=args.constrain_dsl_grammar,
+        )
         online_summary = run_online_grpo(
             tasks,
             tokenizer,

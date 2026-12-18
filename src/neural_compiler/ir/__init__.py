@@ -2,6 +2,8 @@
 
 from .constraints import (
     AllowedTokenSetConstraint,
+    CompositeLogitConstraint,
+    DslGrammarConstraint,
     PrefixSequenceConstraint,
     ToolCallSyntaxConstraint,
     WatLexicalConstraint,
@@ -15,8 +17,10 @@ from .dsl import (
 
 __all__ = [
     "AllowedTokenSetConstraint",
+    "CompositeLogitConstraint",
     "DSLCompileError",
     "DSL_INTRINSICS",
+    "DslGrammarConstraint",
     "PrefixSequenceConstraint",
     "ToolCallSyntaxConstraint",
     "WatLexicalConstraint",

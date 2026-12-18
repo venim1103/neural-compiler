@@ -69,6 +69,7 @@ INIT_LORA=""
 
 GRADIENT_CHECKPOINTING=1
 CONSTRAIN_TOOL_SYNTAX=0
+CONSTRAIN_DSL_GRAMMAR=0
 ALLOW_DOWNLOAD=0
 SETUP_COLAB=0
 DRY_RUN=0
@@ -76,7 +77,7 @@ RESUME=0
 STAGES="all"
 
 ALL_STAGES=(preflight cohorts baseline collect sft grpo eval dsl_eval summary)
-VALID_STAGES=("${ALL_STAGES[@]}" sft_eval)
+VALID_STAGES=("${ALL_STAGES[@]}" sft_eval dsl_eval_constrained)
 
 usage() {
     cat <<'EOF'
@@ -95,7 +96,7 @@ Core options:
   --setup-colab                 Opt-in: install bwrap/tcc/wabt/libseccomp2/wasmtime + editable pkg
   --stages LIST                 'all' or comma list of:
                                 preflight,cohorts,baseline,collect,sft,grpo,eval,dsl_eval,summary
-                                (plus optional opt-in stage: sft_eval)
+                                (plus optional opt-in stages: sft_eval,dsl_eval_constrained)
   --resume                      Skip stages whose primary output file already exists
   --dry-run                     Print commands without executing them
   -h, --help                    Show this help message and exit
@@ -116,6 +117,7 @@ Cohort & budget options:
   --num-workers N               Data-parallel GPU workers for Stages 2/3/6/7 (default: 1)
   --worker-stagger-seconds SEC  Delay between launching parallel GPU workers (default: 15)
   --constrain-tool-syntax       Enable ToolCallSyntaxConstraint during baseline/collect/grpo/eval
+  --constrain-dsl-grammar       Enable DslGrammarConstraint during dsl collect/grpo/eval stages
 
 Training options:
   --num-rollouts N              Rollouts per task for collect & online GRPO (default: 4)
@@ -198,6 +200,7 @@ while [[ $# -gt 0 ]]; do
         --stages) require_value "$1" "$#"; STAGES="$2"; shift 2 ;;
         --allow-download) ALLOW_DOWNLOAD=1; shift ;;
         --constrain-tool-syntax) CONSTRAIN_TOOL_SYNTAX=1; shift ;;
+        --constrain-dsl-grammar) CONSTRAIN_DSL_GRAMMAR=1; shift ;;
         --no-gradient-checkpointing) GRADIENT_CHECKPOINTING=0; shift ;;
         --setup-colab) SETUP_COLAB=1; shift ;;
         --resume) RESUME=1; shift ;;
@@ -555,6 +558,9 @@ CONSTRAIN_FLAGS=()
 if [[ "$CONSTRAIN_TOOL_SYNTAX" -eq 1 ]]; then
     CONSTRAIN_FLAGS+=(--constrain-tool-syntax)
 fi
+if [[ "$CONSTRAIN_DSL_GRAMMAR" -eq 1 ]]; then
+    CONSTRAIN_FLAGS+=(--constrain-dsl-grammar)
+fi
 
 GC_FLAGS=()
 if [[ "$GRADIENT_CHECKPOINTING" -eq 1 ]]; then
@@ -579,6 +585,9 @@ GRPO_TRANSCRIPTS="${RUN_DIR}/grpo_transcripts.json"
 DSL_EVAL_CASES="${RUN_DIR}/dsl_eval_cases.json"
 DSL_EVAL_CHECKPOINT="${RUN_DIR}/dsl_eval_cases.checkpoint.json"
 DSL_EVAL_TRANSCRIPTS="${RUN_DIR}/dsl_eval_transcripts.json"
+DSL_CONSTRAINED_CASES="${RUN_DIR}/dsl_constrained_cases.json"
+DSL_CONSTRAINED_CHECKPOINT="${RUN_DIR}/dsl_constrained_cases.checkpoint.json"
+DSL_CONSTRAINED_TRANSCRIPTS="${RUN_DIR}/dsl_constrained_transcripts.json"
 LOG_DIR="${RUN_DIR}/logs"
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
@@ -961,6 +970,10 @@ if stage_enabled dsl_eval; then
         if [[ -s "$GRPO_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled eval; }; then
             DSL_REUSE_FLAGS+=(--reuse-no-tool-cases "$GRPO_CASES" --reuse-python-cases "$GRPO_CASES")
         fi
+        DSL_GRAMMAR_FLAGS=()
+        if [[ "$CONSTRAIN_DSL_GRAMMAR" -eq 1 ]]; then
+            DSL_GRAMMAR_FLAGS+=(--constrain-dsl-grammar)
+        fi
         run_sharded_eval \
             "${LOG_DIR}/dsl_eval_report.json" \
             "$DSL_EVAL_CASES" \
@@ -971,8 +984,42 @@ if stage_enabled dsl_eval; then
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${DSL_LORA_FLAGS[@]+"${DSL_LORA_FLAGS[@]}"}" \
             "${DSL_REUSE_FLAGS[@]+"${DSL_REUSE_FLAGS[@]}"}" \
+            "${DSL_GRAMMAR_FLAGS[@]+"${DSL_GRAMMAR_FLAGS[@]}"}" \
             --current-best-lang dsl \
             --constrain-tool-syntax
+    fi
+fi
+
+if stage_enabled dsl_eval_constrained; then
+    log_section "Stage 7b (opt-in): Grammar-constrained R1 DSL evaluation (--constrain-dsl-grammar)"
+    if [[ "$RESUME" -eq 1 && -s "$DSL_CONSTRAINED_CASES" ]]; then
+        printf 'Skipping dsl_eval_constrained (--resume): %s already exists.\n' "$DSL_CONSTRAINED_CASES"
+    else
+        DSL_CONSTR_LORA_FLAGS=()
+        if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
+            DSL_CONSTR_LORA_FLAGS+=(--lora "$GRPO_LORA")
+        elif [[ -n "$INIT_LORA" ]]; then
+            DSL_CONSTR_LORA_FLAGS+=(--lora "$INIT_LORA")
+        fi
+        DSL_CONSTR_REUSE_FLAGS=()
+        if [[ -s "$GRPO_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled eval; }; then
+            DSL_CONSTR_REUSE_FLAGS+=(--reuse-no-tool-cases "$GRPO_CASES" --reuse-python-cases "$GRPO_CASES")
+        elif [[ -s "$DSL_EVAL_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled dsl_eval; }; then
+            DSL_CONSTR_REUSE_FLAGS+=(--reuse-no-tool-cases "$DSL_EVAL_CASES" --reuse-python-cases "$DSL_EVAL_CASES")
+        fi
+        run_sharded_eval \
+            "${LOG_DIR}/dsl_constrained_report.json" \
+            "$DSL_CONSTRAINED_CASES" \
+            "$DSL_CONSTRAINED_CHECKPOINT" \
+            "$DSL_CONSTRAINED_TRANSCRIPTS" \
+            --run-eval "$EVAL_TASKS" \
+            "${COMMON_MODEL_FLAGS[@]}" \
+            "${COMMON_BUDGET_FLAGS[@]}" \
+            "${DSL_CONSTR_LORA_FLAGS[@]+"${DSL_CONSTR_LORA_FLAGS[@]}"}" \
+            "${DSL_CONSTR_REUSE_FLAGS[@]+"${DSL_CONSTR_REUSE_FLAGS[@]}"}" \
+            --current-best-lang dsl \
+            --constrain-tool-syntax \
+            --constrain-dsl-grammar
     fi
 fi
 
@@ -985,6 +1032,9 @@ if stage_enabled summary; then
     )
     if [[ -s "$SFT_EVAL_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled sft_eval; }; then
         SUMMARY_PAIRS=("baseline:${BASELINE_CASES}" "sft_eval:${SFT_EVAL_CASES}" "grpo:${GRPO_CASES}" "dsl_eval:${DSL_EVAL_CASES}")
+    fi
+    if [[ -s "$DSL_CONSTRAINED_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled dsl_eval_constrained; }; then
+        SUMMARY_PAIRS+=("dsl_constrained:${DSL_CONSTRAINED_CASES}")
     fi
     for pair in "${SUMMARY_PAIRS[@]}"; do
         label="${pair%%:*}"

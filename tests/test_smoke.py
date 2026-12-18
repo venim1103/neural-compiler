@@ -704,6 +704,35 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--reuse-no-tool-cases" not in dsl_only_dry.stdout
     assert "--reuse-python-cases" not in dsl_only_dry.stdout
 
+    # Opt-in grammar-constrained DSL A/B stage (`dsl_eval_constrained`) and `--constrain-dsl-grammar`.
+    dsl_constr_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--run-dir",
+            str(run_dir),
+            "--stages",
+            "eval,dsl_eval,dsl_eval_constrained,summary",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert dsl_constr_dry.returncode == 0, dsl_constr_dry.stderr
+    constr_lines = [
+        line
+        for line in dsl_constr_dry.stdout.splitlines()
+        if "dsl_constrained_cases.json" in line and "--run-eval" in line
+    ]
+    assert len(constr_lines) == 1, dsl_constr_dry.stdout
+    assert "--constrain-dsl-grammar" in constr_lines[0]
+    assert "--constrain-tool-syntax" in constr_lines[0]
+    assert "--reuse-no-tool-cases" in constr_lines[0]
+    assert "--reuse-python-cases" in constr_lines[0]
+    assert "replay_dsl_constrained.json" in dsl_constr_dry.stdout
+
     # 4. Real offline execution of the `cohorts` stage exports disjoint schema-v1 JSON.
     cohort_dir = tmp_path / "cohort_run"
     cohort_proc = subprocess.run(
@@ -863,6 +892,12 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "LENGTH_PENALTY = 0.0",
         "EXEC_PENALTY = 0.0",
         "RUN_SFT_EVAL = False",
+        "RUN_DSL_CONSTRAINED_EVAL = False",
+        "CONSTRAIN_DSL_GRAMMAR = False",
+        'PIPELINE_STAGES = ""',
+        "dsl_eval_constrained",
+        "--constrain-dsl-grammar",
+        "replay_dsl_constrained.json",
         "--sft-languages",
         "--grpo-adv-std-floor",
         "results_no_weights.zip",

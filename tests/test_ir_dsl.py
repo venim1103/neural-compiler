@@ -14,7 +14,9 @@ from neural_compiler.bridge import LiveSession, SamplingConfig, run_python
 from neural_compiler.cli import main
 from neural_compiler.ir import (
     AllowedTokenSetConstraint,
+    CompositeLogitConstraint,
     DSLCompileError,
+    DslGrammarConstraint,
     PrefixSequenceConstraint,
     ToolCallSyntaxConstraint,
     WatLexicalConstraint,
@@ -679,4 +681,237 @@ def test_tool_call_syntax_constraint_ignores_prompt_tool_call_tokens(
     assert int(torch.isfinite(masked_scoped[0]).sum().item()) > 10
     with pytest.raises(ValueError, match="start_index"):
         ToolCallSyntaxConstraint(tokenizer, start_index=-1)
+
+
+def test_dsl_grammar_constraint_blocks_v3_failure_modes_and_preserves_valid_dsl(
+    tokenizer,
+) -> None:
+    vocab_size = len(tokenizer)
+    uniform = torch.zeros((1, vocab_size), dtype=torch.float32)
+
+    def _tok(ch: str) -> int:
+        ids = tokenizer.encode(ch, add_special_tokens=False)
+        assert len(ids) == 1, (ch, ids)
+        return ids[0]
+
+    def _masked(
+        constraint: DslGrammarConstraint,
+        call_prefix: str,
+        *,
+        boost_chars: tuple[str, ...] = (),
+    ) -> torch.Tensor:
+        logits = uniform.clone()
+        for idx, ch in enumerate(boost_chars):
+            logits[0, _tok(ch)] = 10.0 - idx * 0.1
+        ids = tuple(tokenizer.encode(call_prefix, add_special_tokens=False))
+        return constraint(ids, logits)
+
+    constraint = DslGrammarConstraint(
+        tokenizer, allowed_languages=("dsl",), lookahead_k=32
+    )
+
+    # 1. Outside `<parameter=code>` or after `</parameter>`: constraint is a no-op.
+    outside = _masked(constraint, "Final answer: 42")
+    assert torch.equal(outside, uniform)
+    closed = _masked(
+        constraint,
+        "<tool_call>\n<function=run>\n<parameter=code>\nprint(1)\n</parameter>\n",
+    )
+    assert torch.equal(closed, uniform)
+
+    # 2. Dicts, strings, quotes, non-ASCII blocked in Stage 1 inside `<parameter=code>`.
+    header = "<tool_call>\n<function=run>\n<parameter=code>\n"
+    m_start = _masked(constraint, header + "factors = ")
+    for forbidden in ("{", "}", "'", '"'):
+        assert m_start[0, _tok(forbidden)].item() == float("-inf")
+    assert torch.isfinite(m_start[0, _tok("[")])
+    assert torch.isfinite(m_start[0, _tok("0")])
+
+    # 3. Single `/` float division blocked; `//` integer division allowed; float literals blocked.
+    m_div = _masked(constraint, header + "x = 10 /", boost_chars=(" ", "/", "2"))
+    assert m_div[0, _tok(" ")].item() == float("-inf")
+    assert m_div[0, _tok("2")].item() == float("-inf")
+    assert torch.isfinite(m_div[0, _tok("/")])
+
+    m_float = _masked(constraint, header + "x = 1", boost_chars=(".", "0"))
+    assert m_float[0, _tok(".")].item() == float("-inf")
+    assert torch.isfinite(m_float[0, _tok("0")])
+
+    # 4. Forbidden keywords (`def`, `import`, `from`, `return`) blocked once complete.
+    m_def = _masked(constraint, header + "def", boost_chars=(" ", "_"))
+    assert m_def[0, _tok(" ")].item() == float("-inf")
+    assert torch.isfinite(m_def[0, _tok("_")])  # e.g., variable `def_val`
+
+    m_from = _masked(constraint, header + "from", boost_chars=(" ", "_"))
+    assert m_from[0, _tok(" ")].item() == float("-inf")
+
+    # 5. Nested lists, tuples inside `.append(` / `[...]`, and invalid `.attr` blocked;
+    #    1D list subscripting inside `.append(ys[i])` and `.append`/`.pop` allowed.
+    m_nested = _masked(constraint, header + "xs = [", boost_chars=("[", "1"))
+    assert m_nested[0, _tok("[")].item() == float("-inf")
+    assert torch.isfinite(m_nested[0, _tok("1")])
+
+    m_append_tuple = _masked(
+        constraint, header + "xs = []\nxs.append((1", boost_chars=(",", ")")
+    )
+    assert m_append_tuple[0, _tok(",")].item() == float("-inf")
+    assert torch.isfinite(m_append_tuple[0, _tok(")")])
+
+    m_append_multi = _masked(
+        constraint, header + "xs = []\nxs.append(1", boost_chars=(",", ")")
+    )
+    assert m_append_multi[0, _tok(",")].item() == float("-inf")
+    assert torch.isfinite(m_append_multi[0, _tok(")")])
+
+    m_append_sub = _masked(
+        constraint, header + "ys = [1, 2]\nxs = []\nxs.append(ys", boost_chars=("[", ")")
+    )
+    assert torch.isfinite(m_append_sub[0, _tok("[")])
+
+    m_attr = _masked(constraint, header + "xs = [1]\nxs.", boost_chars=("g", "i", "a", "p"))
+    assert m_attr[0, _tok("g")].item() == float("-inf")  # .get
+    assert m_attr[0, _tok("i")].item() == float("-inf")  # .items
+    assert torch.isfinite(m_attr[0, _tok("a")])  # .append
+    assert torch.isfinite(m_attr[0, _tok("p")])  # .pop
+
+    # 6. Multi-variable `for i, c in ...` and unknown calls like `enumerate(` blocked;
+    #    built-in intrinsics (`mulmod`, `fibmod`, `gcd`, `print`) allowed.
+    m_for = _masked(constraint, header + "xs = [1, 2]\nfor i", boost_chars=(",", " "))
+    assert m_for[0, _tok(",")].item() == float("-inf")
+    assert torch.isfinite(m_for[0, _tok(" ")])
+
+    m_call = _masked(constraint, header + "x = enumerate", boost_chars=("(", "_"))
+    assert m_call[0, _tok("(")].item() == float("-inf")
+
+    m_intrinsic = _masked(constraint, header + "x = mulmod", boost_chars=("(",))
+    assert torch.isfinite(m_intrinsic[0, _tok("(")])
+
+    # 7. Premature closing `<` blocked until the script compiles cleanly via `compile_dsl_to_wat`.
+    m_early_close = _masked(constraint, header + "x = 5\n", boost_chars=("<", "p"))
+    assert m_early_close[0, _tok("<")].item() == float("-inf")
+    assert torch.isfinite(m_early_close[0, _tok("p")])
+
+    m_valid_close = _masked(
+        constraint, header + "xs = [1, 2]\nprint(xs)\n", boost_chars=("<",)
+    )
+    assert torch.isfinite(m_valid_close[0, _tok("<")])
+
+    # Once `<` starts a closing tag, continuations are locked to `/parameter>`.
+    m_mid_close = _masked(constraint, header + "print(1)\n<", boost_chars=("/", "a"))
+    assert torch.isfinite(m_mid_close[0, _tok("/")])
+    assert m_mid_close[0, _tok("a")].item() == float("-inf")
+
+    # 8. Comments may contain arbitrary printable ASCII (`{`, `'`, `/`, `0.5`).
+    m_comment = _masked(
+        constraint, header + "# note about {dict} and 0.5", boost_chars=("{", "/", "\n")
+    )
+    assert torch.isfinite(m_comment[0, _tok("{")])
+    assert torch.isfinite(m_comment[0, _tok("/")])
+    assert torch.isfinite(m_comment[0, _tok("\n")])
+
+    # 9. Valid full DSL script (swaps + 1D list + mulmod + print(xs)) passes every token step.
+    valid_script = (
+        "a, b = 12, 18\n"
+        "while b != 0:\n"
+        "    a, b = b, a % b\n"
+        "xs = [a, mulmod(7, 9, 13)]\n"
+        "xs.append(xs[0] + 1)\n"
+        "print(xs)\n"
+        "</parameter>"
+    )
+    prefix_ids = list(tokenizer.encode(header, add_special_tokens=False))
+    script_ids = tokenizer.encode(valid_script, add_special_tokens=False)
+    for tid in script_ids:
+        logits = uniform.clone()
+        logits[0, tid] = 5.0
+        masked = constraint(tuple(prefix_ids), logits)
+        assert torch.isfinite(masked[0, tid]), (
+            f"Valid DSL token {tokenizer.decode([tid])!r} masked after "
+            f"{tokenizer.decode(prefix_ids)!r}"
+        )
+        prefix_ids.append(tid)
+
+    # 10. Multi-tier isolation: activates on `language=dsl`, leaves `language=python` untouched.
+    multi = DslGrammarConstraint(
+        tokenizer, allowed_languages=("python", "c", "dsl"), lookahead_k=32
+    )
+    py_call = (
+        "<tool_call>\n<function=run>\n"
+        "<parameter=language>python</parameter>\n"
+        "<parameter=code>\nfactors = "
+    )
+    dsl_call = (
+        "<tool_call>\n<function=run>\n"
+        "<parameter=language>dsl</parameter>\n"
+        "<parameter=code>\nfactors = "
+    )
+    assert torch.equal(_masked(multi, py_call), uniform)
+    assert _masked(multi, dsl_call)[0, _tok("{")].item() == float("-inf")
+
+    # 11. Composes cleanly with ToolCallSyntaxConstraint via CompositeLogitConstraint.
+    composed = CompositeLogitConstraint(
+        (
+            ToolCallSyntaxConstraint(tokenizer, allowed_languages=("dsl",)),
+            constraint,
+        )
+    )
+    assert composed(
+        tuple(tokenizer.encode(header + "factors = ", add_special_tokens=False)),
+        uniform,
+    )[0, _tok("{")].item() == float("-inf")
+
+    with pytest.raises(ValueError, match="lookahead_k"):
+        DslGrammarConstraint(tokenizer, lookahead_k=0)
+
+
+def test_cli_constrain_dsl_grammar_guards_and_builder(tokenizer, capsys) -> None:
+    from neural_compiler.cli import _build_logit_constraint
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--constrain-dsl-grammar"])
+    assert exc.value.code == 2
+    assert "--constrain-dsl-grammar requires" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "--collect-trajectories",
+                "/tmp/fake.json",
+                "--model",
+                "/tmp/fake",
+                "--output",
+                "/tmp/out.jsonl",
+                "--path",
+                "no_tool",
+                "--constrain-dsl-grammar",
+            ]
+        )
+    assert exc.value.code == 2
+    assert "cannot be combined with --path no_tool" in capsys.readouterr().err
+
+    assert (
+        _build_logit_constraint(
+            tokenizer,
+            allowed_languages=("python",),
+            constrain_tool_syntax=False,
+            constrain_dsl_grammar=True,
+        )
+        is None
+    )
+    dsl_only = _build_logit_constraint(
+        tokenizer,
+        allowed_languages=("dsl",),
+        constrain_tool_syntax=False,
+        constrain_dsl_grammar=True,
+    )
+    assert isinstance(dsl_only, DslGrammarConstraint)
+    both = _build_logit_constraint(
+        tokenizer,
+        allowed_languages=("dsl",),
+        constrain_tool_syntax=True,
+        constrain_dsl_grammar=True,
+    )
+    assert isinstance(both, CompositeLogitConstraint)
+    assert len(both.constraints) == 2
+
 
