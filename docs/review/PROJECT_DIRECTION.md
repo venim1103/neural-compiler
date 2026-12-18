@@ -1102,6 +1102,75 @@ output to R1 DSL, and adding `--reuse-python-cases` for Stage 7:
     with correctness-gated efficiency rewards and a compute-bound evaluation slice where
     CPython loop latency actually bottlenecks total wall time.
 
+### 2026-12-18: Experiment 1 (CFG-constrained R1 DSL) and Experiment 2 (zero-shot multi-tier routing) results (`ca7d43d`)
+
+Implemented both Step 2 architectural levers (`eaa4b65`, `506bcbc`, and padded-`lm_head` fix
+`ca7d43d` handling `Qwen3.5-4B`'s `248,320` logits vs. `248,077` tokenizer IDs) and evaluated
+them on the frozen v3 GRPO LoRA (`Qwen/Qwen3.5-4B`, `2× Tesla T4`, `float16`,
+`--sandbox container`, run `qwen35_4b_kaggle_2xt4_v3_dsl_cfg_ab`, total runtime `4,311.6 s`,
+zero protocol/timeout/sandbox errors; `no_tool` and `python_tool` reused from frozen v3
+`grpo_cases.json`):
+
+- **Experiment 1 — Grammar-constrained R1 DSL (`dsl_eval_constrained`, `--constrain-tool-syntax --constrain-dsl-grammar`):**
+  - Overall (`n=100` held-out): **45%** (`[35.6%, 54.8%]`) vs. unconstrained v3 **52%**
+    (`[42.3%, 61.5%]`); `97.31 s/corr` (`[69.23, 141.34]`, `4,378.90 s` total); `60,675` gen /
+    `3,440` injected tokens; **60** tool calls (`calls_by_language: {"dsl": 60}`, down $3.7\times$
+    from `223` unconstrained); p50 execution `154.0 ms` (vs. `0.61 ms` compile errors
+    unconstrained); outcomes: `45` correct, `6` wrong_answer, **49** `budget_exhausted` (up
+    from `26`).
+  - Per-family (`n=20`):
+    - `gcd_lcm_pair`: **20/20** (`4.81 s/corr`, `1,162` gen tokens, `20` calls) — matches
+      unconstrained `20/20` (`4.62 s/corr`, `1,162` gen tokens) with `+0.19 s/corr` overhead.
+    - `polynomial_eval_mod`: **17/20** (`28.45 s/corr`, `20` calls, `1` wrong, `2`
+      `budget_exhausted`) vs. `18/20` (`26` calls) unconstrained.
+    - `divisor_sum`: **4/20** (`279.05 s/corr`, **9** calls, p50 exec `156.4 ms`, `3` wrong,
+      `13` `budget_exhausted`) vs. **0/20** (`74` calls, p50 exec `0.57 ms`) unconstrained —
+      confirms grammar masking breaks the compile-error retry loop with zero prompt changes.
+    - `fibonacci_mod`: **4/20** (`290.07 s/corr`, `10` calls, `2` wrong, `14`
+      `budget_exhausted`) vs. `13/20` (`44` calls, `5` `budget_exhausted`) unconstrained.
+    - `continued_fraction`: **0/20** (**1** call across 20 tasks, `20` `budget_exhausted`,
+      `20,480` gen tokens) vs. `1/20` (`59` calls) unconstrained.
+  - Diagnosis (`[Hypothesis]` pending inspection of `dsl_constrained_transcripts.json`):
+    blocking `</parameter>` whenever `compile_dsl_to_wat` rejects a draft traps non-compiling
+    or `print`-less drafts inside `<parameter=code>` until all `1,024` tokens burn out (instead
+    of letting the model close the call and self-correct from a concise compiler error), and
+    defaulting `allow_def=False` forces `fibonacci_mod` off-distribution even though
+    `ir/dsl.py` supports scalar `def` helpers.
+- **Experiment 2 — Zero-shot autonomous multi-tier routing (`router_eval`, `--current-best-langs python,c,dsl --constrain-tool-syntax`):**
+  - Overall (`n=100` held-out): **81%** (`[72.2%, 87.5%]`) vs. fixed `python_tool` **98%**
+    (`[93.0%, 99.4%]`); `23.59 s/corr` (`[20.53, 27.78]`, `1,910.77 s` total); `26,851` gen /
+    `5,048` injected tokens; `73,601` prompt tokens (`+336` prompt tokens/task vs. `40,001`
+    for `python_tool`); **103** tool calls with **`calls_by_language: {"python": 103}`** (`0`
+    C, `0` DSL — 100% mode collapse to Python); total execution `152.37 s` (p50 `110.4 ms`,
+    p95 `12.33 s`); outcomes: `81` correct, `17` wrong_answer, `2` `budget_exhausted`.
+  - Per-family (`n=20`): `gcd_lcm_pair` **20/20** (`6.66 s/corr`), `divisor_sum` **20/20**
+    (`24.81 s/corr`), `polynomial_eval_mod` **19/20** (`21.85 s/corr`), `continued_fraction`
+    **17/20** (`25.61 s/corr`, `22` calls), and `fibonacci_mod` **5/20** (`86.19 s/corr`,
+    `21` `python` calls, `142.97 s` total exec [p50 `4.18 s`, p95 `18.06 s`], `15` wrong
+    answers vs. fixed `python_tool` `19/20` at `17.40 s` total exec).
+  - Diagnosis: confirms zero-shot multi-tier routing collapses to Python on 4B and reveals a
+    3-tier prompt-bloat penalty (`+336` tokens/task) that degrades `fibonacci_mod` algorithm
+    selection (`[Hypothesis]` shifting the 4B model from fast matrix exponentiation into slow
+    `O(n)` Python loops).
+- **Serving benchmark replication (`n=10`, GRPO LoRA, `cuda:0` Tesla T4):**
+  - All three modes hit **10/10** accuracy (`2,964` gen tokens, `calls_by_language: {"python": 10}`):
+    `live_pause_resume` (`186.33 s`, `95.1 ms` p50 response), `prefix_cached_resubmission`
+    (`186.47 s`, `106.0 ms` p50 response, `143.13 MB` peak checkpoint, `10/10` hits, **10/10
+    exact logit tensors vs. live with `max_abs_diff = 0.0`**), and
+    `full_reprefill_resubmission` (`192.05 s`, `11,360` vs. `4,545` prefill tokens, `714.2 ms`
+    p50 response — $6.7\text{–}7.5\times$ slower, `0/10` exact float16 logit matches,
+    `max_abs_diff = 0.0625`).
+- **Next concrete steps:**
+  1. Inspect `dsl_constrained_transcripts.json` and `router_eval_transcripts.json` (attach
+     `GITHUB_RESULTS_TOKEN` toggle in Kaggle Secrets on future runs so Cell 7 auto-pushes to
+     `origin/kaggle-results`).
+  2. Fix `DslGrammarConstraint` close-tag lock-in (allow clean `</parameter>` closing once
+     brackets/parens are balanced and default `allow_def=True`) and re-run the ~25-min
+     controlled A/B.
+  3. Design a compact multi-tier routing prompt (eliminating the `+336`-token prompt bloat) and
+     train a routing policy with `--gate-efficiency-on-correct` on `core` + `compute_bound`
+     tasks.
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints

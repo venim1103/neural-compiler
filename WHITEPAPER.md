@@ -12,18 +12,23 @@ This whitepaper presents a two-part synthesis grounded in empirical measurements
 
 ---
 
-**Implementation status (2026-12-17):** The repository now implements the end-to-end
+**Implementation status (2026-12-18):** The repository now implements the end-to-end
 supervised P0–P4 stack: native `Qwen3.5` `<tool_call>` / `<tool_response>` protocol, live
 KV + Gated DeltaNet continuation and CUDA/CPU hybrid prefix-cache checkpointing, jailed
 out-of-process execution (`bwrap` + `seccomp` + delegated `cgroup2`, plus explicit
 `--sandbox container` for unprivileged cloud containers), multi-tier executors (`python`,
-`c` via `tcc`/`gcc`, `asm`, `wat`, `hex`, and R1 typed `dsl`), masked LoRA SFT + zero-copy
-online GRPO, and schema-v1 offline reference-checked replay. Section 2.5 records the frozen
-`2026-12-17` `n=100` held-out and `n=10` serving benchmark on `Qwen/Qwen3.5-4B` (`2× T4`,
-commit `6ebd52a`). Pre-warmed executor pooling, CFG grammar-constrained decoding for R1/R2,
-autonomous multi-tier routing, and production vLLM/SGLang serving integration remain active
-next milestones. Historical `E1`–`E3b` sections (§2.1–2.4) are preserved verbatim for
-continuity. See [the project direction & dated milestone log](./docs/review/PROJECT_DIRECTION.md#2026-12-17-frozen-100-task-held-out-and-serving-milestone-qwen35-4b-2x-t4-v3).
+`c` via `tcc`/`gcc`, `asm`, `wat`, `hex`, and R1 typed `dsl`), two-stage CFG grammar
+masking for R1 DSL (`DslGrammarConstraint` / `--constrain-dsl-grammar`), multi-tier
+routing CLI + per-call language telemetry (`--current-best-langs`, `CallRecord.language`),
+masked LoRA SFT + zero-copy online GRPO with correctness-gated efficiency rewards, a
+disjoint `compute_bound` cohort, and schema-v1 offline reference-checked replay. Section
+2.5 records the frozen `2026-12-17` `n=100` held-out and `n=10` serving baseline
+(`6ebd52a`), and Section 2.6 records the `2026-12-18` architectural ablations
+(Experiment 1 CFG-constrained R1 DSL and Experiment 2 zero-shot multi-tier routing,
+`ca7d43d`). Relaxing `DslGrammarConstraint` close-tag lock-in, compact multi-tier routing
+RL, pre-warmed executor pooling, and production vLLM/SGLang serving integration remain
+active next milestones. Historical `E1`–`E3b` sections (§2.1–2.4) are preserved verbatim
+for continuity. See [the project direction & dated milestone log](./docs/review/PROJECT_DIRECTION.md#2026-12-18-experiment-1-cfg-constrained-r1-dsl-and-experiment-2-zero-shot-multi-tier-routing-results-ca7d43d).
 
 ## 1. Taxonomy of "In-Weights Compilation" and Precedent Systems
 
@@ -131,6 +136,25 @@ On the paired **3-mode serving benchmark** (`n=10`, 2 tasks per held-out family,
 **Empirical Findings Driving Next Architecture Steps:**
 1. **No single fixed tier dominates every family:** Python provides the highest general reliability (98–100%), C/`tcc` wins wall-clock on tight numeric loops (`fibonacci_mod`: 16.98 s vs 29.86 s), and R1 DSL beats Python in both tokens and latency when intrinsics match the problem (`gcd_lcm_pair`: 4.62 s vs 4.75 s).
 2. **Unconstrained R1 DSL failures are pretraining-prior mismatches, not algorithmic limits:** On `divisor_sum` (0/20, 74 calls, `0.57 ms` p50 execution), the 4B model repeatedly emitted Pythonic `dict`s, tuples, and helper `def`s rather than top-level scalar loops, exhausting the 1,024-token budget on compile retries. Rather than prompt-engineering around held-out failures, the principled next levers are **grammar-constrained decoding (CFG masking on R1/R2)** and **autonomous multi-tier routing (`python`/`c`/`dsl`)**.
+
+#### 2.6 Architectural Ablations on the Frozen v3 Checkpoint (`2026-12-18`)
+Holding the v3 GRPO LoRA adapter, prompts, and 100-task held-out suite fixed (`Qwen/Qwen3.5-4B`, `float16`, `2× Tesla T4`, `--sandbox container`, commit `ca7d43d`, `0` protocol/timeout/sandbox errors), we evaluated two zero-retraining architectural ablations reusing the frozen `no_tool` and `python_tool` cases:
+- **Experiment 1 (`dsl_eval_constrained`):** Two-stage `DslGrammarConstraint` (`--constrain-tool-syntax --constrain-dsl-grammar`) enforcing R1 DSL syntax inside `<parameter=code>` with padded-`lm_head` masking (`248,320` logits vs. `248,077` tokenizer IDs).
+- **Experiment 2 (`router_eval`, zero-shot):** Autonomous multi-tier routing (`--current-best-langs python,c,dsl --constrain-tool-syntax`) with per-call `CallRecord.language` telemetry and no routing-specific fine-tuning.
+
+| Held-Out Path (`n=100`, Frozen v3 LoRA) | Accuracy (95% CI) | `s / correct` | Gen Tokens | Tool Calls | `budget_exh` | Routed Tiers / Family Profile |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`python_tool` (v3 Reference)** | **98%** [93.0%, 99.4%] | **17.65** | 26,624 | 100 | 0 | Fixed `python` (`19–20/20` on all 5 families) |
+| **`current_best: c` (`tcc`, v3 Reference)** | **88%** [80.2%, 93.0%] | 38.79 | 53,610 | 140 | 2 | Fixed `c` (`20/20` `fibonacci_mod`, `polynomial_eval_mod`, `gcd_lcm_pair`; `19/20` `divisor_sum`; `9/20` `continued_fraction`) |
+| **`current_best: dsl` Unconstrained (v3)** | **52%** [42.3%, 61.5%] | 58.44 | 46,960 | 223 | 26 | Fixed `dsl` (`20/20` `gcd_lcm_pair`, `18/20` `polynomial_eval_mod`, `13/20` `fibonacci_mod`, `1/20` `continued_fraction`, `0/20` `divisor_sum`) |
+| **Exp 1: `dsl_constrained` (CFG Mask)** | **45%** [35.6%, 54.8%] | 97.31 | 60,675 | **60** | **49** | `dsl: 60` (`20/20` `gcd_lcm_pair` at 4.81 s/corr & 1,162 tok; `17/20` `polynomial_eval_mod`; **`4/20` `divisor_sum`**; `4/20` `fibonacci_mod`; `0/20` `continued_fraction`) |
+| **Exp 2: `router_eval` (0-shot `py,c,dsl`)** | **81%** [72.2%, 87.5%] | 23.59 | 26,851 | 103 | 2 | **`python: 103, c: 0, dsl: 0`** (`20/20` `gcd_lcm_pair` & `divisor_sum`; `19/20` `polynomial_eval_mod`; `17/20` `continued_fraction`; **`5/20` `fibonacci_mod`**) |
+
+The paired `n=10` serving benchmark replicated v3 under `ca7d43d`: all three modes achieved **10/10** accuracy (`2,964` gen tokens, `calls_by_language: {"python": 10}`), `prefix_cached_resubmission` (`186.47 s`, `106.0 ms` p50 response, `143.13 MB` peak checkpoint, `10/10` hits) matched `live_pause_resume` (`186.33 s`, `95.1 ms` p50 response) with **10/10 exact logit tensors (`max_abs_diff = 0.0`)**, and `full_reprefill_resubmission` (`192.05 s`, `11,360` vs. `4,545` prefill tokens) incurred a **$6.7\text{–}7.5\times$** response-prefill slowdown (`714.2 ms` p50) with `0/10` exact float16 logit matches (`max_abs_diff = 0.0625`).
+
+**Key Ablation Takeaways:**
+1. **Strict CFG masking cuts compile retries by $3.7\times$ (`223 → 60` calls) and unlocks `divisor_sum` (`0/20 → 4/20`, p50 exec `0.57 ms → 156.4 ms`), but over-strict close-tag gating causes token-budget lock-in:** Overall `budget_exhausted` rose from `26` to `49` (`continued_fraction` emitted only 1 tool call across 20 tasks; `fibonacci_mod` fell `13/20 → 4/20`). Pending transcript inspection, two likely causes are blocking `</parameter>` until the entire draft compiles cleanly (preventing the model from closing a draft to receive compiler feedback) and defaulting to `allow_def=False` despite `ir/dsl.py` supporting scalar `def` helpers.
+2. **Zero-shot 3-tier routing on 4B collapses 100% to Python and suffers prompt-bloat interference:** Without routing RL, the model selected `python` on all `103/103` calls (`0` C, `0` DSL). Furthermore, concatenating all three tier specifications added `+336` prompt tokens/task (`40,001 → 73,601` across 100 tasks) and degraded `fibonacci_mod` from `19/20` (`17.40 s` total exec) to `5/20` (`142.97 s` total exec, p50 `4.18 s`, p95 `18.06 s`, `15` wrong answers) — indicating that multi-tier routing requires both a compact routing prompt and correctness-gated RL (`--gate-efficiency-on-correct`) on compute-bound workloads rather than zero-shot prompting.
 
 ---
 
