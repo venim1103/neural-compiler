@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import random
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import torch
@@ -28,6 +28,7 @@ from neural_compiler.eval.trajectories import (
     RewardConfig,
     collect_trajectories,
     dump_trajectories,
+    summarize_trajectory_languages,
 )
 
 from .loops import (
@@ -96,6 +97,7 @@ class OnlineGRPOIterationMetrics:
     mean_loss: float | None
     mean_kl: float | None
     skipped_update: bool
+    calls_by_language: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -325,6 +327,7 @@ def run_online_grpo(
                     mean_loss=None if iter_steps == 0 else loss_sum / iter_steps,
                     mean_kl=None if iter_steps == 0 else kl_sum / iter_steps,
                     skipped_update=skipped_update,
+                    calls_by_language=summarize_trajectory_languages(records),
                 )
             )
             model.eval()

@@ -470,11 +470,17 @@ class ToolCallSyntaxConstraint:
         tokenizer: PreTrainedTokenizerBase,
         *,
         allowed_languages: Sequence[Language] = ("python",),
+        forced_language: Language | None = None,
         start_index: int = 0,
     ) -> None:
         if type(start_index) is not int or start_index < 0:
             raise ValueError("start_index must be a nonnegative integer")
         self.allowed_languages = _validate_allowed_languages(allowed_languages)
+        if forced_language is not None and forced_language not in self.allowed_languages:
+            raise ValueError(
+                f"forced_language {forced_language!r} must be in allowed_languages {self.allowed_languages}"
+            )
+        self.forced_language = forced_language
         self.start_index = start_index
         markers: dict[str, int] = {}
         for marker in (
@@ -516,11 +522,15 @@ class ToolCallSyntaxConstraint:
             markers["<|im_start|>"],
             markers["<|im_end|>"],
         )
-        prefix_text = (
-            "\n<function=run>\n<parameter=code>\n"
-            if self.allowed_languages == ("python",)
-            else "\n<function=run>\n"
-        )
+        if self.allowed_languages == ("python",):
+            prefix_text = "\n<function=run>\n<parameter=code>\n"
+        elif self.forced_language is not None:
+            prefix_text = (
+                f"\n<function=run>\n<parameter=language>\n{self.forced_language}\n"
+                "</parameter>\n<parameter=code>\n"
+            )
+        else:
+            prefix_text = "\n<function=run>\n"
         self._call_prefix = tuple(
             tokenizer.encode(prefix_text, add_special_tokens=False)
         )

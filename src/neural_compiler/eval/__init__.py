@@ -61,6 +61,7 @@ from .trajectories import (
     dump_trajectories,
     filter_sft_trajectories,
     load_trajectories,
+    summarize_trajectory_languages,
 )
 
 __all__ = [
@@ -112,6 +113,7 @@ __all__ = [
     "run_serving_comparison",
     "summarize",
     "summarize_serving",
+    "summarize_trajectory_languages",
     "validate_references",
     "validate_serving_logits",
 ]

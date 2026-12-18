@@ -19,14 +19,17 @@ def _build_logit_constraint(
     allowed_languages: tuple[str, ...],
     constrain_tool_syntax: bool,
     constrain_dsl_grammar: bool,
+    forced_language: str | None = None,
 ) -> object | None:
     constraints: list[object] = []
-    if constrain_tool_syntax:
+    if constrain_tool_syntax or forced_language is not None:
         from neural_compiler.ir import ToolCallSyntaxConstraint
 
         constraints.append(
             ToolCallSyntaxConstraint(
-                tokenizer, allowed_languages=allowed_languages  # type: ignore[arg-type]
+                tokenizer,
+                allowed_languages=allowed_languages,  # type: ignore[arg-type]
+                forced_language=forced_language,  # type: ignore[arg-type]
             )
         )
     if constrain_dsl_grammar and "dsl" in allowed_languages:
@@ -353,9 +356,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--prompt-mode",
-        choices=("neutral", "compiler"),
+        choices=("neutral", "compiler", "router"),
         default=None,
         help="System prompt style for --run-eval, --collect-trajectories, or --train-online-grpo (default: neutral)",
+    )
+    parser.add_argument(
+        "--force-language",
+        choices=("python", "c", "asm", "wat", "hex", "dsl"),
+        default=None,
+        help="Force `<parameter=language>` inside `<tool_call>` via ToolCallSyntaxConstraint during --collect-trajectories (off-policy multi-tier SFT sampling under a shared prompt)",
+    )
+    parser.add_argument(
+        "--top-k-per-case",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Keep at most the top-K highest-reward verified trajectories per case_id during --collect-trajectories (--sft-only) or --merge-trajectories",
     )
     parser.add_argument(
         "--length-penalty",
@@ -809,6 +825,19 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--sft-only requires --collect-trajectories")
     if args.require_tool_call and not args.sft_only:
         parser.error("--require-tool-call requires --sft-only")
+    if args.force_language is not None and args.collect_trajectories is None:
+        parser.error("--force-language requires --collect-trajectories")
+    if args.force_language is not None and args.path == "no_tool":
+        parser.error("--force-language cannot be combined with --path no_tool")
+    if args.top_k_per_case is not None:
+        if args.top_k_per_case <= 0:
+            parser.error("--top-k-per-case must be a positive integer")
+        if args.merge_trajectories is None and not (
+            args.collect_trajectories is not None and args.sft_only
+        ):
+            parser.error(
+                "--top-k-per-case requires --merge-trajectories or (--collect-trajectories with --sft-only)"
+            )
     for flag, value in (
         ("--epochs", args.epochs),
         ("--batch-size", args.batch_size),
@@ -1183,6 +1212,7 @@ def main(argv: list[str] | None = None) -> int:
             filter_sft_trajectories,
             load_local_causal_lm,
             load_tasks,
+            summarize_trajectory_languages,
         )
 
         budget_kwargs = {"execution_seconds": args.timeout}
@@ -1229,6 +1259,10 @@ def main(argv: list[str] | None = None) -> int:
                 tuple(part.strip() for part in args.languages.split(","))  # type: ignore[arg-type]
             )
         )
+        if args.force_language is not None and args.force_language not in allowed_langs:
+            raise ValueError(
+                f"--force-language {args.force_language!r} must be included in --languages ({','.join(allowed_langs)})"
+            )
         if args.output.exists() and args.output.is_dir():
             raise ValueError(
                 f"--output must be a file path, not a directory: {args.output}"
@@ -1264,6 +1298,7 @@ def main(argv: list[str] | None = None) -> int:
             allowed_languages=allowed_langs,
             constrain_tool_syntax=args.constrain_tool_syntax,
             constrain_dsl_grammar=args.constrain_dsl_grammar,
+            forced_language=args.force_language,
         )
         records = collect_trajectories(
             tasks,
@@ -1281,7 +1316,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         saved = (
             filter_sft_trajectories(
-                records, require_tool_call=args.require_tool_call
+                records,
+                require_tool_call=args.require_tool_call,
+                top_k_per_case=args.top_k_per_case,
             )
             if args.sft_only
             else records
@@ -1296,6 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
             "mean_reward": (
                 sum(r.reward for r in records) / len(records) if records else 0.0
             ),
+            "calls_by_language": summarize_trajectory_languages(saved),
         }
         print(json.dumps(summary, allow_nan=False))
         return 0
@@ -1609,7 +1647,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, allow_nan=False))
         return 0
     if args.merge_trajectories is not None:
-        from neural_compiler.eval import load_tasks, load_trajectories
+        from neural_compiler.eval import (
+            filter_sft_trajectories,
+            load_tasks,
+            load_trajectories,
+            summarize_trajectory_languages,
+        )
 
         if args.output.exists() and args.output.is_dir():
             raise ValueError(
@@ -1641,7 +1684,13 @@ def main(argv: list[str] | None = None) -> int:
             all_records.sort(
                 key=lambda rec: (task_order[rec.case_id], rec.path, rec.rollout_index)
             )
-        merged_traj = tuple(all_records)
+        merged_traj = (
+            filter_sft_trajectories(
+                all_records, top_k_per_case=args.top_k_per_case
+            )
+            if args.top_k_per_case is not None
+            else tuple(all_records)
+        )
         _write_trajectories_atomic(args.output, merged_traj)
         summary = {
             "output": str(args.output),
@@ -1658,6 +1707,7 @@ def main(argv: list[str] | None = None) -> int:
                 if merged_traj
                 else 0.0
             ),
+            "calls_by_language": summarize_trajectory_languages(merged_traj),
         }
         print(json.dumps(summary, allow_nan=False))
         return 0

@@ -1006,4 +1006,91 @@ def test_cli_constrain_dsl_grammar_guards_and_builder(tokenizer, capsys) -> None
     assert isinstance(both, CompositeLogitConstraint)
     assert len(both.constraints) == 2
 
+    # forced_language forces ToolCallSyntaxConstraint even when constrain_tool_syntax=False
+    # and composes with DslGrammarConstraint under a multi-tier allowed_languages tuple.
+    from neural_compiler.ir import ToolCallSyntaxConstraint
+
+    forced = _build_logit_constraint(
+        tokenizer,
+        allowed_languages=("python", "c", "dsl"),
+        constrain_tool_syntax=False,
+        constrain_dsl_grammar=True,
+        forced_language="dsl",
+    )
+    assert isinstance(forced, CompositeLogitConstraint)
+    assert isinstance(forced.constraints[0], ToolCallSyntaxConstraint)
+    assert forced.constraints[0].forced_language == "dsl"
+    assert isinstance(forced.constraints[1], DslGrammarConstraint)
+
+    # Forced prefix tokens emit exact `<function=run>\n<parameter=language>\ndsl\n</parameter>\n<parameter=code>\n`.
+    vocab_size = len(tokenizer)
+    uniform = torch.zeros((1, vocab_size), dtype=torch.float32)
+    forced_prefix_ids = tokenizer.encode(
+        "\n<function=run>\n<parameter=language>\ndsl\n</parameter>\n<parameter=code>\n",
+        add_special_tokens=False,
+    )
+    history = list(tokenizer.encode("<tool_call>", add_special_tokens=False))
+    for expected_tid in forced_prefix_ids:
+        masked = forced(tuple(history), uniform)
+        finite_ids = torch.isfinite(masked[0]).nonzero(as_tuple=False).flatten().tolist()
+        assert finite_ids == [expected_tid]
+        history.append(expected_tid)
+
+    # Once inside `<parameter=code>` of forced `dsl`, DslGrammarConstraint bans `{`.
+    brace_ids = tokenizer.encode("{", add_special_tokens=False)
+    assert len(brace_ids) == 1
+    masked_code = forced(tuple(history), uniform)
+    assert masked_code[0, brace_ids[0]].item() == float("-inf")
+
+    with pytest.raises(ValueError, match="forced_language"):
+        ToolCallSyntaxConstraint(
+            tokenizer,
+            allowed_languages=("python", "c"),
+            forced_language="dsl",
+        )
+
+    # CLI validation guards for --force-language and --top-k-per-case.
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--force-language", "dsl"])
+    assert exc.value.code == 2
+    assert "--force-language requires --collect-trajectories" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "--collect-trajectories",
+                "/tmp/fake.json",
+                "--model",
+                "/tmp/fake",
+                "--output",
+                "/tmp/out.jsonl",
+                "--path",
+                "no_tool",
+                "--force-language",
+                "dsl",
+            ]
+        )
+    assert exc.value.code == 2
+    assert "--force-language cannot be combined with --path no_tool" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--top-k-per-case", "1"])
+    assert exc.value.code == 2
+    assert "--top-k-per-case requires" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "--merge-trajectories",
+                "/tmp/a.jsonl",
+                "--output",
+                "/tmp/out.jsonl",
+                "--top-k-per-case",
+                "0",
+            ]
+        )
+    assert exc.value.code == 2
+    assert "--top-k-per-case must be a positive integer" in capsys.readouterr().err
+
+
 

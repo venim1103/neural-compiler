@@ -33,8 +33,8 @@ from neural_compiler.bridge.session import (
 
 Path = Literal["no_tool", "python_tool", "current_best"]
 _PATHS: tuple[Path, ...] = ("no_tool", "python_tool", "current_best")
-PromptMode = Literal["neutral", "compiler"]
-ALL_PROMPT_MODES: tuple[PromptMode, ...] = ("neutral", "compiler")
+PromptMode = Literal["neutral", "compiler", "router"]
+ALL_PROMPT_MODES: tuple[PromptMode, ...] = ("neutral", "compiler", "router")
 Outcome = Literal[
     "correct",
     "wrong_answer",
@@ -403,6 +403,37 @@ def _build_system_prompt(
         return (
             "Solve the task concisely. "
             f"End your response with Final answer: {task.answer_format}."
+        )
+    if prompt_mode == "router" and len(allowed_languages) > 1:
+        tier_hints: list[str] = []
+        if "dsl" in allowed_languages:
+            tier_hints.append(
+                "dsl: short closed-form 64-bit integer expressions using intrinsics "
+                "(gcd, lcm, powmod, mulmod, modinv, isqrt, comb, fibmod) ending with print(...)"
+            )
+        if "c" in allowed_languages:
+            tier_hints.append(
+                "c: compute-heavy loops/sieves in strict C99 (int64_t, no __int128) "
+                "printing only the result"
+            )
+        if "python" in allowed_languages:
+            tier_hints.append(
+                "python: arbitrary-precision integers, fractions.Fraction, or general logic"
+            )
+        if "wat" in allowed_languages:
+            tier_hints.append("wat: WebAssembly text module exporting solve()->i64")
+        if "asm" in allowed_languages:
+            tier_hints.append("asm: x86-64 assembly printing only the result")
+        if "hex" in allowed_languages:
+            tier_hints.append("hex: x86-64 machine code bytes returning result in rax")
+        tiers_str = "; ".join(tier_hints)
+        return (
+            "Solve the task by immediately calling the run tool with the fastest "
+            f"suitable language from ({', '.join(allowed_languages)}). "
+            f"Tier guide: {tiers_str}. "
+            "Do not do arithmetic by hand or write markdown code blocks. "
+            "After receiving the tool result, immediately respond with "
+            f"Final answer: {task.answer_format}."
         )
     if allowed_languages == ("dsl",):
         return (

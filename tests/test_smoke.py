@@ -771,6 +771,98 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--gate-efficiency-on-correct" in router_dry.stdout
     assert "replay_router_eval.json" in router_dry.stdout
 
+    # Best-of-Tiers router SFT + mixed compute_bound cohorts + compact `--prompt-mode router`.
+    router_sft_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--run-dir",
+            str(run_dir),
+            "--stages",
+            "cohorts,collect,sft,grpo,router_eval,summary",
+            "--dev-families",
+            "core,prime_sum_sieve,divisor_sum_prefix",
+            "--eval-families",
+            "held_out,totient_sum",
+            "--prompt-mode",
+            "router",
+            "--sft-languages",
+            "dsl,c,python",
+            "--router-sft",
+            "--grpo-languages",
+            "python,c,dsl",
+            "--router-languages",
+            "python,c,dsl",
+            "--constrain-dsl-grammar",
+            "--gate-efficiency-on-correct",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert router_sft_dry.returncode == 0, router_sft_dry.stderr
+    dev_export_lines = [
+        line
+        for line in router_sft_dry.stdout.splitlines()
+        if "--export-tasks" in line and "logs/export_dev.json" in line
+    ]
+    eval_export_lines = [
+        line
+        for line in router_sft_dry.stdout.splitlines()
+        if "--export-tasks" in line and "logs/export_eval.json" in line
+    ]
+    assert len(dev_export_lines) == 1 and len(eval_export_lines) == 1
+    dev_tokens = shlex.split(dev_export_lines[0])
+    eval_tokens = shlex.split(eval_export_lines[0])
+    assert (
+        dev_tokens[dev_tokens.index("--families") + 1]
+        == "core,prime_sum_sieve,divisor_sum_prefix"
+    )
+    assert eval_tokens[eval_tokens.index("--families") + 1] == "held_out,totient_sum"
+
+    collect_lines = [
+        line
+        for line in router_sft_dry.stdout.splitlines()
+        if "--collect-trajectories" in line
+    ]
+    assert len(collect_lines) == 3, router_sft_dry.stdout
+    forced_langs = []
+    for cl in collect_lines:
+        ctoks = shlex.split(cl)
+        assert ctoks[ctoks.index("--languages") + 1] == "dsl,c,python"
+        assert ctoks[ctoks.index("--prompt-mode") + 1] == "router"
+        assert ctoks[ctoks.index("--path") + 1] == "current_best"
+        forced_langs.append(ctoks[ctoks.index("--force-language") + 1])
+    assert forced_langs == ["dsl", "c", "python"]
+
+    merge_lines = [
+        line
+        for line in router_sft_dry.stdout.splitlines()
+        if "--merge-trajectories" in line
+    ]
+    assert len(merge_lines) == 1
+    merge_tokens = shlex.split(merge_lines[0])
+    assert merge_tokens[merge_tokens.index("--top-k-per-case") + 1] == "1"
+
+    bad_router_sft = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--sft-languages",
+            "dsl",
+            "--router-sft",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert bad_router_sft.returncode == 2
+    assert "--router-sft requires at least two languages" in bad_router_sft.stderr
+
     # 4. Real offline execution of the `cohorts` stage exports disjoint schema-v1 JSON.
     cohort_dir = tmp_path / "cohort_run"
     cohort_proc = subprocess.run(
@@ -919,8 +1011,16 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "decode_until",
         "Triton/CUDA JIT warmup",
         'DEVICE_MAP = "cuda:0"',
+        'DEV_FAMILIES = "core"',
+        'EVAL_FAMILIES = "held_out"',
         'SFT_LANGUAGES = "dsl,c,python"',
+        "ROUTER_SFT = False",
+        "SFT_TOP_K_PER_CASE = 0",
         "SFT_EPOCHS = 1",
+        "--dev-families",
+        "--eval-families",
+        "--router-sft",
+        "--sft-top-k-per-case",
         'SFT_LR = "1e-5"',
         "GRPO_ITERATIONS = 4",
         'GRPO_LR = "5e-6"',

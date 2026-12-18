@@ -340,15 +340,34 @@ def collect_trajectories(
     return tuple(records)
 
 
+def summarize_trajectory_languages(
+    records: Sequence[TrajectoryRecord],
+) -> dict[str, int]:
+    """Count executed tool calls by language across `records` in canonical tier order."""
+    from neural_compiler.bridge.native import ALL_LANGUAGES
+
+    counts: dict[str, int] = {}
+    for record in records:
+        for call in record.calls:
+            if call.language is not None:
+                counts[call.language] = counts.get(call.language, 0) + 1
+    return {lang: counts[lang] for lang in ALL_LANGUAGES if lang in counts}
+
+
 def filter_sft_trajectories(
     records: Sequence[TrajectoryRecord],
     *,
     require_tool_call: bool = False,
     max_calls: int | None = None,
+    top_k_per_case: int | None = None,
 ) -> tuple[TrajectoryRecord, ...]:
     """Select verified correct trajectories suitable for P2 SFT cold start."""
     if max_calls is not None and (type(max_calls) is not int or max_calls < 0):
         raise ValueError("max_calls must be a nonnegative integer or None")
+    if top_k_per_case is not None and (
+        type(top_k_per_case) is not int or top_k_per_case <= 0
+    ):
+        raise ValueError("top_k_per_case must be a positive integer or None")
     kept: list[TrajectoryRecord] = []
     for record in records:
         if record.outcome != "correct":
@@ -360,7 +379,18 @@ def filter_sft_trajectories(
         if max_calls is not None and len(record.calls) > max_calls:
             continue
         kept.append(record)
-    return tuple(kept)
+    if top_k_per_case is None:
+        return tuple(kept)
+    by_case: dict[str, list[TrajectoryRecord]] = {}
+    for record in kept:
+        by_case.setdefault(record.case_id, []).append(record)
+    selected: list[TrajectoryRecord] = []
+    for group in by_case.values():
+        group.sort(
+            key=lambda r: (-r.reward, r.generated_tokens, r.elapsed_seconds)
+        )
+        selected.extend(group[:top_k_per_case])
+    return tuple(selected)
 
 
 def _trajectory_to_dict(record: TrajectoryRecord) -> dict[str, object]:

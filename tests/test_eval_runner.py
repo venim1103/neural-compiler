@@ -1975,5 +1975,91 @@ def test_cli_current_best_langs_routing_telemetry_and_legacy_records(
         CallRecord("ok", 0.01, 2, language="rust")  # type: ignore[arg-type]
 
 
+def test_mixed_preset_family_selection_and_cli_merge_top_k_per_case(
+    tmp_path: Path, capsys
+) -> None:
+    from neural_compiler.eval import (
+        TrajectoryRecord,
+        dump_trajectories,
+        load_trajectories,
+    )
+
+    dev_mix = resolve_family_selection("core,prime_sum_sieve,divisor_sum_prefix")
+    eval_mix = resolve_family_selection("held_out,totient_sum")
+    assert dev_mix == SYNTHETIC_FAMILIES + ("prime_sum_sieve", "divisor_sum_prefix")
+    assert eval_mix == HELD_OUT_FAMILIES + ("totient_sum",)
+    assert set(dev_mix).isdisjoint(eval_mix)
+
+    with pytest.raises(ValueError, match="duplicate"):
+        resolve_family_selection("core,modular_exponentiation")
+    with pytest.raises(ValueError, match="Unknown"):
+        resolve_family_selection("core,not_a_family")
+
+    tasks = (
+        Task("m-0", "prime_sum_sieve", "Sum primes <= 10.", IntegerChecker(17)),
+        Task("m-1", "gcd_lcm_pair", "Compute gcd(6, 9).", IntegerChecker(3)),
+    )
+    tasks_file = tmp_path / "tasks.json"
+    with tasks_file.open("w", encoding="utf-8") as handle:
+        dump_tasks(tasks, handle)
+
+    def _rec(case_id: str, idx: int, reward: float, lang: str) -> TrajectoryRecord:
+        return TrajectoryRecord(
+            case_id=case_id,
+            family="prime_sum_sieve" if case_id == "m-0" else "gcd_lcm_pair",
+            path="current_best",
+            rollout_index=idx,
+            outcome="correct",
+            reward=reward,
+            token_ids=(1, 2, 3, 4),
+            loss_mask=(0, 0, 1, 1),
+            token_logprobs=(None, None, -0.1, -0.2),
+            prompt_tokens=2,
+            generated_tokens=2,
+            injected_tokens=0,
+            calls=(CallRecord("ok", 0.05, 4, 0.01, language=lang),),  # type: ignore[arg-type]
+            answer="Final answer: 17",
+            diagnostic="",
+            elapsed_seconds=1.0,
+        )
+
+    shard_py = tmp_path / "py.jsonl"
+    shard_c = tmp_path / "c.jsonl"
+    shard_dsl = tmp_path / "dsl.jsonl"
+    with shard_py.open("w", encoding="utf-8") as fh:
+        dump_trajectories((_rec("m-0", 0, 0.70, "python"), _rec("m-1", 0, 0.85, "python")), fh)
+    with shard_c.open("w", encoding="utf-8") as fh:
+        dump_trajectories((_rec("m-0", 0, 0.94, "c"),), fh)
+    with shard_dsl.open("w", encoding="utf-8") as fh:
+        dump_trajectories((_rec("m-1", 0, 0.96, "dsl"),), fh)
+
+    merged_out = tmp_path / "best_of_tiers.jsonl"
+    rc = main(
+        [
+            "--merge-trajectories",
+            str(shard_py),
+            str(shard_c),
+            str(shard_dsl),
+            "--eval-tasks",
+            str(tasks_file),
+            "--top-k-per-case",
+            "1",
+            "--output",
+            str(merged_out),
+        ]
+    )
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["saved"] == 2
+    assert summary["calls_by_language"] == {"c": 1, "dsl": 1}
+    with merged_out.open(encoding="utf-8") as handle:
+        loaded = load_trajectories(handle)
+    assert [(r.case_id, r.calls[0].language) for r in loaded] == [
+        ("m-0", "c"),
+        ("m-1", "dsl"),
+    ]
+
+
+
 
 

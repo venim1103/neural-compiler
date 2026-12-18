@@ -380,7 +380,7 @@ ALL_SYNTHETIC_FAMILIES: tuple[str, ...] = SYNTHETIC_FAMILIES + HELD_OUT_FAMILIES
 
 
 def resolve_family_selection(selection: str) -> tuple[str, ...]:
-    """Resolve a preset (`core`, `held_out`, `compute_bound`, `all`) or comma-separated family list."""
+    """Resolve a preset (`core`, `held_out`, `compute_bound`, `all`) or comma-separated mix of presets and family names."""
     if not isinstance(selection, str) or not selection.strip():
         raise ValueError("Family selection must be a nonempty string")
     token = selection.strip()
@@ -392,15 +392,25 @@ def resolve_family_selection(selection: str) -> tuple[str, ...]:
     }
     if token in presets:
         return presets[token]
-    names = tuple(part.strip() for part in token.split(","))
-    if any(not name for name in names):
+    raw_parts = tuple(part.strip() for part in token.split(","))
+    if any(not part for part in raw_parts):
         raise ValueError("Family selection must not contain empty entries")
-    if len(set(names)) != len(names):
+    if len(set(raw_parts)) != len(raw_parts):
         raise ValueError("Family selection must not contain duplicate families")
-    unknown = [name for name in names if name not in _GENERATORS]
+    expanded: list[str] = []
+    unknown: list[str] = []
+    for part in raw_parts:
+        if part in presets:
+            expanded.extend(presets[part])
+        elif part in _GENERATORS:
+            expanded.append(part)
+        else:
+            unknown.append(part)
     if unknown:
         raise ValueError(f"Unknown synthetic task family: {', '.join(unknown)}")
-    return names
+    if len(set(expanded)) != len(expanded):
+        raise ValueError("Family selection must not contain duplicate families")
+    return tuple(expanded)
 
 
 def generate_family_tasks(family: str, count: int, seed: int = 0) -> tuple[Task, ...]:

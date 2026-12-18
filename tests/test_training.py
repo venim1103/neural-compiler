@@ -1439,6 +1439,46 @@ def test_partial_trailing_accum_chunk_scales_by_full_accum_divisor(
     )
     assert online_summary.total_steps == 2
     assert seen_online_scales == [2.0, 2.0, 2.0]
+    assert online_summary.history[0].calls_by_language == {}
+    # Verify non-empty calls_by_language aggregation when rollouts contain language-tagged calls.
+    from dataclasses import replace
+
+    tagged_records = tuple(
+        replace(
+            r,
+            calls=(
+                CallRecord(
+                    "ok",
+                    0.02,
+                    4,
+                    0.01,
+                    language="dsl" if i % 2 == 0 else "c",
+                ),
+            ),
+        )
+        for i, r in enumerate(records)
+    )
+    monkeypatch.setattr(online_mod, "collect_trajectories", lambda *a, **kw: tagged_records)
+    tagged_summary = run_online_grpo(
+        online_tasks,
+        tokenizer,
+        copy.deepcopy(hybrid_model).eval(),
+        OnlineGRPOConfig(
+            iterations=1,
+            tasks_per_iter=3,
+            num_rollouts=2,
+            sampling=SamplingConfig(temperature=0.7, top_p=0.95, top_k=16, seed=1),
+            budgets=Budgets(generated_tokens=4, turn_tokens=4, calls=1),
+            train=TrainConfig(
+                epochs=1,
+                batch_size=2,
+                grad_accum_steps=2,
+                lora=LoRAConfig(rank=4, alpha=8.0),
+            ),
+            grpo=GRPOConfig(clip_eps=0.2, kl_beta=0.0),
+        ),
+    )
+    assert tagged_summary.history[0].calls_by_language == {"c": 3, "dsl": 3}
 
 
 

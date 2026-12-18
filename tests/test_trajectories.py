@@ -451,3 +451,98 @@ def test_correctness_gated_efficiency_reward_preserves_ordering_and_prevents_abs
         RewardConfig(gate_efficiency_on_correct="yes")  # type: ignore[arg-type]
 
 
+def test_filter_sft_top_k_per_case_and_router_prompt_mode():
+    from neural_compiler.eval import summarize_trajectory_languages
+    from neural_compiler.eval.harness import ALL_PROMPT_MODES, _build_system_prompt
+
+    def _traj(
+        case_id: str,
+        rollout_index: int,
+        reward: float,
+        gen_tokens: int,
+        elapsed: float,
+        lang: str | None,
+        outcome: str = "correct",
+    ) -> TrajectoryRecord:
+        calls = (
+            ()
+            if lang is None
+            else (CallRecord("ok", 0.05, 4, 0.01, language=lang),)  # type: ignore[arg-type]
+        )
+        return TrajectoryRecord(
+            case_id=case_id,
+            family="prime_sum_sieve",
+            path="current_best",
+            rollout_index=rollout_index,
+            outcome=outcome,  # type: ignore[arg-type]
+            reward=reward,
+            token_ids=tuple(range(1, 3 + gen_tokens)),
+            loss_mask=(0, 0) + (1,) * gen_tokens,
+            token_logprobs=(None, None) + (-0.1,) * gen_tokens,
+            prompt_tokens=2,
+            generated_tokens=gen_tokens,
+            injected_tokens=0,
+            calls=calls,
+            answer="Final answer: 17",
+            diagnostic="",
+            elapsed_seconds=elapsed,
+        )
+
+    records = (
+        _traj("t1", 0, 0.72, 120, 4.0, "python"),
+        _traj("t1", 1, 0.91, 90, 0.5, "c"),
+        _traj("t1", 2, 0.0, 40, 0.3, "dsl", outcome="wrong_answer"),
+        # Tie on reward for t2: fewer generated_tokens wins (dsl over python).
+        _traj("t2", 0, 0.95, 80, 1.0, "python"),
+        _traj("t2", 1, 0.95, 35, 1.2, "dsl"),
+        _traj("t3", 0, 0.85, 50, 1.0, None),
+    )
+    assert summarize_trajectory_languages(records) == {
+        "python": 2,
+        "c": 1,
+        "dsl": 2,
+    }
+    top1 = filter_sft_trajectories(records, top_k_per_case=1)
+    assert [(r.case_id, r.rollout_index) for r in top1] == [
+        ("t1", 1),
+        ("t2", 1),
+        ("t3", 0),
+    ]
+    assert summarize_trajectory_languages(top1) == {"c": 1, "dsl": 1}
+
+    with pytest.raises(ValueError, match="top_k_per_case"):
+        filter_sft_trajectories(records, top_k_per_case=0)
+    with pytest.raises(ValueError, match="top_k_per_case"):
+        filter_sft_trajectories(records, top_k_per_case=True)  # type: ignore[arg-type]
+
+    assert ALL_PROMPT_MODES == ("neutral", "compiler", "router")
+    sample_task = Task("p0", "prime_sum_sieve", "Sum primes <= 10.", IntegerChecker(17))
+    router_prompt = _build_system_prompt(
+        sample_task,
+        "current_best",
+        prompt_mode="router",
+        allowed_languages=("python", "c", "dsl"),
+    )
+    compiler_prompt = _build_system_prompt(
+        sample_task,
+        "current_best",
+        prompt_mode="compiler",
+        allowed_languages=("python", "c", "dsl"),
+    )
+    assert "Tier guide:" in router_prompt
+    assert "dsl:" in router_prompt and "c:" in router_prompt and "python:" in router_prompt
+    assert len(router_prompt) < len(compiler_prompt) * 0.6
+    # Single-tier and no_tool router prompts delegate cleanly to compiler mode.
+    assert _build_system_prompt(
+        sample_task, "current_best", prompt_mode="router", allowed_languages=("dsl",)
+    ) == _build_system_prompt(
+        sample_task, "current_best", prompt_mode="compiler", allowed_languages=("dsl",)
+    )
+    assert _build_system_prompt(
+        sample_task, "no_tool", prompt_mode="router", allowed_languages=("python",)
+    ) == _build_system_prompt(
+        sample_task, "no_tool", prompt_mode="compiler", allowed_languages=("python",)
+    )
+
+
+

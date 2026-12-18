@@ -26,6 +26,8 @@ RUN_DIR="${REPO_ROOT}/.runs/qwen35_4b"
 DTYPE="bfloat16"
 DEVICE_MAP="cuda"
 PER_FAMILY=20
+DEV_FAMILIES="core"
+EVAL_FAMILIES="held_out"
 DEV_SEED=0
 EVAL_SEED=1
 TRAIN_SEED=42
@@ -46,6 +48,8 @@ TEMPERATURE="0.7"
 TOP_P="0.95"
 
 SFT_LANGUAGES="python"
+ROUTER_SFT=0
+SFT_TOP_K_PER_CASE=""
 SFT_EPOCHS=2
 SFT_BATCH_SIZE=4
 SFT_GRAD_ACCUM=4
@@ -105,8 +109,10 @@ Core options:
 
 Cohort & budget options:
   --per-family N                Tasks per synthetic family (default: 20 => 100 dev + 100 eval)
-  --dev-seed N                  Seed for core dev cohort (default: 0)
-  --eval-seed N                 Seed for held_out eval cohort (default: 1)
+  --dev-families LIST           Preset/family mix for Stage 1 dev cohort (default: core)
+  --eval-families LIST          Preset/family mix for Stage 1 eval cohort (default: held_out)
+  --dev-seed N                  Seed for dev cohort (default: 0)
+  --eval-seed N                 Seed for eval cohort (default: 1)
   --train-seed N                Seed for sampling/training (default: 42)
   --max-generated-tokens N      Per-case/turn token budget (default: 1024)
   --max-calls N                 Max serial tool calls per case (default: 5)
@@ -115,7 +121,7 @@ Cohort & budget options:
   --baseline-best-lang LANG     current_best language for baseline/eval (default: c)
   --compiler COMPILER           C compiler inside jail: gcc|tcc (default: tcc)
   --sandbox MODE                Sandbox backend: bwrap (default) | container (explicit opt-in)
-  --prompt-mode MODE            System prompt style: neutral|compiler (default: neutral)
+  --prompt-mode MODE            System prompt style: neutral|compiler|router (default: neutral)
   --num-workers N               Data-parallel GPU workers for Stages 2/3/6/7 (default: 1)
   --worker-stagger-seconds SEC  Delay between launching parallel GPU workers (default: 15)
   --constrain-tool-syntax       Enable ToolCallSyntaxConstraint during baseline/collect/grpo/eval
@@ -126,6 +132,8 @@ Training options:
   --temperature FLOAT           Sampling temperature (default: 0.7)
   --top-p FLOAT                 Nucleus top-p (default: 0.95)
   --sft-languages LIST          Comma-separated languages for Stage 3 SFT collect (default: python)
+  --router-sft                  Opt-in: Best-of-Tiers SFT collect under shared multi-tier prompt + --force-language + top-K merge
+  --sft-top-k-per-case N        Keep at most top-N highest-reward verified trajectories per task in Stage 3 (default: 1 with --router-sft)
   --sft-epochs N                SFT epochs (default: 2)
   --sft-batch-size N            SFT microbatch size (default: 4)
   --sft-grad-accum N            SFT gradient accumulation steps (default: 4)
@@ -166,6 +174,8 @@ while [[ $# -gt 0 ]]; do
         --dtype) require_value "$1" "$#"; DTYPE="$2"; shift 2 ;;
         --device-map) require_value "$1" "$#"; DEVICE_MAP="$2"; shift 2 ;;
         --per-family) require_value "$1" "$#"; PER_FAMILY="$2"; shift 2 ;;
+        --dev-families) require_value "$1" "$#"; DEV_FAMILIES="$2"; shift 2 ;;
+        --eval-families) require_value "$1" "$#"; EVAL_FAMILIES="$2"; shift 2 ;;
         --dev-seed) require_value "$1" "$#"; DEV_SEED="$2"; shift 2 ;;
         --eval-seed) require_value "$1" "$#"; EVAL_SEED="$2"; shift 2 ;;
         --train-seed) require_value "$1" "$#"; TRAIN_SEED="$2"; shift 2 ;;
@@ -183,6 +193,8 @@ while [[ $# -gt 0 ]]; do
         --temperature) require_value "$1" "$#"; TEMPERATURE="$2"; shift 2 ;;
         --top-p) require_value "$1" "$#"; TOP_P="$2"; shift 2 ;;
         --sft-languages) require_value "$1" "$#"; SFT_LANGUAGES="$2"; shift 2 ;;
+        --router-sft) ROUTER_SFT=1; shift ;;
+        --sft-top-k-per-case) require_value "$1" "$#"; SFT_TOP_K_PER_CASE="$2"; shift 2 ;;
         --sft-epochs) require_value "$1" "$#"; SFT_EPOCHS="$2"; shift 2 ;;
         --sft-batch-size) require_value "$1" "$#"; SFT_BATCH_SIZE="$2"; shift 2 ;;
         --sft-grad-accum) require_value "$1" "$#"; SFT_GRAD_ACCUM="$2"; shift 2 ;;
@@ -240,8 +252,23 @@ if [[ ! "$WORKER_STAGGER_SECONDS" =~ ^[0-9]+$ ]]; then
     exit 2
 fi
 
-if [[ "$PROMPT_MODE" != "neutral" && "$PROMPT_MODE" != "compiler" ]]; then
-    printf 'Error: unsupported --prompt-mode %s (valid: neutral, compiler)\n' "$PROMPT_MODE" >&2
+if [[ "$PROMPT_MODE" != "neutral" && "$PROMPT_MODE" != "compiler" && "$PROMPT_MODE" != "router" ]]; then
+    printf 'Error: unsupported --prompt-mode %s (valid: neutral, compiler, router)\n' "$PROMPT_MODE" >&2
+    exit 2
+fi
+
+if [[ -z "$DEV_FAMILIES" || "$DEV_FAMILIES" == ,* || "$DEV_FAMILIES" == *, || "$DEV_FAMILIES" == *,,* ]]; then
+    printf 'Error: invalid --dev-families %s\n' "$DEV_FAMILIES" >&2
+    exit 2
+fi
+
+if [[ -z "$EVAL_FAMILIES" || "$EVAL_FAMILIES" == ,* || "$EVAL_FAMILIES" == *, || "$EVAL_FAMILIES" == *,,* ]]; then
+    printf 'Error: invalid --eval-families %s\n' "$EVAL_FAMILIES" >&2
+    exit 2
+fi
+
+if [[ -n "$SFT_TOP_K_PER_CASE" && ! "$SFT_TOP_K_PER_CASE" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Error: unsupported --sft-top-k-per-case %s (must be a positive integer)\n' "$SFT_TOP_K_PER_CASE" >&2
     exit 2
 fi
 
@@ -259,6 +286,11 @@ for lang in "${SFT_LANG_LIST[@]}"; do
             ;;
     esac
 done
+
+if [[ "$ROUTER_SFT" -eq 1 && ${#SFT_LANG_LIST[@]} -lt 2 ]]; then
+    printf 'Error: --router-sft requires at least two languages in --sft-languages (got: %s)\n' "$SFT_LANGUAGES" >&2
+    exit 2
+fi
 
 if [[ -z "$GRPO_LANGUAGES" || "$GRPO_LANGUAGES" == ,* || "$GRPO_LANGUAGES" == *, || "$GRPO_LANGUAGES" == *,,* ]]; then
     printf 'Error: invalid --grpo-languages %s (must be comma-separated list from: python,c,asm,wat,hex,dsl)\n' "$GRPO_LANGUAGES" >&2
@@ -729,18 +761,18 @@ PY
 fi
 
 if stage_enabled cohorts; then
-    log_section "Stage 1: Export disjoint dev (core) and eval (held_out) cohorts"
+    log_section "Stage 1: Export disjoint dev (${DEV_FAMILIES}) and eval (${EVAL_FAMILIES}) cohorts"
     if [[ "$RESUME" -eq 1 && -s "$DEV_TASKS" && -s "$EVAL_TASKS" ]]; then
         printf 'Skipping cohorts (--resume): %s and %s already exist.\n' "$DEV_TASKS" "$EVAL_TASKS"
     else
         run_cli_logged "${LOG_DIR}/export_dev.json" \
             --export-tasks "$DEV_TASKS" \
-            --families core \
+            --families "$DEV_FAMILIES" \
             --per-family "$PER_FAMILY" \
             --seed "$DEV_SEED"
         run_cli_logged "${LOG_DIR}/export_eval.json" \
             --export-tasks "$EVAL_TASKS" \
-            --families held_out \
+            --families "$EVAL_FAMILIES" \
             --per-family "$PER_FAMILY" \
             --seed "$EVAL_SEED" \
             --check-overlap "$DEV_TASKS"
@@ -767,7 +799,11 @@ if stage_enabled baseline; then
 fi
 
 if stage_enabled collect; then
-    log_section "Stage 3: Collect verified SFT trajectories on dev cohort (${SFT_LANGUAGES})"
+    if [[ "$ROUTER_SFT" -eq 1 ]]; then
+        log_section "Stage 3: Collect Best-of-Tiers router SFT trajectories on dev cohort (${SFT_LANGUAGES})"
+    else
+        log_section "Stage 3: Collect verified SFT trajectories on dev cohort (${SFT_LANGUAGES})"
+    fi
     if [[ "$RESUME" -eq 1 && -s "$SFT_TRAJ" ]]; then
         printf 'Skipping collect (--resume): %s already exists.\n' "$SFT_TRAJ"
     elif [[ ${#SFT_LANG_LIST[@]} -eq 1 ]]; then
@@ -775,6 +811,10 @@ if stage_enabled collect; then
         SFT_COLLECT_LANG_FLAGS=()
         if [[ "$SFT_SINGLE_LANG" != "python" ]]; then
             SFT_COLLECT_LANG_FLAGS+=(--languages "$SFT_SINGLE_LANG" --path current_best)
+        fi
+        SFT_TOPK_FLAGS=()
+        if [[ -n "$SFT_TOP_K_PER_CASE" ]]; then
+            SFT_TOPK_FLAGS+=(--top-k-per-case "$SFT_TOP_K_PER_CASE")
         fi
         run_sharded_collect \
             "${LOG_DIR}/collect_sft.json" \
@@ -784,6 +824,7 @@ if stage_enabled collect; then
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
             "${SFT_COLLECT_LANG_FLAGS[@]+"${SFT_COLLECT_LANG_FLAGS[@]}"}" \
+            "${SFT_TOPK_FLAGS[@]+"${SFT_TOPK_FLAGS[@]}"}" \
             --compiler "$C_COMPILER" \
             --length-penalty "$LENGTH_PENALTY" \
             --exec-penalty "$EXEC_PENALTY" \
@@ -809,9 +850,14 @@ if stage_enabled collect; then
                 lang_rollouts=1
             fi
             lang_seed=$(( TRAIN_SEED + SFT_LANG_IDX * 10000 ))
-            lang_path_flags=()
-            if [[ "$sft_lang" != "python" ]]; then
-                lang_path_flags+=(--path current_best)
+            lang_collect_flags=()
+            if [[ "$ROUTER_SFT" -eq 1 ]]; then
+                lang_collect_flags+=(--languages "$SFT_LANGUAGES" --force-language "$sft_lang" --path current_best)
+            else
+                lang_collect_flags+=(--languages "$sft_lang")
+                if [[ "$sft_lang" != "python" ]]; then
+                    lang_collect_flags+=(--path current_best)
+                fi
             fi
             if [[ "$RESUME" -eq 1 && "$DRY_RUN" -eq 0 && -s "$lang_out" ]]; then
                 printf 'Skipping collect (%s, --resume): %s already exists.\n' "$sft_lang" "$lang_out"
@@ -826,8 +872,7 @@ if stage_enabled collect; then
                     "${COMMON_MODEL_FLAGS[@]}" \
                     "${COMMON_BUDGET_FLAGS[@]}" \
                     "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
-                    --languages "$sft_lang" \
-                    "${lang_path_flags[@]+"${lang_path_flags[@]}"}" \
+                    "${lang_collect_flags[@]}" \
                     --compiler "$C_COMPILER" \
                     --length-penalty "$LENGTH_PENALTY" \
                     --exec-penalty "$EXEC_PENALTY" \
@@ -841,9 +886,16 @@ if stage_enabled collect; then
             fi
             SFT_LANG_IDX=$(( SFT_LANG_IDX + 1 ))
         done
+        SFT_MERGE_TOPK_FLAGS=()
+        if [[ -n "$SFT_TOP_K_PER_CASE" ]]; then
+            SFT_MERGE_TOPK_FLAGS+=(--top-k-per-case "$SFT_TOP_K_PER_CASE")
+        elif [[ "$ROUTER_SFT" -eq 1 ]]; then
+            SFT_MERGE_TOPK_FLAGS+=(--top-k-per-case 1)
+        fi
         run_cli_logged "${LOG_DIR}/collect_sft.json" \
             --merge-trajectories "${SFT_LANG_OUTS[@]}" \
             --eval-tasks "$DEV_TASKS" \
+            "${SFT_MERGE_TOPK_FLAGS[@]+"${SFT_MERGE_TOPK_FLAGS[@]}"}" \
             --output "$SFT_TRAJ"
         if [[ "$DRY_RUN" -eq 0 ]]; then
             rm -f "${SFT_LANG_OUTS[@]}"
