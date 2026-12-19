@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import random
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import torch
@@ -116,6 +116,7 @@ class OnlineGRPOSummary:
     history: tuple[OnlineGRPOIterationMetrics, ...]
     output_path: str | None = None
     rollout_log_path: str | None = None
+    reward_config: dict[str, float | bool] = field(default_factory=dict)
 
 
 def _select_iteration_tasks(
@@ -350,6 +351,7 @@ def run_online_grpo(
         history=tuple(history),
         output_path=saved_adapter,
         rollout_log_path=saved_log,
+        reward_config=asdict(config.reward),
     )
 
 

@@ -1479,6 +1479,9 @@ def test_partial_trailing_accum_chunk_scales_by_full_accum_divisor(
         ),
     )
     assert tagged_summary.history[0].calls_by_language == {"c": 3, "dsl": 3}
+    assert tagged_summary.reward_config["gate_efficiency_on_correct"] is False
+    assert tagged_summary.reward_config["length_penalty_per_token"] == 0.0
+    assert tagged_summary.reward_config["execution_penalty_per_second"] == 0.0
 
 
 

@@ -12,23 +12,25 @@ This whitepaper presents a two-part synthesis grounded in empirical measurements
 
 ---
 
-**Implementation status (2026-12-18):** The repository now implements the end-to-end
+**Implementation status (2026-12-19):** The repository now implements the end-to-end
 supervised P0–P4 stack: native `Qwen3.5` `<tool_call>` / `<tool_response>` protocol, live
 KV + Gated DeltaNet continuation and CUDA/CPU hybrid prefix-cache checkpointing, jailed
 out-of-process execution (`bwrap` + `seccomp` + delegated `cgroup2`, plus explicit
 `--sandbox container` for unprivileged cloud containers), multi-tier executors (`python`,
 `c` via `tcc`/`gcc`, `asm`, `wat`, `hex`, and R1 typed `dsl`), two-stage CFG grammar
-masking for R1 DSL (`DslGrammarConstraint` / `--constrain-dsl-grammar`), multi-tier
-routing CLI + per-call language telemetry (`--current-best-langs`, `CallRecord.language`),
-masked LoRA SFT + zero-copy online GRPO with correctness-gated efficiency rewards, a
-disjoint `compute_bound` cohort, and schema-v1 offline reference-checked replay. Section
-2.5 records the frozen `2026-12-17` `n=100` held-out and `n=10` serving baseline
-(`6ebd52a`), and Section 2.6 records the `2026-12-18` architectural ablations
-(Experiment 1 CFG-constrained R1 DSL and Experiment 2 zero-shot multi-tier routing,
-`ca7d43d`). Relaxing `DslGrammarConstraint` close-tag lock-in, compact multi-tier routing
-RL, pre-warmed executor pooling, and production vLLM/SGLang serving integration remain
-active next milestones. Historical `E1`–`E3b` sections (§2.1–2.4) are preserved verbatim
-for continuity. See [the project direction & dated milestone log](./docs/review/PROJECT_DIRECTION.md#2026-12-18-experiment-1-cfg-constrained-r1-dsl-and-experiment-2-zero-shot-multi-tier-routing-results-ca7d43d).
+masking for R1 DSL (`DslGrammarConstraint` / `--constrain-dsl-grammar`, with balanced
+close-tag gating and `allow_def=True`), compact `router` prompting, Best-of-Tiers
+forced-language router SFT (`--router-sft`, `--force-language`, `--top-k-per-case`),
+multi-tier routing CLI + per-call/per-iteration language telemetry (`--current-best-langs`,
+`CallRecord.language`, `OnlineGRPOIterationMetrics.calls_by_language`), masked LoRA SFT +
+zero-copy online GRPO with correctness-gated efficiency rewards, mixed cohort presets
+including disjoint `compute_bound` families, and schema-v1 offline reference-checked
+replay. Sections 2.5–2.7 record the frozen `2026-12-17` `n=100` baseline (`6ebd52a`),
+the `2026-12-18` architectural ablations (`ca7d43d`), and the `2026-12-19` 5-way matched
+`n=120` evaluation with unseen compute-bound `totient_sum` (`3e716d2`). Active-penalty
+multi-tier routing RL (`v4b`), pre-warmed executor pooling, and production vLLM/SGLang
+serving integration remain active next milestones. Historical `E1`–`E3b` sections
+(§2.1–2.4) are preserved verbatim for continuity. See [the project direction & dated milestone log](./docs/review/PROJECT_DIRECTION.md#2026-12-19-five-way-n120-router-benchmark-with-unseen-totient_sum-3e716d2-and-reward-config-guardrail).
 
 ## 1. Taxonomy of "In-Weights Compilation" and Precedent Systems
 
@@ -155,6 +157,25 @@ The paired `n=10` serving benchmark replicated v3 under `ca7d43d`: all three mod
 **Key Ablation Takeaways:**
 1. **Strict CFG masking cuts compile retries by $3.7\times$ (`223 → 60` calls) and unlocks `divisor_sum` (`0/20 → 4/20`, p50 exec `0.57 ms → 156.4 ms`), but over-strict close-tag gating causes token-budget lock-in:** Overall `budget_exhausted` rose from `26` to `49` (`continued_fraction` emitted only 1 tool call across 20 tasks; `fibonacci_mod` fell `13/20 → 4/20`). Pending transcript inspection, two likely causes are blocking `</parameter>` until the entire draft compiles cleanly (preventing the model from closing a draft to receive compiler feedback) and defaulting to `allow_def=False` despite `ir/dsl.py` supporting scalar `def` helpers.
 2. **Zero-shot 3-tier routing on 4B collapses 100% to Python and suffers prompt-bloat interference:** Without routing RL, the model selected `python` on all `103/103` calls (`0` C, `0` DSL). Furthermore, concatenating all three tier specifications added `+336` prompt tokens/task (`40,001 → 73,601` across 100 tasks) and degraded `fibonacci_mod` from `19/20` (`17.40 s` total exec) to `5/20` (`142.97 s` total exec, p50 `4.18 s`, p95 `18.06 s`, `15` wrong answers) — indicating that multi-tier routing requires both a compact routing prompt and correctness-gated RL (`--gate-efficiency-on-correct`) on compute-bound workloads rather than zero-shot prompting.
+
+#### 2.7 Five-Way Matched Evaluation with Compute-Bound Generalization (`n=120`, `2026-12-19`)
+Following the `DslGrammarConstraint` v2 fix (`dd5d5e0`, defaulting `allow_def=True` and balanced non-blocking `</parameter>` closing) and compact `prompt_mode="router"` + Best-of-Tiers SFT (`3b34866`, `3e716d2`), we executed a full 5-way matched benchmark (`qwen35_4b_kaggle_2xt4_v4_router_full`, `Qwen/Qwen3.5-4B`, `float16`, `2× Tesla T4`, `--sandbox container`, `0` overlap between `140` dev tasks across `core,prime_sum_sieve,divisor_sum_prefix` and `120` unseen eval tasks across `held_out,totient_sum`, `0` protocol or sandbox errors). Training ran 2 epochs of masked LoRA SFT on `140` Best-of-Tiers dev trajectories (`18` steps, `34,752` active tokens, loss `0.0696 → 0.0373`, `calls_by_language: {"python": 94, "c": 5, "dsl": 43}`) followed by 8 iterations of online GRPO (`384` rollouts, `32` steps, `54,901` active tokens). Post-hoc inspection of `sft_trajectories.jsonl` and `grpo_rollouts.jsonl` revealed that `LENGTH_PENALTY=0.0` and `EXEC_PENALTY=0.0` remained active in the notebook run (`mean_reward = 0.9996` in SFT collect, `0.9990 → 1.0000` in GRPO), turning `v4` into an exact zero-penalty control for the compact `router` prompt, `DslGrammarConstraint` v2, and unseen compute-bound `totient_sum`:
+
+| Unseen Evaluation Path (`n=120`, `v4` GRPO LoRA) | Accuracy (95% CI) | `s / correct` | Gen Tokens | Tool Calls | Total Exec (s) | Unseen `totient_sum` (`n=20`) / Routed Tiers |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`no_tool`** | 11.7% [7.1%, 18.6%] | 515.03 | 116,457 | 0 | 0.0 | `0/20` (`101` `budget_exh` overall) |
+| **`python_tool`** | **96.7%** [91.7%, 98.7%] | 26.02 | 37,024 | 148 | 688.4 | `17/20` (**`85.04 s/corr`**, `642.3 s` exec, `20.00 s` p50 timeout) |
+| **`current_best: c` (`tcc`)** | **88.3%** [81.4%, 92.9%] | 40.81 | 67,157 | 166 | 129.4 | **`20/20` (`26.06 s/corr`**, `106.1 s` exec, `5.01 s` p50; **$3.26\times$ faster** than Python) |
+| **`current_best: dsl` (v2 CFG Mask)** | **41.7%** [33.2%, 50.6%] | 83.80 | 59,119 | 297 | 126.4 | `4/20` (`20/20` `gcd_lcm_pair`, `18/20` `polynomial_eval_mod`, `7/20` `fibonacci_mod`) |
+| **`router_eval` (`py,c,dsl`, `prompt_mode="router"`)** | **88.3%** [81.4%, 92.9%] | **19.78** | **24,753** | 146 | 506.8 | `15/20` (`56.60 s/corr`, `3` timeouts); **`python: 146, c: 0, dsl: 0`** |
+
+The paired `n=10` serving benchmark under `prompt_mode="router"` replicated exact cache equivalence: all three modes hit **10/10** accuracy (`2,320` gen tokens, `calls_by_language: {"python": 10}`), `prefix_cached_resubmission` (`154.90 s`, `116.7 ms` p50 response, `139.8 MiB` peak checkpoint, `10/10` hits) matched `live_pause_resume` (`154.73 s`, `102.9 ms` p50 response) with **10/10 exact logit tensors (`max_abs_diff = 0.0`)**, and `full_reprefill_resubmission` (`160.30 s`, `10,716` vs. `4,545` prefill tokens) took `664.9 ms` p50 (**$5.7\text{–}6.5\times$ slower**, `0/10` exact float16 logits, `max_abs_diff = 0.0713`).
+
+**Key `v4` Findings:**
+1. **Unseen compute-bound `totient_sum` proves the C/`tcc` tier advantage end-to-end:** On $N \in [1\text{M}, 3\text{M}]$ Euler-totient prefix sums, CPython hit the `20 s` sandbox timeout on half its calls (`17/20`, `85.04 s/corr`, `642.3 s` exec), whereas C/`tcc` achieved **20/20 (100%)** at **`26.06 s/corr`** (`-60.4 s` p50 per task, **$3.26\times$ faster** wall-clock per correct answer).
+2. **Compact `prompt_mode="router"` eliminated the Experiment 2 prompt-bloat regression:** Reducing multi-tier prompt length from `736` to `492` tokens/task (`59,061 / 120`) lifted `held_out` (`n=100`) router accuracy from `81%` to **`91%`**, restored `fibonacci_mod` from `5/20` (`86.19 s/corr`) to **`20/20` (`15.77 s/corr`)**, and achieved the lowest overall `s/corr` (`19.78 s` vs. `26.02 s` for `python_tool`) and `-33%` generated tokens (`24,753` vs. `37,024`).
+3. **`DslGrammarConstraint` v2 cured close-tag token lock-in:** On `continued_fraction`, tool calls recovered from `1` (`20` `budget_exhausted`) in v1 to `50` (`3` `budget_exhausted`, `17` `wrong_answer`), and `fibonacci_mod` / `polynomial_eval_mod` rose `4/20 → 7/20` and `17/20 → 18/20`.
+4. **Zero efficiency penalties prevent tier specialization:** With `LENGTH_PENALTY=0.0` and `EXEC_PENALTY=0.0`, all correct tiers tied at `reward=1.0`, starving C to `5/140` SFT trajectories and giving GRPO near-zero advantage (`mean_loss ~ 1e-5`), leaving `router_eval` collapsed on Python (`146/146`). Active correctness-gated penalties (`v4b`, guarded by explicit `reward_config` logging in CLI summaries and a startup warning in Kaggle Cell 1) are the immediate next run.
 
 ---
 

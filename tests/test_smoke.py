@@ -1030,6 +1030,8 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "LENGTH_PENALTY = 0.0",
         "EXEC_PENALTY = 0.0",
         "GATE_EFFICIENCY_ON_CORRECT = False",
+        "Run config: run=",
+        "WARNING: Multi-tier routing is enabled with LENGTH_PENALTY=0.0",
         "RUN_SFT_EVAL = False",
         "RUN_DSL_CONSTRAINED_EVAL = False",
         "RUN_ROUTER_EVAL = False",

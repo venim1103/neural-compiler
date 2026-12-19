@@ -1334,6 +1334,7 @@ def main(argv: list[str] | None = None) -> int:
                 sum(r.reward for r in records) / len(records) if records else 0.0
             ),
             "calls_by_language": summarize_trajectory_languages(saved),
+            "reward_config": asdict(reward_cfg),
         }
         print(json.dumps(summary, allow_nan=False))
         return 0
