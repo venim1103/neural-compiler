@@ -1029,21 +1029,47 @@ if stage_enabled sft_router_probe; then
             --seed "$TRAIN_SEED"
     fi
     if [[ "$DRY_RUN" -eq 0 && -s "${LOG_DIR}/sft_router_probe.json" ]]; then
-        "$PYTHON_BIN" - "${LOG_DIR}/sft_router_probe.json" "$REQUIRE_MULTITIER_SFT" <<'PY'
+        "$PYTHON_BIN" - "${LOG_DIR}/sft_router_probe.json" "$SFT_ROUTER_PROBE_TRAJ" "$REQUIRE_MULTITIER_SFT" <<'PY'
 import json
+import os
 import sys
 
-log_path, require_multi = sys.argv[1], int(sys.argv[2])
+log_path, traj_path, require_multi = sys.argv[1], sys.argv[2], int(sys.argv[3])
 with open(log_path, encoding="utf-8") as fh:
     summary = json.load(fh)
 calls_by_lang = summary.get("calls_by_language", {})
 active_tiers = [lang for lang, count in calls_by_lang.items() if count > 0]
+by_family = {}
+if os.path.isfile(traj_path):
+    with open(traj_path, encoding="utf-8") as tfh:
+        for raw_line in tfh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            fam = rec.get("family") or "unknown"
+            fam_counts = by_family.setdefault(fam, {})
+            for call in rec.get("calls", ()):
+                lang = call.get("language") or "unknown"
+                fam_counts[lang] = fam_counts.get(lang, 0) + 1
+if by_family:
+    sorted_by_family = {
+        fam: dict(sorted(by_family[fam].items())) for fam in sorted(by_family)
+    }
+    summary["calls_by_family_language"] = sorted_by_family
+    with open(log_path, "w", encoding="utf-8") as fh:
+        json.dump(summary, fh, indent=2)
+        fh.write("\n")
 print(
     f"Post-SFT router probe: saved={summary.get('saved')} "
     f"correct={summary.get('correct')} "
     f"mean_reward={summary.get('mean_reward', 0.0):.4f} "
     f"calls_by_language={calls_by_lang}"
 )
+if by_family:
+    print("Post-SFT router probe by family:")
+    for fam in sorted(by_family):
+        print(f"  {fam}: {dict(sorted(by_family[fam].items()))}")
 if require_multi and len(active_tiers) < 2:
     print(
         f"Error: --require-multitier-sft failed — post-SFT probe used fewer than 2 tiers ({calls_by_lang}). "

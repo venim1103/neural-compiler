@@ -912,6 +912,85 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert probe_tokens[probe_tokens.index("--path") + 1] == "current_best"
     assert "--lora" in probe_tokens
 
+    # 3d. Offline verification of sft_router_probe per-family logging & --require-multitier-sft gate.
+    probe_dir = tmp_path / "probe_gate_run"
+    (probe_dir / "logs").mkdir(parents=True, exist_ok=True)
+    probe_log = probe_dir / "logs" / "sft_router_probe.json"
+    probe_traj = probe_dir / "sft_router_probe.jsonl"
+    probe_traj.write_text(
+        json.dumps({"family": "binomial_coefficient", "calls": [{"language": "dsl"}]})
+        + "\n"
+        + json.dumps({"family": "divisor_sum_prefix", "calls": [{"language": "c"}]})
+        + "\n",
+        encoding="utf-8",
+    )
+    probe_log.write_text(
+        json.dumps(
+            {
+                "saved": 2,
+                "correct": 2,
+                "mean_reward": 0.95,
+                "calls_by_language": {"c": 1, "dsl": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+    probe_ok = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--run-dir",
+            str(probe_dir),
+            "--resume",
+            "--stages",
+            "sft_router_probe",
+            "--require-multitier-sft",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert probe_ok.returncode == 0, probe_ok.stderr
+    assert "Post-SFT router probe by family:" in probe_ok.stdout
+    assert "binomial_coefficient: {'dsl': 1}" in probe_ok.stdout
+    assert "divisor_sum_prefix: {'c': 1}" in probe_ok.stdout
+    updated_probe_log = json.loads(probe_log.read_text(encoding="utf-8"))
+    assert updated_probe_log["calls_by_family_language"] == {
+        "binomial_coefficient": {"dsl": 1},
+        "divisor_sum_prefix": {"c": 1},
+    }
+
+    probe_log.write_text(
+        json.dumps(
+            {
+                "saved": 2,
+                "correct": 2,
+                "mean_reward": 0.90,
+                "calls_by_language": {"python": 2},
+            }
+        ),
+        encoding="utf-8",
+    )
+    probe_fail = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--run-dir",
+            str(probe_dir),
+            "--resume",
+            "--stages",
+            "sft_router_probe",
+            "--require-multitier-sft",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert probe_fail.returncode == 1
+    assert "--require-multitier-sft failed" in probe_fail.stderr
+
     # 4. Real offline execution of the `cohorts` stage exports disjoint schema-v1 JSON.
     cohort_dir = tmp_path / "cohort_run"
     cohort_proc = subprocess.run(
@@ -1105,6 +1184,12 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "--gate-efficiency-on-correct",
         "replay_dsl_constrained.json",
         "replay_router_eval.json",
+        "sft_router_probe.json",
+        "initial_routing_nll",
+        "final_routing_nll",
+        "PIPELINE_ERROR = None",
+        "Skipping serving benchmark because Cell 5 failed",
+        "raise PIPELINE_ERROR",
         "--sft-languages",
         "--grpo-adv-std-floor",
         "results_no_weights.zip",
