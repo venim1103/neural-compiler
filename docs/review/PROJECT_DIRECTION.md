@@ -1239,6 +1239,64 @@ errors):
     C/`tcc` on compute-bound tasks, R1 DSL on short intrinsic tasks, and Python on
     arbitrary-precision/rational tasks.
 
+### 2026-12-19: `v4b` active-penalty routing RL ablation (`fd20b00`) and `v5` routing-token SFT plan
+
+Completed Kaggle `2× T4` active-penalty run `qwen35_4b_kaggle_2xt4_v4b_router_penalized`
+(all 32 unzipped artifacts auto-pushed to `origin/kaggle-results` @ `0cb49ce`, `git_sha: fd20b00`;
+`Qwen/Qwen3.5-4B`, `float16`, `--sandbox container`, `prompt_mode="router"`; `140` dev tasks
+across `core,prime_sum_sieve,divisor_sum_prefix` and `120` unseen eval tasks across
+`held_out,totient_sum`, `0` overlap, `0` protocol or sandbox errors):
+
+- **Verified active-penalty training summary:**
+  - Raw forced-language collect (`280` rollouts/tier): `python` `275/280` (`mean_reward = 0.8474`),
+    `c` `199/280` (`0.7851`), `dsl` `146/280` (`0.8807`).
+  - Best-of-Tiers `top-1` SFT merge (`collect_sft.json`): `140/140` correct, `mean_reward = 0.9062`,
+    `calls_by_language: {"python": 95, "c": 13, "dsl": 34}` (C won `12/20` on `divisor_sum_prefix`
+    and `1/20` on `linear_congruence`, `0/20` on `prime_sum_sieve` where Python's sieve ran in
+    `0.40–0.57 s`).
+  - Masked LoRA SFT (`train_sft.json`): `2` epochs, `18` steps, `35,810` active tokens, loss
+    `0.06531 → 0.03518`.
+  - Online GRPO (`train_online_grpo.json`): `8` iterations × `8` tasks × `6` rollouts = `384`
+    rollouts (`32` steps, `51,063` active tokens), verified `reward_config: {length_penalty_per_token:
+    0.0005, execution_penalty_per_second: 0.08, gate_efficiency_on_correct: true}`,
+    `initial_mean_reward = 0.8590`, `final_mean_reward = 0.8475`. Iterations 1–5 were `100%`
+    Python (`50, 49, 49, 49, 48`), with only `4` `dsl` calls in Iterations 6–8 (`1, 2, 1`) and `0`
+    `c` calls across all 8 iterations.
+- **Unseen eval (`n=120`, offline reference-verified via `replay_router_eval.json`):**
+  - `no_tool`: **12.5%** (`15/120`, `[7.7%, 19.6%]`), `489.40 s/corr`, `117,076` gen tokens, `101`
+    `budget_exhausted`.
+  - `python_tool` (`v4b` LoRA): **98.3%** (`118/120`, `[94.1%, 99.5%]`), `25.85 s/corr`
+    (`[21.83, 31.19]`), `37,257` gen tokens, `148` calls, `667.58 s` exec (`20/20` on `gcd_lcm_pair`,
+    `polynomial_eval_mod`, `divisor_sum`, `continued_fraction`; `19/20` `fibonacci_mod`; **`19/20`
+    `totient_sum`** at `76.83 s/corr`, `80.19 s` p50).
+  - `router_eval` (`python,c,dsl`): **83.3%** (`100/120`, `[75.7%, 88.9%]`), **`19.81 s/corr`**
+    (`[15.56, 25.55]`), **`23,130` gen tokens** (`-38%` vs. `python_tool`), `143` calls with
+    **`calls_by_language: {"python": 143}`** (`20/20` `gcd_lcm_pair` [`5.48 s/corr`] and
+    `fibonacci_mod` [`16.90 s/corr`]; `19/20` `polynomial_eval_mod`; `18/20` `divisor_sum`;
+    `16/20` `totient_sum` at `47.27 s/corr` and **`13.27 s` p50 — $6.0\times$ lower median latency**
+    than `python_tool`, `4` timeouts; **`7/20` `continued_fraction`** with `13` wrong answers caused
+    by length-penalty shortcuts abandoning `fractions.Fraction` for a buggy manual loop initializing
+    `num, den = 1, 1` on `11/20` cases).
+- **Serving benchmark (`n=10`, `prompt_mode="router"`, `v4b` GRPO LoRA, `cuda:0` Tesla T4):**
+  - All three modes hit **10/10** (`2,165` gen tokens, `python: 10`): `live_pause_resume`
+    (`149.79 s`, `100.8 ms` p50), `prefix_cached_resubmission` (`148.57 s`, `110.3 ms` p50,
+    `139.8 MiB` peak checkpoint, `10/10` hits, **10/10 exact logit tensors vs. live with
+    `max_abs_diff = 0.0`**), and `full_reprefill_resubmission` (`156.07 s`, `10,540` vs. `4,524`
+    prefill tokens, `792.8 ms` p50 — $7.2\text{–}7.9\times$ slower, `max_abs_diff = 0.0703`).
+- **Root-cause diagnosis & `v5` next steps:**
+  1. Base log-probs at `<parameter=language>\n` were `-0.003` to `-0.037` for `python` vs.
+     `-4.05` to `-4.98` for `c` and `-3.58` to `-6.91` for `dsl`; 18 uniform-weight SFT steps at
+     `lr=1e-5` gave the single routing token only `~0.4%` of loss, failing to flip the prior before
+     GRPO.
+  2. `LENGTH_PENALTY = 0.0005` induced the `continued_fraction` shortcut bug (`20/20 → 7/20`),
+     while `EXEC_PENALTY = 0.08` was too weak for C to beat Python on `prime_sum_sieve`.
+  3. **Concrete `v5` plan:** add opt-in routing-token loss weighting (`routing_token_weight` in
+     `train/objectives.py` + `train/loops.py` + `--routing-token-weight` CLI/pipeline/Kaggle flag)
+     targeting the `<parameter=language>\n<lang>` token span in SFT, add a lightweight post-SFT
+     dev tier-distribution probe (`sft_router_probe` stage) before GRPO, and run `v5` with
+     `LENGTH_PENALTY = 0.0` (or `0.0001`), `EXEC_PENALTY = 0.25`, `SFT_EPOCHS = 4`, `SFT_LR = 3e-5`,
+     and `ROUTING_TOKEN_WEIGHT = 15.0`.
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints
