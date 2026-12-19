@@ -1171,6 +1171,74 @@ zero protocol/timeout/sandbox errors; `no_tool` and `python_tool` reused from fr
      train a routing policy with `--gate-efficiency-on-correct` on `core` + `compute_bound`
      tasks.
 
+### 2026-12-19: Five-way `n=120` router benchmark with unseen `totient_sum` (`3e716d2`) and reward-config guardrail
+
+Implemented the `DslGrammarConstraint` v2 close-tag/`allow_def` fix (`dd5d5e0`), compact
+`prompt_mode="router"` + forced-language Best-of-Tiers SFT + mixed cohort presets + GRPO
+per-iteration `calls_by_language` telemetry (`3b34866`), `benchmark_serving.py --prompt-mode
+router` (`d85d8ff`), and Kaggle/Colab `HF_TOKEN` secret loading (`3e716d2`). Completed full
+5-way matched Kaggle `2× T4` run `qwen35_4b_kaggle_2xt4_v4_router_full` (all 44 unzipped
+artifacts auto-pushed to `origin/kaggle-results` @ `35a676b`; `Qwen/Qwen3.5-4B`, `float16`,
+`--sandbox container`; `140` dev tasks across `core,prime_sum_sieve,divisor_sum_prefix` and
+`120` unseen eval tasks across `held_out,totient_sum`, `0` overlap, `0` protocol/sandbox
+errors):
+
+- **Training summary (zero-penalty control verified in saved JSONL):**
+  - Best-of-Tiers SFT collect (`collect_sft.json`): `140/140` verified trajectories,
+    `mean_reward = 0.999643`, `calls_by_language: {"python": 94, "c": 5, "dsl": 43}`.
+  - Masked LoRA SFT (`train_sft.json`): 2 epochs, `18` steps, `34,752` active tokens, loss
+    `0.06956 → 0.03732`.
+  - Online GRPO (`train_online_grpo.json`): `8` iterations × `8` tasks × `6` rollouts = `384`
+    rollouts (`32` steps, `54,901` active tokens), `initial_mean_reward = 0.998958`,
+    `final_mean_reward = 1.0`, `mean_loss ~ 1e-5`, `dsl` calls drifted `4 → 1` and `c = 0`
+    across all 8 iterations.
+  - **Root cause verified directly in artifacts:** `sft_trajectories.jsonl` line 101
+    (`prime_sum_sieve-s5045-0`, `python`, `187` gen tokens, `0.596 s` exec) and
+    `grpo_rollouts.jsonl` line 1 (`divisor_sum_prefix-s6054-8`, `python`, `198` gen tokens,
+    `2.302 s` exec) both scored `reward = 1.0`, confirming `LENGTH_PENALTY = 0.0` and
+    `EXEC_PENALTY = 0.0` remained active in the notebook run (all correct tiers tied at `1.0`,
+    so `--top-k-per-case 1` fell back to raw `generated_tokens` and starved C to `5/140`).
+- **Held-out + unseen `totient_sum` 5-way matched results (`n=120`, offline reference-verified):**
+  - `no_tool`: **11.7%** (`[7.1%, 18.6%]`), `515.03 s/corr`, `116,457` gen tokens, `101`
+    `budget_exhausted` (`13/20` `continued_fraction`, `1/20` `gcd_lcm_pair`, `0/20` others).
+  - `python_tool`: **96.7%** (`[91.7%, 98.7%]`), `26.02 s/corr` (`[21.56, 31.33]`), `37,024`
+    gen tokens, `148` calls, `688.43 s` total exec (`20/20` `gcd_lcm_pair`, `polynomial_eval_mod`,
+    `divisor_sum`, `continued_fraction`; `19/20` `fibonacci_mod`; **`17/20` `totient_sum`** at
+    `85.04 s/corr`, `642.25 s` exec, `20.00 s` p50 timeout, `48` calls).
+  - `current_best: c` (`tcc`): **88.3%** (`[81.4%, 92.9%]`), `40.81 s/corr` (`[36.52, 45.37]`),
+    `67,157` gen tokens, `166` calls, `129.45 s` total exec (`20/20` `gcd_lcm_pair`,
+    `fibonacci_mod` [`23.15 s/corr`], and **`totient_sum` [`26.06 s/corr`, `5.01 s` p50 exec,
+    `-60.4 s` p50 paired delta vs. Python — $3.26\times$ faster]**; `18/20` `divisor_sum`;
+    `16/20` `polynomial_eval_mod`; `12/20` `continued_fraction`).
+  - `current_best: dsl` (v2 CFG): **41.7%** (`[33.2%, 50.6%]`), `83.80 s/corr`
+    (`[62.86, 117.20]`), `59,119` gen tokens, `297` calls (`20/20` `gcd_lcm_pair` at `5.46 s/corr`,
+    `18/20` `polynomial_eval_mod`, `7/20` `fibonacci_mod`, `4/20` `totient_sum`, `1/20`
+    `divisor_sum`, `0/20` `continued_fraction` with `50` calls / only `3` `budget_exhausted` vs.
+    `1` call / `20` `budget_exhausted` in v1 — confirming close-tag lock-in is resolved).
+  - `router_eval` (`python,c,dsl`, `prompt_mode="router"`): **88.3%** (`[81.4%, 92.9%]`,
+    **91%** on the original 100 `held_out` tasks vs. `81%` in Exp 2), **`19.78 s/corr`**
+    (`[15.56, 25.16]`), **`24,753` gen tokens** (`-33%` vs. `python_tool`), `59,061` prompt
+    tokens (`492` tok/task vs. `736` in Exp 2), `146` calls with **`calls_by_language: {"python":
+    146}`** (`20/20` `gcd_lcm_pair` & **`fibonacci_mod` [`15.77 s/corr`, up from `5/20` in Exp
+    2]**; `19/20` `divisor_sum` & `polynomial_eval_mod`; `15/20` `totient_sum` [`56.60 s/corr`,
+    `3` timeouts]; `13/20` `continued_fraction`).
+- **Serving benchmark (`n=10`, `prompt_mode="router"`, `v4` GRPO LoRA, `cuda:0` Tesla T4):**
+  - All three modes hit **10/10** accuracy (`2,320` gen tokens, `calls_by_language: {"python":
+    10}`): `live_pause_resume` (`154.73 s`, `102.9 ms` p50 response), `prefix_cached_resubmission`
+    (`154.90 s`, `116.7 ms` p50 response, `139.8 MiB` peak checkpoint, `10/10` hits, **10/10 exact
+    logit tensors vs. live with `max_abs_diff = 0.0`**), and `full_reprefill_resubmission`
+    (`160.30 s`, `10,716` vs. `4,545` prefill tokens, `664.9 ms` p50 response — $5.7\text{–}6.5\times$
+    slower, `0/10` exact float16 logits, `max_abs_diff = 0.0713`).
+- **Guardrail added & next run (`v4b`):**
+  - Added explicit `reward_config` logging to `--collect-trajectories` (`cli.py`) and
+    `OnlineGRPOSummary` (`train/online.py`), plus an override marker, startup config banner, and
+    loud zero-penalty warning in Kaggle Cell 1 (`notebooks/kaggle_qwen35_runner.ipynb`).
+  - Next GPU run (`v4b`, ~4–5 hr on `2× T4`): re-run `cohorts,collect,sft,grpo,router_eval,summary`
+    with verified active penalties (`LENGTH_PENALTY = 0.0005`, `EXEC_PENALTY = 0.08`,
+    `GATE_EFFICIENCY_ON_CORRECT = True`) so Best-of-Tiers SFT and online GRPO genuinely separate
+    C/`tcc` on compute-bound tasks, R1 DSL on short intrinsic tasks, and Python on
+    arbitrary-precision/rational tasks.
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints
