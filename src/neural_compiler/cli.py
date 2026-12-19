@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from contextlib import ExitStack
@@ -374,6 +375,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Keep at most the top-K highest-reward verified trajectories per case_id during --collect-trajectories (--sft-only) or --merge-trajectories",
     )
     parser.add_argument(
+        "--max-tasks-per-family",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help="Take at most COUNT tasks per family (preserving family order) during --collect-trajectories (useful for fast stratified routing probes)",
+    )
+    parser.add_argument(
         "--length-penalty",
         type=float,
         default=None,
@@ -524,6 +532,12 @@ def main(argv: list[str] | None = None) -> int:
         "--gradient-checkpointing",
         action="store_true",
         help="Enable gradient checkpointing during --train-sft, --train-grpo, or --train-online-grpo",
+    )
+    parser.add_argument(
+        "--routing-token-weight",
+        type=float,
+        default=None,
+        help="Loss weight multiplier (>= 1.0) on `<parameter=language>` tier-selection tokens during --train-sft (default: 1.0)",
     )
     parser.add_argument(
         "--clip-eps",
@@ -838,6 +852,19 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(
                 "--top-k-per-case requires --merge-trajectories or (--collect-trajectories with --sft-only)"
             )
+    if args.max_tasks_per_family is not None:
+        if args.collect_trajectories is None:
+            parser.error("--max-tasks-per-family requires --collect-trajectories")
+        if args.max_tasks_per_family <= 0:
+            parser.error("--max-tasks-per-family must be a positive integer")
+    if args.routing_token_weight is not None:
+        if args.train_sft is None:
+            parser.error("--routing-token-weight requires --train-sft")
+        if (
+            not math.isfinite(args.routing_token_weight)
+            or args.routing_token_weight < 1.0
+        ):
+            parser.error("--routing-token-weight must be a finite number >= 1.0")
     for flag, value in (
         ("--epochs", args.epochs),
         ("--batch-size", args.batch_size),
@@ -1273,6 +1300,15 @@ def main(argv: list[str] | None = None) -> int:
             )
         with args.collect_trajectories.open(encoding="utf-8") as source:
             all_tasks = load_tasks(source)
+        if args.max_tasks_per_family is not None:
+            family_counts: dict[str, int] = {}
+            capped_tasks = []
+            for task in all_tasks:
+                seen = family_counts.get(task.family, 0)
+                if seen < args.max_tasks_per_family:
+                    capped_tasks.append(task)
+                    family_counts[task.family] = seen + 1
+            all_tasks = tuple(capped_tasks)
         if args.num_shards is not None:
             if args.num_shards > len(all_tasks):
                 raise ValueError(
@@ -1375,6 +1411,9 @@ def main(argv: list[str] | None = None) -> int:
             seed=0 if args.seed is None else args.seed,
             lora=lora_cfg,
             gradient_checkpointing=args.gradient_checkpointing,
+            routing_token_weight=(
+                1.0 if args.routing_token_weight is None else args.routing_token_weight
+            ),
         )
         grpo_cfg = (
             GRPOConfig(
@@ -1390,7 +1429,7 @@ def main(argv: list[str] | None = None) -> int:
         source_path = args.train_sft if args.train_sft is not None else args.train_grpo
         with source_path.open(encoding="utf-8") as source:
             records = load_trajectories(source)
-        _, model = load_local_causal_lm(
+        tokenizer, model = load_local_causal_lm(
             args.model,
             device_map=args.device_map,
             dtype="auto" if args.dtype is None else args.dtype,
@@ -1401,6 +1440,7 @@ def main(argv: list[str] | None = None) -> int:
                 model,
                 records,
                 train_cfg,
+                tokenizer=tokenizer,
                 init_lora_path=args.lora,
                 output_path=args.output,
             )

@@ -863,6 +863,55 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert bad_router_sft.returncode == 2
     assert "--router-sft requires at least two languages" in bad_router_sft.stderr
 
+    # 3c. v5 routing-token SFT weighting + opt-in sft_router_probe dry-run checks.
+    v5_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--run-dir",
+            str(run_dir),
+            "--stages",
+            "sft,sft_router_probe,grpo",
+            "--prompt-mode",
+            "router",
+            "--routing-token-weight",
+            "20.0",
+            "--sft-probe-per-family",
+            "4",
+            "--require-multitier-sft",
+            "--grpo-languages",
+            "python,c,dsl",
+            "--exec-penalty",
+            "0.25",
+            "--length-penalty",
+            "0.0001",
+            "--gate-efficiency-on-correct",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert v5_dry.returncode == 0, v5_dry.stderr
+    sft_lines = [line for line in v5_dry.stdout.splitlines() if "--train-sft" in line]
+    assert len(sft_lines) == 1, v5_dry.stdout
+    sft_tokens = shlex.split(sft_lines[0])
+    assert sft_tokens[sft_tokens.index("--routing-token-weight") + 1] == "20.0"
+
+    probe_lines = [
+        line
+        for line in v5_dry.stdout.splitlines()
+        if "--collect-trajectories" in line and "sft_router_probe.jsonl" in line
+    ]
+    assert len(probe_lines) == 1, v5_dry.stdout
+    probe_tokens = shlex.split(probe_lines[0])
+    assert probe_tokens[probe_tokens.index("--max-tasks-per-family") + 1] == "4"
+    assert probe_tokens[probe_tokens.index("--num-rollouts") + 1] == "1"
+    assert probe_tokens[probe_tokens.index("--languages") + 1] == "python,c,dsl"
+    assert probe_tokens[probe_tokens.index("--path") + 1] == "current_best"
+    assert "--lora" in probe_tokens
+
     # 4. Real offline execution of the `cohorts` stage exports disjoint schema-v1 JSON.
     cohort_dir = tmp_path / "cohort_run"
     cohort_proc = subprocess.run(
@@ -926,6 +975,8 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
         ["--num-workers", "0"],
         ["--sft-languages", "rust"],
         ["--grpo-adv-std-floor", "-0.1"],
+        ["--routing-token-weight", "0.5"],
+        ["--sft-probe-per-family", "0"],
     ):
         bad_run = subprocess.run(
             [bash, str(script), "--dry-run", *bad_flag],
@@ -1022,6 +1073,15 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "--router-sft",
         "--sft-top-k-per-case",
         'SFT_LR = "1e-5"',
+        "ROUTING_TOKEN_WEIGHT = 1.0",
+        "RUN_SFT_ROUTER_PROBE = False",
+        "SFT_PROBE_PER_FAMILY = 4",
+        "REQUIRE_MULTITIER_SFT = False",
+        "sft_router_probe",
+        "--routing-token-weight",
+        "--sft-probe-per-family",
+        "--require-multitier-sft",
+        "route_w=",
         "GRPO_ITERATIONS = 4",
         'GRPO_LR = "5e-6"',
         'GRPO_LANGUAGES = "dsl"',

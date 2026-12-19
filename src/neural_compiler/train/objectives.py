@@ -10,16 +10,19 @@ and compute chunked float32 cross-entropy strictly on unmasked positions.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
-from transformers import PreTrainedModel
+from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
+from neural_compiler.bridge.native import ALL_LANGUAGES
 from neural_compiler.eval.trajectories import TrajectoryRecord
 
 _LOGIT_CHUNK_TOKENS = 128
+_ROUTING_LANG_RE = re.compile(r"<parameter=language>\s*([A-Za-z]+)\s*</parameter>")
 
 
 @dataclass(frozen=True)
@@ -29,6 +32,8 @@ class SFTLossOutput:
     loss: torch.Tensor
     active_tokens: int
     mean_nll: float
+    routing_tokens: int = 0
+    mean_routing_nll: float | None = None
 
 
 @dataclass(frozen=True)
@@ -170,36 +175,169 @@ def _active_target_logprobs(
     return torch.cat(chunks, dim=0)
 
 
+def _validate_routing_token_weight(weight: float) -> float:
+    if (
+        isinstance(weight, bool)
+        or not isinstance(weight, (int, float))
+        or not math.isfinite(weight)
+        or weight < 1.0
+    ):
+        raise ValueError("routing_token_weight must be a finite number >= 1.0")
+    return float(weight)
+
+
+def build_routing_token_weights(
+    record: TrajectoryRecord,
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    routing_token_weight: float = 1.0,
+) -> tuple[float, ...]:
+    """Return per-token SFT loss weights upweighting `<parameter=language>` tier tokens.
+
+    Weights align 1-to-1 with `record.token_ids` and `record.loss_mask`:
+    - `0.0` on masked tokens (`loss_mask == 0` or index 0),
+    - `routing_token_weight` on active assistant tokens overlapping the language name
+      inside `<parameter=language>\\s*<lang>\\s*</parameter>` (for valid tiers in
+      `ALL_LANGUAGES`),
+    - `1.0` on all other active assistant tokens.
+    """
+    if not isinstance(record, TrajectoryRecord):
+        raise TypeError("Expected TrajectoryRecord instance")
+    weight = _validate_routing_token_weight(routing_token_weight)
+    n_tokens = len(record.token_ids)
+    weights = [
+        1.0 if idx > 0 and record.loss_mask[idx] == 1 else 0.0
+        for idx in range(n_tokens)
+    ]
+    if weight == 1.0 or n_tokens < 2:
+        return tuple(weights)
+
+    idx = 1
+    while idx < n_tokens:
+        if record.loss_mask[idx] != 1:
+            idx += 1
+            continue
+        seg_start = idx
+        while idx < n_tokens and record.loss_mask[idx] == 1:
+            idx += 1
+        seg_end = idx
+
+        pieces: list[str] = []
+        spans: list[tuple[int, int, int]] = []
+        cursor = 0
+        for tok_idx in range(seg_start, seg_end):
+            piece = tokenizer.decode(
+                [record.token_ids[tok_idx]], skip_special_tokens=False
+            )
+            pieces.append(piece)
+            next_cursor = cursor + len(piece)
+            spans.append((cursor, next_cursor, tok_idx))
+            cursor = next_cursor
+        seg_text = "".join(pieces)
+        for match in _ROUTING_LANG_RE.finditer(seg_text):
+            if match.group(1) not in ALL_LANGUAGES:
+                continue
+            lang_start, lang_end = match.span(1)
+            for char_start, char_end, tok_idx in spans:
+                if char_start < lang_end and char_end > lang_start:
+                    weights[tok_idx] = weight
+    return tuple(weights)
+
+
+def _extract_active_weights(
+    record: TrajectoryRecord,
+    active_positions: Sequence[int],
+    rec_weights: Sequence[float] | None,
+) -> tuple[list[float] | None, float]:
+    if rec_weights is None:
+        return None, float(len(active_positions))
+    if len(rec_weights) != len(record.token_ids):
+        raise ValueError(
+            f"token_weights length ({len(rec_weights)}) must match "
+            f"record.token_ids length ({len(record.token_ids)}) for {record.case_id!r}"
+        )
+    active_weights: list[float] = []
+    weight_sum = 0.0
+    for idx in active_positions:
+        raw = rec_weights[idx + 1]
+        if (
+            isinstance(raw, bool)
+            or not isinstance(raw, (int, float))
+            or not math.isfinite(raw)
+            or raw < 0.0
+        ):
+            raise ValueError(
+                f"Token weight at position {idx + 1} for {record.case_id!r} "
+                "must be a finite nonnegative number"
+            )
+        w = float(raw)
+        active_weights.append(w)
+        weight_sum += w
+    return active_weights, weight_sum
+
+
 def masked_sft_loss(
     model: PreTrainedModel,
     records: Sequence[TrajectoryRecord],
+    *,
+    token_weights: Sequence[Sequence[float]] | None = None,
 ) -> SFTLossOutput:
     """Compute token-averaged causal NLL strictly over `loss_mask == 1` positions."""
     if not records:
         raise ValueError("masked_sft_loss requires at least one trajectory record")
+    if token_weights is not None and len(token_weights) != len(records):
+        raise ValueError(
+            f"token_weights length ({len(token_weights)}) must match records length ({len(records)})"
+        )
     total_nll: torch.Tensor | None = None
     total_active = 0
+    total_weight = 0.0
+    routing_tokens = 0
+    routing_nll_sum = 0.0
 
-    for record in records:
+    for rec_idx, record in enumerate(records):
         _validate_trainable_record(record)
         active_positions = [
             idx for idx, bit in enumerate(record.loss_mask[1:]) if bit == 1
         ]
         if not active_positions:
             continue
+        rec_weights = None if token_weights is None else token_weights[rec_idx]
+        active_weights, rec_weight_sum = _extract_active_weights(
+            record, active_positions, rec_weights
+        )
         token_lps = _active_target_logprobs(model, record.token_ids, active_positions)
-        nll_sum = -token_lps.sum()
+        if active_weights is None:
+            nll_sum = -token_lps.sum()
+        else:
+            w_tensor = torch.tensor(
+                active_weights, dtype=torch.float32, device=token_lps.device
+            )
+            nll_sum = (-token_lps * w_tensor).sum()
+            routing_mask = w_tensor > 1.0
+            if bool(routing_mask.any().item()):
+                routing_tokens += int(routing_mask.sum().item())
+                routing_nll_sum += float(
+                    (-token_lps.detach()[routing_mask]).sum().item()
+                )
         total_nll = nll_sum if total_nll is None else total_nll + nll_sum
         total_active += len(active_positions)
+        total_weight += rec_weight_sum
 
     if total_active == 0 or total_nll is None:
         raise ValueError("Batch contains zero unmasked tokens (`loss_mask == 1`)")
+    if total_weight <= 0.0:
+        raise ValueError("Batch contains zero total active token weight")
 
-    loss = total_nll / float(total_active)
+    loss = total_nll / total_weight
     return SFTLossOutput(
         loss=loss,
         active_tokens=total_active,
         mean_nll=float(loss.detach().item()),
+        routing_tokens=routing_tokens,
+        mean_routing_nll=(
+            None if routing_tokens == 0 else routing_nll_sum / float(routing_tokens)
+        ),
     )
 
 
@@ -208,39 +346,70 @@ def masked_sft_backward(
     records: Sequence[TrajectoryRecord],
     *,
     loss_scale: float = 1.0,
+    token_weights: Sequence[Sequence[float]] | None = None,
 ) -> SFTLossOutput:
     """Accumulate exact masked-SFT gradients one sequence at a time to bound VRAM."""
     if not records:
         raise ValueError("masked_sft_backward requires at least one trajectory record")
+    if token_weights is not None and len(token_weights) != len(records):
+        raise ValueError(
+            f"token_weights length ({len(token_weights)}) must match records length ({len(records)})"
+        )
     scale = _validate_loss_scale(loss_scale)
 
-    prepared: list[tuple[TrajectoryRecord, list[int]]] = []
+    prepared: list[tuple[TrajectoryRecord, list[int], list[float] | None]] = []
     total_active = 0
-    for record in records:
+    total_weight = 0.0
+    for rec_idx, record in enumerate(records):
         _validate_trainable_record(record)
         active_positions = [
             idx for idx, bit in enumerate(record.loss_mask[1:]) if bit == 1
         ]
         if active_positions:
-            prepared.append((record, active_positions))
+            rec_weights = None if token_weights is None else token_weights[rec_idx]
+            active_weights, rec_weight_sum = _extract_active_weights(
+                record, active_positions, rec_weights
+            )
+            prepared.append((record, active_positions, active_weights))
             total_active += len(active_positions)
+            total_weight += rec_weight_sum
 
     if total_active == 0:
         raise ValueError("Batch contains zero unmasked tokens (`loss_mask == 1`)")
+    if total_weight <= 0.0:
+        raise ValueError("Batch contains zero total active token weight")
 
-    denom = float(total_active) * scale
+    denom = total_weight * scale
     total_nll = 0.0
-    for record, active_positions in prepared:
+    routing_tokens = 0
+    routing_nll_sum = 0.0
+    for record, active_positions, active_weights in prepared:
         token_lps = _active_target_logprobs(model, record.token_ids, active_positions)
-        nll_sum = -token_lps.sum()
+        if active_weights is None:
+            nll_sum = -token_lps.sum()
+        else:
+            w_tensor = torch.tensor(
+                active_weights, dtype=torch.float32, device=token_lps.device
+            )
+            nll_sum = (-token_lps * w_tensor).sum()
+            routing_mask = w_tensor > 1.0
+            if bool(routing_mask.any().item()):
+                routing_tokens += int(routing_mask.sum().item())
+                routing_nll_sum += float(
+                    (-token_lps.detach()[routing_mask]).sum().item()
+                )
         (nll_sum / denom).backward()
         total_nll += float(nll_sum.detach().item())
 
-    mean_nll = total_nll / float(total_active)
+    mean_nll = total_nll / total_weight
     return SFTLossOutput(
         loss=torch.tensor(mean_nll, dtype=torch.float32),
         active_tokens=total_active,
         mean_nll=mean_nll,
+        routing_tokens=routing_tokens,
+        mean_routing_nll=(
+            None if routing_tokens == 0 else routing_nll_sum / float(routing_tokens)
+        ),
     )
 
 

@@ -25,6 +25,7 @@ from neural_compiler.train import (
     LoRALinear,
     OnlineGRPOConfig,
     TrainConfig,
+    build_routing_token_weights,
     compute_group_advantages,
     count_trainable_parameters,
     grpo_backward,
@@ -1482,6 +1483,286 @@ def test_partial_trailing_accum_chunk_scales_by_full_accum_divisor(
     assert tagged_summary.reward_config["gate_efficiency_on_correct"] is False
     assert tagged_summary.reward_config["length_penalty_per_token"] == 0.0
     assert tagged_summary.reward_config["execution_penalty_per_second"] == 0.0
+
+
+def test_routing_token_weight_sft_loss_backward_training_and_cli(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+
+    def _build_text_record(
+        case_id: str, segments: list[tuple[str, int]], language: str
+    ) -> TrajectoryRecord:
+        token_ids: list[int] = []
+        loss_mask: list[int] = []
+        for text, mask_bit in segments:
+            ids = tokenizer.encode(text, add_special_tokens=False)
+            token_ids.extend(ids)
+            loss_mask.extend([mask_bit] * len(ids))
+        rec = _make_record(
+            case_id=case_id,
+            rollout_index=0,
+            token_ids=tuple(token_ids),
+            loss_mask=tuple(loss_mask),
+            reward=1.0,
+        )
+        from dataclasses import replace
+
+        return replace(
+            rec, calls=(CallRecord("ok", 0.01, 2, 0.01, language=language),)  # type: ignore[arg-type]
+        )
+
+    # 1. Verify build_routing_token_weights targets strictly active valid-tier tokens
+    #    inside `<parameter=language>...</parameter>` and ignores prompt, tool_response,
+    #    and unknown language names.
+    rec_c = _build_text_record(
+        "rt-c",
+        [
+            ("System <parameter=language>\npython\n</parameter>\n", 0),
+            (
+                "<tool_call>\n<function=run>\n<parameter=language>\nc\n</parameter>\n"
+                "<parameter=code>\nint main(){return 0;}\n</parameter>\n</function>\n</tool_call>",
+                1,
+            ),
+            ("<tool_response>\n<parameter=language>\ndsl\n</parameter>\n42\n</tool_response>", 0),
+            ("<parameter=language>\nrust\n</parameter>\nFinal answer: 42", 1),
+        ],
+        language="c",
+    )
+    rec_dsl = _build_text_record(
+        "rt-dsl",
+        [
+            ("Solve task:\n", 0),
+            (
+                "<tool_call>\n<function=run>\n<parameter=language>\ndsl\n</parameter>\n"
+                "<parameter=code>\nprint(42)\n</parameter>\n</function>\n</tool_call>",
+                1,
+            ),
+            ("<tool_response>\n42\n</tool_response>", 0),
+            ("Final answer: 42", 1),
+        ],
+        language="dsl",
+    )
+
+    weights_c = build_routing_token_weights(rec_c, tokenizer, routing_token_weight=20.0)
+    weights_dsl = build_routing_token_weights(rec_dsl, tokenizer, routing_token_weight=20.0)
+    assert len(weights_c) == len(rec_c.token_ids)
+    assert all(w == 0.0 for w, m in zip(weights_c, rec_c.loss_mask) if m == 0)
+    upweighted_c = [
+        tokenizer.decode([tid], skip_special_tokens=False)
+        for tid, w in zip(rec_c.token_ids, weights_c)
+        if w == 20.0
+    ]
+    assert upweighted_c == ["c"]
+    assert all(w in (1.0, 20.0) for w, m in zip(weights_c, rec_c.loss_mask) if m == 1)
+
+    upweighted_dsl = [
+        tokenizer.decode([tid], skip_special_tokens=False)
+        for tid, w in zip(rec_dsl.token_ids, weights_dsl)
+        if w == 20.0
+    ]
+    assert "".join(upweighted_dsl) == "dsl"
+    assert len(upweighted_dsl) == 3
+
+    for bad_weight in (0.5, 0.0, -1.0, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="routing_token_weight"):
+            build_routing_token_weights(
+                rec_c, tokenizer, routing_token_weight=bad_weight  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="routing_token_weight"):
+            TrainConfig(routing_token_weight=bad_weight)  # type: ignore[arg-type]
+
+    # 2. Exact loss, routing NLL, and gradient parity between masked_sft_loss and
+    #    masked_sft_backward when token_weights are supplied.
+    model_a = copy.deepcopy(hybrid_model).train()
+    model_b = copy.deepcopy(hybrid_model).train()
+    inject_lora(model_a, LoRAConfig(rank=4, alpha=8.0))
+    init_state = lora_state_dict(model_a)
+    inject_lora(model_b, LoRAConfig(rank=4, alpha=8.0))
+    with torch.no_grad():
+        for name, mod in model_b.named_modules():
+            if isinstance(mod, LoRALinear):
+                mod.lora_a.copy_(init_state[f"{name}.lora_a"])
+                mod.lora_b.copy_(init_state[f"{name}.lora_b"])
+
+    out_batch = masked_sft_loss(
+        model_a, [rec_c, rec_dsl], token_weights=[weights_c, weights_dsl]
+    )
+    (out_batch.loss / 2.0).backward()
+    out_seq = masked_sft_backward(
+        model_b,
+        [rec_c, rec_dsl],
+        loss_scale=2.0,
+        token_weights=[weights_c, weights_dsl],
+    )
+    assert out_batch.routing_tokens == 4
+    assert out_seq.routing_tokens == 4
+    assert out_batch.mean_routing_nll is not None and out_seq.mean_routing_nll is not None
+    assert math.isclose(out_batch.mean_nll, out_seq.mean_nll, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(
+        out_batch.mean_routing_nll, out_seq.mean_routing_nll, rel_tol=1e-6, abs_tol=1e-6
+    )
+    for pa, pb in zip(lora_parameters(model_a), lora_parameters(model_b)):
+        assert pa.grad is not None and pb.grad is not None
+        assert torch.allclose(pa.grad, pb.grad, atol=1e-6, rtol=1e-5)
+
+    # 3. run_sft_training requires tokenizer when routing_token_weight > 1.0, and reduces
+    #    routing-token NLL while reporting routing diagnostics in TrainSummary.
+    with pytest.raises(ValueError, match="routing_token_weight > 1.0 requires a tokenizer"):
+        run_sft_training(
+            copy.deepcopy(hybrid_model).eval(),
+            [rec_c, rec_dsl],
+            TrainConfig(epochs=1, batch_size=2, routing_token_weight=10.0),
+        )
+
+    sft_summary = run_sft_training(
+        copy.deepcopy(hybrid_model).eval(),
+        [rec_c, rec_dsl],
+        TrainConfig(
+            epochs=4,
+            batch_size=2,
+            learning_rate=5e-2,
+            lora=LoRAConfig(rank=4, alpha=8.0),
+            routing_token_weight=20.0,
+        ),
+        tokenizer=tokenizer,
+    )
+    assert sft_summary.routing_token_weight == 20.0
+    assert sft_summary.total_routing_tokens == 16
+    assert sft_summary.initial_routing_nll is not None
+    assert sft_summary.final_routing_nll is not None
+    assert sft_summary.final_routing_nll < sft_summary.initial_routing_nll
+
+    # 4. CLI --train-sft --routing-token-weight and --collect-trajectories --max-tasks-per-family.
+    traj_file = tmp_path / "routing_sft.jsonl"
+    out_sft = tmp_path / "routing_sft.safetensors"
+    with traj_file.open("w", encoding="utf-8") as handle:
+        dump_trajectories((rec_c, rec_dsl), handle)
+
+    monkeypatch.setattr(
+        eval_pkg,
+        "load_local_causal_lm",
+        lambda ref, **kw: (tokenizer, copy.deepcopy(hybrid_model).eval()),
+    )
+    rc = main(
+        [
+            "--train-sft",
+            str(traj_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(out_sft),
+            "--epochs",
+            "2",
+            "--batch-size",
+            "2",
+            "--lr",
+            "0.02",
+            "--lora-rank",
+            "4",
+            "--lora-alpha",
+            "8",
+            "--routing-token-weight",
+            "15.0",
+        ]
+    )
+    assert rc == 0
+    sft_payload = json.loads(capsys.readouterr().out)
+    assert sft_payload["routing_token_weight"] == 15.0
+    assert sft_payload["total_routing_tokens"] == 8
+    assert sft_payload["initial_routing_nll"] is not None
+    assert sft_payload["final_routing_nll"] is not None
+    assert out_sft.is_file()
+
+    tasks_file = tmp_path / "probe_tasks.json"
+    probe_out = tmp_path / "probe.jsonl"
+    export_task_cohort(
+        tasks_file,
+        families=("gcd_lcm_pair", "modular_exponentiation"),
+        per_family=3,
+        seed=0,
+    )
+    seen_probe_families: list[str] = []
+
+    def _fake_collect(tasks, *args, **kwargs):
+        seen_probe_families.extend(t.family for t in tasks)
+        return (rec_c, rec_dsl)
+
+    monkeypatch.setattr(eval_pkg, "collect_trajectories", _fake_collect)
+    rc_probe = main(
+        [
+            "--collect-trajectories",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(probe_out),
+            "--languages",
+            "python,c,dsl",
+            "--path",
+            "current_best",
+            "--max-tasks-per-family",
+            "1",
+            "--num-rollouts",
+            "1",
+            "--length-penalty",
+            "0.0001",
+            "--exec-penalty",
+            "0.25",
+            "--gate-efficiency-on-correct",
+        ]
+    )
+    assert rc_probe == 0
+    assert seen_probe_families == ["gcd_lcm_pair", "modular_exponentiation"]
+    probe_payload = json.loads(capsys.readouterr().out)
+    assert probe_payload["tasks"] == 2
+    assert probe_payload["calls_by_language"] == {"c": 1, "dsl": 1}
+    assert probe_payload["reward_config"]["execution_penalty_per_second"] == 0.25
+    assert probe_payload["reward_config"]["length_penalty_per_token"] == 0.0001
+    assert probe_payload["reward_config"]["gate_efficiency_on_correct"] is True
+
+    # 5. CLI flag guards.
+    for argv, expected in (
+        (
+            ["--version", "--routing-token-weight", "5.0"],
+            "--routing-token-weight requires --train-sft",
+        ),
+        (
+            [
+                "--train-sft",
+                str(traj_file),
+                "--model",
+                "/m",
+                "--output",
+                str(out_sft),
+                "--routing-token-weight",
+                "0.5",
+            ],
+            "--routing-token-weight must be a finite number >= 1.0",
+        ),
+        (
+            ["--version", "--max-tasks-per-family", "2"],
+            "--max-tasks-per-family requires --collect-trajectories",
+        ),
+        (
+            [
+                "--collect-trajectories",
+                str(tasks_file),
+                "--model",
+                "/m",
+                "--output",
+                str(probe_out),
+                "--max-tasks-per-family",
+                "0",
+            ],
+            "--max-tasks-per-family must be a positive integer",
+        ),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+        assert exc.value.code == 2
+        assert expected in capsys.readouterr().err
+
 
 
 

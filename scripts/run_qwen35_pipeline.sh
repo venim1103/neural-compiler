@@ -54,6 +54,9 @@ SFT_EPOCHS=2
 SFT_BATCH_SIZE=4
 SFT_GRAD_ACCUM=4
 SFT_LR="5e-5"
+ROUTING_TOKEN_WEIGHT="1.0"
+SFT_PROBE_PER_FAMILY=4
+REQUIRE_MULTITIER_SFT=0
 
 GRPO_ITERATIONS=5
 GRPO_TASKS_PER_ITER=8
@@ -83,7 +86,7 @@ RESUME=0
 STAGES="all"
 
 ALL_STAGES=(preflight cohorts baseline collect sft grpo eval dsl_eval summary)
-VALID_STAGES=("${ALL_STAGES[@]}" sft_eval dsl_eval_constrained router_eval)
+VALID_STAGES=("${ALL_STAGES[@]}" sft_eval sft_router_probe dsl_eval_constrained router_eval)
 
 usage() {
     cat <<'EOF'
@@ -102,7 +105,7 @@ Core options:
   --setup-colab                 Opt-in: install bwrap/tcc/wabt/libseccomp2/wasmtime + editable pkg
   --stages LIST                 'all' or comma list of:
                                 preflight,cohorts,baseline,collect,sft,grpo,eval,dsl_eval,summary
-                                (plus optional opt-in stages: sft_eval,dsl_eval_constrained,router_eval)
+                                (plus optional opt-in stages: sft_eval,sft_router_probe,dsl_eval_constrained,router_eval)
   --resume                      Skip stages whose primary output file already exists
   --dry-run                     Print commands without executing them
   -h, --help                    Show this help message and exit
@@ -138,6 +141,9 @@ Training options:
   --sft-batch-size N            SFT microbatch size (default: 4)
   --sft-grad-accum N            SFT gradient accumulation steps (default: 4)
   --sft-lr FLOAT                SFT learning rate (default: 5e-5)
+  --routing-token-weight FLOAT  Loss weight multiplier (>= 1.0) on <parameter=language> tokens in Stage 4 SFT (default: 1.0)
+  --sft-probe-per-family N      Max dev tasks per family for opt-in sft_router_probe stage (default: 4)
+  --require-multitier-sft       Fail fast in sft_router_probe if fewer than 2 tiers are called
   --grpo-iterations N           Online GRPO outer iterations (default: 5)
   --grpo-tasks-per-iter N       Tasks sampled per GRPO iteration (default: 8)
   --grpo-batch-size N           GRPO microbatch size (default: 4)
@@ -199,6 +205,9 @@ while [[ $# -gt 0 ]]; do
         --sft-batch-size) require_value "$1" "$#"; SFT_BATCH_SIZE="$2"; shift 2 ;;
         --sft-grad-accum) require_value "$1" "$#"; SFT_GRAD_ACCUM="$2"; shift 2 ;;
         --sft-lr) require_value "$1" "$#"; SFT_LR="$2"; shift 2 ;;
+        --routing-token-weight) require_value "$1" "$#"; ROUTING_TOKEN_WEIGHT="$2"; shift 2 ;;
+        --sft-probe-per-family) require_value "$1" "$#"; SFT_PROBE_PER_FAMILY="$2"; shift 2 ;;
+        --require-multitier-sft) REQUIRE_MULTITIER_SFT=1; shift ;;
         --grpo-iterations) require_value "$1" "$#"; GRPO_ITERATIONS="$2"; shift 2 ;;
         --grpo-tasks-per-iter) require_value "$1" "$#"; GRPO_TASKS_PER_ITER="$2"; shift 2 ;;
         --grpo-batch-size) require_value "$1" "$#"; GRPO_BATCH_SIZE="$2"; shift 2 ;;
@@ -269,6 +278,16 @@ fi
 
 if [[ -n "$SFT_TOP_K_PER_CASE" && ! "$SFT_TOP_K_PER_CASE" =~ ^[1-9][0-9]*$ ]]; then
     printf 'Error: unsupported --sft-top-k-per-case %s (must be a positive integer)\n' "$SFT_TOP_K_PER_CASE" >&2
+    exit 2
+fi
+
+if [[ ! "$ROUTING_TOKEN_WEIGHT" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]] || ! "$PYTHON_BIN" -c 'import math, sys; v = float(sys.argv[1]); sys.exit(0 if math.isfinite(v) and v >= 1.0 else 1)' "$ROUTING_TOKEN_WEIGHT"; then
+    printf 'Error: unsupported --routing-token-weight %s (must be a finite number >= 1.0)\n' "$ROUTING_TOKEN_WEIGHT" >&2
+    exit 2
+fi
+
+if [[ ! "$SFT_PROBE_PER_FAMILY" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Error: unsupported --sft-probe-per-family %s (must be a positive integer)\n' "$SFT_PROBE_PER_FAMILY" >&2
     exit 2
 fi
 
@@ -635,6 +654,7 @@ SFT_LORA="${RUN_DIR}/sft_lora.safetensors"
 SFT_EVAL_CASES="${RUN_DIR}/sft_eval_cases.json"
 SFT_EVAL_CHECKPOINT="${RUN_DIR}/sft_eval_cases.checkpoint.json"
 SFT_EVAL_TRANSCRIPTS="${RUN_DIR}/sft_eval_transcripts.json"
+SFT_ROUTER_PROBE_TRAJ="${RUN_DIR}/sft_router_probe.jsonl"
 GRPO_ROLLOUTS="${RUN_DIR}/grpo_rollouts.jsonl"
 GRPO_LORA="${RUN_DIR}/grpo_lora.safetensors"
 GRPO_CASES="${RUN_DIR}/grpo_cases.json"
@@ -929,10 +949,15 @@ if stage_enabled sft; then
                 fi
             fi
         fi
+        SFT_ROUTING_WEIGHT_FLAGS=()
+        if [[ "$ROUTING_TOKEN_WEIGHT" != "1.0" && "$ROUTING_TOKEN_WEIGHT" != "1" ]]; then
+            SFT_ROUTING_WEIGHT_FLAGS+=(--routing-token-weight "$ROUTING_TOKEN_WEIGHT")
+        fi
         run_cli_logged "${LOG_DIR}/train_sft.json" \
             --train-sft "$SFT_TRAJ" \
             "${COMMON_MODEL_FLAGS[@]}" \
             "${GC_FLAGS[@]+"${GC_FLAGS[@]}"}" \
+            "${SFT_ROUTING_WEIGHT_FLAGS[@]+"${SFT_ROUTING_WEIGHT_FLAGS[@]}"}" \
             --epochs "$SFT_EPOCHS" \
             --batch-size "$SFT_BATCH_SIZE" \
             --grad-accum-steps "$EFFECTIVE_SFT_GRAD_ACCUM" \
@@ -965,6 +990,68 @@ if stage_enabled sft_eval; then
             --lora "$SFT_EVAL_LORA_PATH" \
             --current-best-lang "$BASELINE_BEST_LANG" \
             --compiler "$C_COMPILER"
+    fi
+fi
+
+if stage_enabled sft_router_probe; then
+    log_section "Stage 4c (opt-in): Post-SFT dev tier-distribution probe (${GRPO_LANGUAGES}, <=${SFT_PROBE_PER_FAMILY}/family)"
+    if [[ "$RESUME" -eq 1 && -s "$SFT_ROUTER_PROBE_TRAJ" && -s "${LOG_DIR}/sft_router_probe.json" ]]; then
+        printf 'Skipping sft_router_probe (--resume): %s already exists.\n' "$SFT_ROUTER_PROBE_TRAJ"
+    else
+        SFT_PROBE_LORA_FLAGS=()
+        if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$SFT_LORA" ]]; then
+            SFT_PROBE_LORA_FLAGS+=(--lora "$SFT_LORA")
+        elif [[ -n "$INIT_LORA" ]]; then
+            SFT_PROBE_LORA_FLAGS+=(--lora "$INIT_LORA")
+        fi
+        SFT_PROBE_PATH_FLAGS=()
+        if [[ "$GRPO_LANGUAGES" != "python" ]]; then
+            SFT_PROBE_PATH_FLAGS+=(--path current_best)
+        fi
+        run_sharded_collect \
+            "${LOG_DIR}/sft_router_probe.json" \
+            "$SFT_ROUTER_PROBE_TRAJ" \
+            --collect-trajectories "$DEV_TASKS" \
+            "${COMMON_MODEL_FLAGS[@]}" \
+            "${COMMON_BUDGET_FLAGS[@]}" \
+            "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+            "${SFT_PROBE_LORA_FLAGS[@]+"${SFT_PROBE_LORA_FLAGS[@]}"}" \
+            "${SFT_PROBE_PATH_FLAGS[@]+"${SFT_PROBE_PATH_FLAGS[@]}"}" \
+            --languages "$GRPO_LANGUAGES" \
+            --compiler "$C_COMPILER" \
+            --length-penalty "$LENGTH_PENALTY" \
+            --exec-penalty "$EXEC_PENALTY" \
+            "${REWARD_GATE_FLAGS[@]+"${REWARD_GATE_FLAGS[@]}"}" \
+            --max-tasks-per-family "$SFT_PROBE_PER_FAMILY" \
+            --num-rollouts 1 \
+            --temperature "$TEMPERATURE" \
+            --top-p "$TOP_P" \
+            --seed "$TRAIN_SEED"
+    fi
+    if [[ "$DRY_RUN" -eq 0 && -s "${LOG_DIR}/sft_router_probe.json" ]]; then
+        "$PYTHON_BIN" - "${LOG_DIR}/sft_router_probe.json" "$REQUIRE_MULTITIER_SFT" <<'PY'
+import json
+import sys
+
+log_path, require_multi = sys.argv[1], int(sys.argv[2])
+with open(log_path, encoding="utf-8") as fh:
+    summary = json.load(fh)
+calls_by_lang = summary.get("calls_by_language", {})
+active_tiers = [lang for lang, count in calls_by_lang.items() if count > 0]
+print(
+    f"Post-SFT router probe: saved={summary.get('saved')} "
+    f"correct={summary.get('correct')} "
+    f"mean_reward={summary.get('mean_reward', 0.0):.4f} "
+    f"calls_by_language={calls_by_lang}"
+)
+if require_multi and len(active_tiers) < 2:
+    print(
+        f"Error: --require-multitier-sft failed — post-SFT probe used fewer than 2 tiers ({calls_by_lang}). "
+        "Increase --routing-token-weight or --sft-epochs/--sft-lr before running GRPO.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
     fi
 fi
 

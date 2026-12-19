@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import torch
-from transformers import PreTrainedModel
+from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 from neural_compiler.eval.trajectories import TrajectoryRecord
 
@@ -25,7 +25,12 @@ from .lora import (
     lora_state_dict,
     save_lora_weights,
 )
-from .objectives import GRPOConfig, grpo_backward, masked_sft_backward
+from .objectives import (
+    GRPOConfig,
+    build_routing_token_weights,
+    grpo_backward,
+    masked_sft_backward,
+)
 
 TrainMode = Literal["sft", "grpo"]
 
@@ -43,6 +48,7 @@ class TrainConfig:
     seed: int = 0
     lora: LoRAConfig | None = LoRAConfig()
     gradient_checkpointing: bool = False
+    routing_token_weight: float = 1.0
 
     def __post_init__(self) -> None:
         for name in ("epochs", "batch_size", "grad_accum_steps"):
@@ -76,6 +82,13 @@ class TrainConfig:
             raise TypeError("lora must be a LoRAConfig instance or None")
         if type(self.gradient_checkpointing) is not bool:
             raise ValueError("gradient_checkpointing must be a boolean")
+        if (
+            isinstance(self.routing_token_weight, bool)
+            or not isinstance(self.routing_token_weight, (int, float))
+            or not math.isfinite(self.routing_token_weight)
+            or self.routing_token_weight < 1.0
+        ):
+            raise ValueError("routing_token_weight must be a finite number >= 1.0")
 
 
 @dataclass(frozen=True)
@@ -91,6 +104,8 @@ class TrainStepMetrics:
     mean_ratio: float | None = None
     clip_fraction: float | None = None
     mean_kl: float | None = None
+    routing_tokens: int = 0
+    mean_routing_nll: float | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +124,10 @@ class TrainSummary:
     lora_modules: tuple[str, ...]
     history: tuple[TrainStepMetrics, ...]
     output_path: str | None = None
+    routing_token_weight: float = 1.0
+    total_routing_tokens: int = 0
+    initial_routing_nll: float | None = None
+    final_routing_nll: float | None = None
 
 
 def _preflight_output(output_path: Path | str | None) -> Path | None:
@@ -277,6 +296,7 @@ def run_sft_training(
     records: Sequence[TrajectoryRecord],
     config: TrainConfig = TrainConfig(),
     *,
+    tokenizer: PreTrainedTokenizerBase | None = None,
     init_lora_path: Path | str | None = None,
     output_path: Path | str | None = None,
 ) -> TrainSummary:
@@ -285,8 +305,19 @@ def run_sft_training(
         raise ValueError("run_sft_training requires at least one trajectory record")
     if not isinstance(config, TrainConfig):
         raise TypeError("config must be a TrainConfig instance")
+    if config.routing_token_weight > 1.0 and tokenizer is None:
+        raise ValueError("routing_token_weight > 1.0 requires a tokenizer")
     destination = _preflight_output(output_path)
     trainable_records = _filter_trainable_records(records)
+    precomputed_weights: list[tuple[float, ...]] | None = None
+    if config.routing_token_weight > 1.0:
+        assert tokenizer is not None
+        precomputed_weights = [
+            build_routing_token_weights(
+                rec, tokenizer, routing_token_weight=config.routing_token_weight
+            )
+            for rec in trainable_records
+        ]
 
     params, active_lora_cfg, lora_names = _prepare_trainable_model(
         model,
@@ -302,6 +333,7 @@ def run_sft_training(
     history: list[TrainStepMetrics] = []
     step_index = 0
     total_active_tokens = 0
+    total_routing_tokens = 0
 
     try:
         with _gradient_checkpointing_context(model, config.gradient_checkpointing):
@@ -309,11 +341,11 @@ def run_sft_training(
             optimizer.zero_grad(set_to_none=True)
             for epoch in range(config.epochs):
                 rng = random.Random(config.seed + epoch)
-                order = list(trainable_records)
-                rng.shuffle(order)
+                order_indices = list(range(len(trainable_records)))
+                rng.shuffle(order_indices)
                 microbatches = [
-                    order[idx : idx + config.batch_size]
-                    for idx in range(0, len(order), config.batch_size)
+                    order_indices[idx : idx + config.batch_size]
+                    for idx in range(0, len(order_indices), config.batch_size)
                 ]
                 grad_scale = float(min(config.grad_accum_steps, len(microbatches)))
                 for start in range(0, len(microbatches), config.grad_accum_steps):
@@ -321,17 +353,39 @@ def run_sft_training(
                     divisor = float(len(chunk))
                     chunk_loss = 0.0
                     chunk_tokens = 0
-                    for microbatch in chunk:
-                        out = masked_sft_backward(
-                            model, microbatch, loss_scale=grad_scale
+                    chunk_routing_tokens = 0
+                    chunk_routing_nll_sum = 0.0
+                    for mb_indices in chunk:
+                        microbatch = [trainable_records[i] for i in mb_indices]
+                        mb_weights = (
+                            None
+                            if precomputed_weights is None
+                            else [precomputed_weights[i] for i in mb_indices]
                         )
+                        if mb_weights is None:
+                            out = masked_sft_backward(
+                                model, microbatch, loss_scale=grad_scale
+                            )
+                        else:
+                            out = masked_sft_backward(
+                                model,
+                                microbatch,
+                                loss_scale=grad_scale,
+                                token_weights=mb_weights,
+                            )
                         chunk_loss += out.mean_nll / divisor
                         chunk_tokens += out.active_tokens
+                        if out.routing_tokens > 0 and out.mean_routing_nll is not None:
+                            chunk_routing_tokens += out.routing_tokens
+                            chunk_routing_nll_sum += (
+                                out.mean_routing_nll * out.routing_tokens
+                            )
                     grad_norm = _step_optimizer(
                         optimizer, params, config.max_grad_norm
                     )
                     step_index += 1
                     total_active_tokens += chunk_tokens
+                    total_routing_tokens += chunk_routing_tokens
                     history.append(
                         TrainStepMetrics(
                             step=step_index,
@@ -339,6 +393,12 @@ def run_sft_training(
                             loss=chunk_loss,
                             active_tokens=chunk_tokens,
                             grad_norm=grad_norm,
+                            routing_tokens=chunk_routing_tokens,
+                            mean_routing_nll=(
+                                None
+                                if chunk_routing_tokens == 0
+                                else chunk_routing_nll_sum / float(chunk_routing_tokens)
+                            ),
                         )
                     )
     finally:
@@ -349,6 +409,11 @@ def run_sft_training(
         save_lora_weights(model, destination, active_lora_cfg)
         saved_path = str(destination)
 
+    routing_nlls = [
+        item.mean_routing_nll
+        for item in history
+        if item.mean_routing_nll is not None
+    ]
     return TrainSummary(
         mode="sft",
         steps=step_index,
@@ -362,6 +427,10 @@ def run_sft_training(
         lora_modules=lora_names,
         history=tuple(history),
         output_path=saved_path,
+        routing_token_weight=float(config.routing_token_weight),
+        total_routing_tokens=total_routing_tokens,
+        initial_routing_nll=routing_nlls[0] if routing_nlls else None,
+        final_routing_nll=routing_nlls[-1] if routing_nlls else None,
     )
 
 
