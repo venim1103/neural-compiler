@@ -1,0 +1,866 @@
+{
+  "schema_version": 1,
+  "tokenizer_mode": "lexical_fallback",
+  "tokens_only": false,
+  "seed": 0,
+  "per_family": 1,
+  "reps": 5,
+  "warmup": 1,
+  "families": [
+    "modular_exponentiation",
+    "binomial_coefficient",
+    "linear_congruence",
+    "gcd_lcm_pair",
+    "fibonacci_mod",
+    "polynomial_eval_mod",
+    "divisor_sum"
+  ],
+  "tiers": [
+    "python",
+    "c_tcc",
+    "c_gcc",
+    "wat",
+    "dsl"
+  ],
+  "summary_by_tier": {
+    "python": {
+      "cases": 7,
+      "total_tokens": 238,
+      "mean_tokens": 34.0,
+      "total_utf8_bytes": 652,
+      "token_ratio_vs_python": 1.0,
+      "verified_cases": 7,
+      "median_of_medians_ms": 140.448,
+      "mean_of_medians_ms": 140.1
+    },
+    "c_tcc": {
+      "cases": 7,
+      "total_tokens": 854,
+      "mean_tokens": 122.0,
+      "total_utf8_bytes": 2291,
+      "token_ratio_vs_python": 3.588,
+      "verified_cases": 7,
+      "median_of_medians_ms": 10.64,
+      "mean_of_medians_ms": 10.617
+    },
+    "c_gcc": {
+      "cases": 7,
+      "total_tokens": 854,
+      "mean_tokens": 122.0,
+      "total_utf8_bytes": 2291,
+      "token_ratio_vs_python": 3.588,
+      "verified_cases": 7,
+      "median_of_medians_ms": 68.811,
+      "mean_of_medians_ms": 69.399
+    },
+    "wat": {
+      "cases": 7,
+      "total_tokens": 7034,
+      "mean_tokens": 1004.8571428571429,
+      "total_utf8_bytes": 19551,
+      "token_ratio_vs_python": 29.555,
+      "verified_cases": 7,
+      "median_of_medians_ms": 190.014,
+      "mean_of_medians_ms": 190.588
+    },
+    "dsl": {
+      "cases": 7,
+      "total_tokens": 134,
+      "mean_tokens": 19.142857142857142,
+      "total_utf8_bytes": 427,
+      "token_ratio_vs_python": 0.563,
+      "verified_cases": 7,
+      "median_of_medians_ms": 190.856,
+      "mean_of_medians_ms": 190.703,
+      "median_dsl_compile_ms": 0.122
+    }
+  },
+  "summary_by_family": {
+    "modular_exponentiation": {
+      "python": {
+        "mean_tokens": 11.0,
+        "median_ms": 139.767,
+        "verified": true
+      },
+      "c_tcc": {
+        "mean_tokens": 93.0,
+        "median_ms": 10.866,
+        "verified": true
+      },
+      "c_gcc": {
+        "mean_tokens": 93.0,
+        "median_ms": 67.261,
+        "verified": true
+      },
+      "wat": {
+        "mean_tokens": 957.0,
+        "median_ms": 189.065,
+        "verified": true
+      },
+      "dsl": {
+        "mean_tokens": 8.0,
+        "median_ms": 190.748,
+        "verified": true
+      }
+    },
+    "binomial_coefficient": {
+      "python": {
+        "mean_tokens": 13.0,
+        "median_ms": 140.762,
+        "verified": true
+      },
+      "c_tcc": {
+        "mean_tokens": 160.0,
+        "median_ms": 10.455,
+        "verified": true
+      },
+      "c_gcc": {
+        "mean_tokens": 160.0,
+        "median_ms": 68.811,
+        "verified": true
+      },
+      "wat": {
+        "mean_tokens": 976.0,
+        "median_ms": 186.752,
+        "verified": true
+      },
+      "dsl": {
+        "mean_tokens": 6.0,
+        "median_ms": 188.034,
+        "verified": true
+      }
+    },
+    "linear_congruence": {
+      "python": {
+        "mean_tokens": 18.0,
+        "median_ms": 136.128,
+        "verified": true
+      },
+      "c_tcc": {
+        "mean_tokens": 122.0,
+        "median_ms": 10.314,
+        "verified": true
+      },
+      "c_gcc": {
+        "mean_tokens": 122.0,
+        "median_ms": 66.85,
+        "verified": true
+      },
+      "wat": {
+        "mean_tokens": 879.0,
+        "median_ms": 188.031,
+        "verified": true
+      },
+      "dsl": {
+        "mean_tokens": 12.0,
+        "median_ms": 188.358,
+        "verified": true
+      }
+    },
+    "gcd_lcm_pair": {
+      "python": {
+        "mean_tokens": 13.0,
+        "median_ms": 140.473,
+        "verified": true
+      },
+      "c_tcc": {
+        "mean_tokens": 79.0,
+        "median_ms": 10.64,
+        "verified": true
+      },
+      "c_gcc": {
+        "mean_tokens": 79.0,
+        "median_ms": 68.834,
+        "verified": true
+      },
+      "wat": {
+        "mean_tokens": 683.0,
+        "median_ms": 190.014,
+        "verified": true
+      },
+      "dsl": {
+        "mean_tokens": 6.0,
+        "median_ms": 191.319,
+        "verified": true
+      }
+    },
+    "fibonacci_mod": {
+      "python": {
+        "mean_tokens": 97.0,
+        "median_ms": 142.71,
+        "verified": true
+      },
+      "c_tcc": {
+        "mean_tokens": 188.0,
+        "median_ms": 10.822,
+        "verified": true
+      },
+      "c_gcc": {
+        "mean_tokens": 188.0,
+        "median_ms": 75.93,
+        "verified": true
+      },
+      "wat": {
+        "mean_tokens": 1272.0,
+        "median_ms": 194.603,
+        "verified": true
+      },
+      "dsl": {
+        "mean_tokens": 6.0,
+        "median_ms": 192.927,
+        "verified": true
+      }
+    },
+    "polynomial_eval_mod": {
+      "python": {
+        "mean_tokens": 33.0,
+        "median_ms": 140.41,
+        "verified": true
+      },
+      "c_tcc": {
+        "mean_tokens": 120.0,
+        "median_ms": 10.683,
+        "verified": true
+      },
+      "c_gcc": {
+        "mean_tokens": 120.0,
+        "median_ms": 69.639,
+        "verified": true
+      },
+      "wat": {
+        "mean_tokens": 764.0,
+        "median_ms": 194.415,
+        "verified": true
+      },
+      "dsl": {
+        "mean_tokens": 50.0,
+        "median_ms": 192.681,
+        "verified": true
+      }
+    },
+    "divisor_sum": {
+      "python": {
+        "mean_tokens": 53.0,
+        "median_ms": 140.448,
+        "verified": true
+      },
+      "c_tcc": {
+        "mean_tokens": 92.0,
+        "median_ms": 10.537,
+        "verified": true
+      },
+      "c_gcc": {
+        "mean_tokens": 92.0,
+        "median_ms": 68.47,
+        "verified": true
+      },
+      "wat": {
+        "mean_tokens": 1503.0,
+        "median_ms": 191.235,
+        "verified": true
+      },
+      "dsl": {
+        "mean_tokens": 46.0,
+        "median_ms": 190.856,
+        "verified": true
+      }
+    }
+  },
+  "measurements": [
+    {
+      "case_id": "modular_exponentiation-s0-0",
+      "family": "modular_exponentiation",
+      "tier": "python",
+      "tokens": 11,
+      "utf8_bytes": 39,
+      "lines": 1,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 139.7669769999652,
+      "min_ms": 138.02292400004035,
+      "p95_ms": 141.31019899997455,
+      "max_ms": 141.31019899997455,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "modular_exponentiation-s0-0",
+      "family": "modular_exponentiation",
+      "tier": "c_tcc",
+      "tokens": 93,
+      "utf8_bytes": 265,
+      "lines": 11,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 10.866392000025371,
+      "min_ms": 10.587933000010707,
+      "p95_ms": 11.837488000026042,
+      "max_ms": 11.837488000026042,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "modular_exponentiation-s0-0",
+      "family": "modular_exponentiation",
+      "tier": "c_gcc",
+      "tokens": 93,
+      "utf8_bytes": 265,
+      "lines": 11,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 67.26145800001859,
+      "min_ms": 65.79592099996034,
+      "p95_ms": 74.9719300000038,
+      "max_ms": 74.9719300000038,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "modular_exponentiation-s0-0",
+      "family": "modular_exponentiation",
+      "tier": "wat",
+      "tokens": 957,
+      "utf8_bytes": 2597,
+      "lines": 52,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 189.06480199996167,
+      "min_ms": 183.4284810000213,
+      "p95_ms": 193.40615700002672,
+      "max_ms": 193.40615700002672,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "modular_exponentiation-s0-0",
+      "family": "modular_exponentiation",
+      "tier": "dsl",
+      "tokens": 8,
+      "utf8_bytes": 35,
+      "lines": 1,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 190.74795099999164,
+      "min_ms": 188.01954700001033,
+      "p95_ms": 191.90763299997116,
+      "max_ms": 191.90763299997116,
+      "dsl_compile_ms": 0.2047440000296774
+    },
+    {
+      "case_id": "binomial_coefficient-s1009-0",
+      "family": "binomial_coefficient",
+      "tier": "python",
+      "tokens": 13,
+      "utf8_bytes": 36,
+      "lines": 2,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 140.76162399999248,
+      "min_ms": 139.20136799998772,
+      "p95_ms": 169.32543799998712,
+      "max_ms": 169.32543799998712,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "binomial_coefficient-s1009-0",
+      "family": "binomial_coefficient",
+      "tier": "c_tcc",
+      "tokens": 160,
+      "utf8_bytes": 414,
+      "lines": 15,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 10.455224000054386,
+      "min_ms": 10.42643099998486,
+      "p95_ms": 10.490706000041428,
+      "max_ms": 10.490706000041428,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "binomial_coefficient-s1009-0",
+      "family": "binomial_coefficient",
+      "tier": "c_gcc",
+      "tokens": 160,
+      "utf8_bytes": 414,
+      "lines": 15,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 68.81085300000223,
+      "min_ms": 66.82021399996074,
+      "p95_ms": 71.59095499997647,
+      "max_ms": 71.59095499997647,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "binomial_coefficient-s1009-0",
+      "family": "binomial_coefficient",
+      "tier": "wat",
+      "tokens": 976,
+      "utf8_bytes": 2686,
+      "lines": 61,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 186.75203000003648,
+      "min_ms": 184.4919619999814,
+      "p95_ms": 191.350051000029,
+      "max_ms": 191.350051000029,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "binomial_coefficient-s1009-0",
+      "family": "binomial_coefficient",
+      "tier": "dsl",
+      "tokens": 6,
+      "utf8_bytes": 12,
+      "lines": 1,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 188.03427599999623,
+      "min_ms": 184.20627199998307,
+      "p95_ms": 189.16661499997645,
+      "max_ms": 189.16661499997645,
+      "dsl_compile_ms": 0.12220100001059109
+    },
+    {
+      "case_id": "linear_congruence-s2018-0",
+      "family": "linear_congruence",
+      "tier": "python",
+      "tokens": 18,
+      "utf8_bytes": 46,
+      "lines": 1,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 136.12829000004467,
+      "min_ms": 134.84346400002778,
+      "p95_ms": 138.40961699997933,
+      "max_ms": 138.40961699997933,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "linear_congruence-s2018-0",
+      "family": "linear_congruence",
+      "tier": "c_tcc",
+      "tokens": 122,
+      "utf8_bytes": 333,
+      "lines": 12,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 10.314342000015131,
+      "min_ms": 9.994548999998187,
+      "p95_ms": 10.42106199997761,
+      "max_ms": 10.42106199997761,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "linear_congruence-s2018-0",
+      "family": "linear_congruence",
+      "tier": "c_gcc",
+      "tokens": 122,
+      "utf8_bytes": 333,
+      "lines": 12,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 66.85014100003173,
+      "min_ms": 66.33884699999726,
+      "p95_ms": 71.22014000003674,
+      "max_ms": 71.22014000003674,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "linear_congruence-s2018-0",
+      "family": "linear_congruence",
+      "tier": "wat",
+      "tokens": 879,
+      "utf8_bytes": 2419,
+      "lines": 54,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 188.03125699997736,
+      "min_ms": 186.22923500004163,
+      "p95_ms": 193.54131000000052,
+      "max_ms": 193.54131000000052,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "linear_congruence-s2018-0",
+      "family": "linear_congruence",
+      "tier": "dsl",
+      "tokens": 12,
+      "utf8_bytes": 38,
+      "lines": 1,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 188.35782499996867,
+      "min_ms": 179.6492409999928,
+      "p95_ms": 192.6540990000376,
+      "max_ms": 192.6540990000376,
+      "dsl_compile_ms": 0.11660300003768498
+    },
+    {
+      "case_id": "gcd_lcm_pair-s3027-0",
+      "family": "gcd_lcm_pair",
+      "tier": "python",
+      "tokens": 13,
+      "utf8_bytes": 44,
+      "lines": 2,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 140.47264499998846,
+      "min_ms": 138.22773700002244,
+      "p95_ms": 141.73244299996668,
+      "max_ms": 141.73244299996668,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "gcd_lcm_pair-s3027-0",
+      "family": "gcd_lcm_pair",
+      "tier": "c_tcc",
+      "tokens": 79,
+      "utf8_bytes": 201,
+      "lines": 7,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 10.639761999982511,
+      "min_ms": 10.358214999996562,
+      "p95_ms": 10.847885999965001,
+      "max_ms": 10.847885999965001,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "gcd_lcm_pair-s3027-0",
+      "family": "gcd_lcm_pair",
+      "tier": "c_gcc",
+      "tokens": 79,
+      "utf8_bytes": 201,
+      "lines": 7,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 68.83417599999575,
+      "min_ms": 64.46319000002632,
+      "p95_ms": 72.65580400002136,
+      "max_ms": 72.65580400002136,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "gcd_lcm_pair-s3027-0",
+      "family": "gcd_lcm_pair",
+      "tier": "wat",
+      "tokens": 683,
+      "utf8_bytes": 1871,
+      "lines": 43,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 190.014036999969,
+      "min_ms": 187.8929229999926,
+      "p95_ms": 191.53782400002228,
+      "max_ms": 191.53782400002228,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "gcd_lcm_pair-s3027-0",
+      "family": "gcd_lcm_pair",
+      "tier": "dsl",
+      "tokens": 6,
+      "utf8_bytes": 20,
+      "lines": 1,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 191.3185109999631,
+      "min_ms": 187.2410709999599,
+      "p95_ms": 211.43330800003923,
+      "max_ms": 211.43330800003923,
+      "dsl_compile_ms": 0.07963299998436923
+    },
+    {
+      "case_id": "fibonacci_mod-s4036-0",
+      "family": "fibonacci_mod",
+      "tier": "python",
+      "tokens": 97,
+      "utf8_bytes": 234,
+      "lines": 8,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 142.70957000002227,
+      "min_ms": 141.428784000027,
+      "p95_ms": 147.03993299997364,
+      "max_ms": 147.03993299997364,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "fibonacci_mod-s4036-0",
+      "family": "fibonacci_mod",
+      "tier": "c_tcc",
+      "tokens": 188,
+      "utf8_bytes": 489,
+      "lines": 16,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 10.82177099999626,
+      "min_ms": 10.68242100001271,
+      "p95_ms": 11.313478999966264,
+      "max_ms": 11.313478999966264,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "fibonacci_mod-s4036-0",
+      "family": "fibonacci_mod",
+      "tier": "c_gcc",
+      "tokens": 188,
+      "utf8_bytes": 489,
+      "lines": 16,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 75.92961899996453,
+      "min_ms": 74.0897119999886,
+      "p95_ms": 79.98173699996869,
+      "max_ms": 79.98173699996869,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "fibonacci_mod-s4036-0",
+      "family": "fibonacci_mod",
+      "tier": "wat",
+      "tokens": 1272,
+      "utf8_bytes": 3554,
+      "lines": 79,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 194.60252299995773,
+      "min_ms": 190.0185969999484,
+      "p95_ms": 198.41733300000897,
+      "max_ms": 198.41733300000897,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "fibonacci_mod-s4036-0",
+      "family": "fibonacci_mod",
+      "tier": "dsl",
+      "tokens": 6,
+      "utf8_bytes": 29,
+      "lines": 1,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 192.92679799991674,
+      "min_ms": 191.58885299998474,
+      "p95_ms": 196.89048999998704,
+      "max_ms": 196.89048999998704,
+      "dsl_compile_ms": 0.07885100001203682
+    },
+    {
+      "case_id": "polynomial_eval_mod-s5045-0",
+      "family": "polynomial_eval_mod",
+      "tier": "python",
+      "tokens": 33,
+      "utf8_bytes": 99,
+      "lines": 4,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 140.40971999997964,
+      "min_ms": 138.48733199995422,
+      "p95_ms": 146.57283899998674,
+      "max_ms": 146.57283899998674,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "polynomial_eval_mod-s5045-0",
+      "family": "polynomial_eval_mod",
+      "tier": "c_tcc",
+      "tokens": 120,
+      "utf8_bytes": 301,
+      "lines": 9,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 10.683004999918921,
+      "min_ms": 10.444071000051736,
+      "p95_ms": 11.000042999967263,
+      "max_ms": 11.000042999967263,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "polynomial_eval_mod-s5045-0",
+      "family": "polynomial_eval_mod",
+      "tier": "c_gcc",
+      "tokens": 120,
+      "utf8_bytes": 301,
+      "lines": 9,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 69.63868800005457,
+      "min_ms": 69.17026999997233,
+      "p95_ms": 73.16466899999341,
+      "max_ms": 73.16466899999341,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "polynomial_eval_mod-s5045-0",
+      "family": "polynomial_eval_mod",
+      "tier": "wat",
+      "tokens": 764,
+      "utf8_bytes": 2202,
+      "lines": 41,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 194.41486199991687,
+      "min_ms": 187.4234389999856,
+      "p95_ms": 196.07809599995107,
+      "max_ms": 196.07809599995107,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "polynomial_eval_mod-s5045-0",
+      "family": "polynomial_eval_mod",
+      "tier": "dsl",
+      "tokens": 50,
+      "utf8_bytes": 163,
+      "lines": 6,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 192.68118899992714,
+      "min_ms": 189.57730700003594,
+      "p95_ms": 198.89161200001126,
+      "max_ms": 198.89161200001126,
+      "dsl_compile_ms": 0.27299699996774507
+    },
+    {
+      "case_id": "divisor_sum-s6054-0",
+      "family": "divisor_sum",
+      "tier": "python",
+      "tokens": 53,
+      "utf8_bytes": 154,
+      "lines": 7,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 140.44831799992608,
+      "min_ms": 136.8429600000809,
+      "p95_ms": 153.016684000022,
+      "max_ms": 153.016684000022,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "divisor_sum-s6054-0",
+      "family": "divisor_sum",
+      "tier": "c_tcc",
+      "tokens": 92,
+      "utf8_bytes": 288,
+      "lines": 12,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 10.537281999972947,
+      "min_ms": 10.335005000001729,
+      "p95_ms": 10.761731000002328,
+      "max_ms": 10.761731000002328,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "divisor_sum-s6054-0",
+      "family": "divisor_sum",
+      "tier": "c_gcc",
+      "tokens": 92,
+      "utf8_bytes": 288,
+      "lines": 12,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 68.47001999994973,
+      "min_ms": 67.09061300000485,
+      "p95_ms": 73.68984899994757,
+      "max_ms": 73.68984899994757,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "divisor_sum-s6054-0",
+      "family": "divisor_sum",
+      "tier": "wat",
+      "tokens": 1503,
+      "utf8_bytes": 4222,
+      "lines": 90,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 191.23514299997169,
+      "min_ms": 187.55860000010216,
+      "p95_ms": 205.19135000006372,
+      "max_ms": 205.19135000006372,
+      "dsl_compile_ms": null
+    },
+    {
+      "case_id": "divisor_sum-s6054-0",
+      "family": "divisor_sum",
+      "tier": "dsl",
+      "tokens": 46,
+      "utf8_bytes": 130,
+      "lines": 6,
+      "executed": true,
+      "verified": true,
+      "status": "ok",
+      "reps": 5,
+      "median_ms": 190.8562419999953,
+      "min_ms": 187.75624600004903,
+      "p95_ms": 195.33113599993612,
+      "max_ms": 195.33113599993612,
+      "dsl_compile_ms": 0.3207689999840113
+    }
+  ]
+}

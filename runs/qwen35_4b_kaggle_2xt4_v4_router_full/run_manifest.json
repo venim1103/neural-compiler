@@ -1,0 +1,21 @@
+{
+  "bf16_supported": true,
+  "bwrap_path": null,
+  "cuda_available": true,
+  "cuda_device_count": 2,
+  "device_map": "cuda:0",
+  "dtype": "float16",
+  "gcc_path": "/usr/bin/gcc",
+  "git_sha": "3e716d2812c7974fd75a63f7c515b08d9996eba7",
+  "gpu_name": "Tesla T4",
+  "gpu_vram_gb": 14.56,
+  "model": "Qwen/Qwen3.5-4B",
+  "neural_compiler_version": "0.1.0",
+  "num_workers": 2,
+  "python": "3.13.16",
+  "sandbox": "container",
+  "tcc_path": "/usr/bin/tcc",
+  "timestamp_utc": "2026-12-18T22:05:06.558663+00:00",
+  "torch": "2.11.0+cu130",
+  "transformers": "5.20.2"
+}

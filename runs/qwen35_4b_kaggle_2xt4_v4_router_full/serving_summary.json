@@ -1,0 +1,1128 @@
+{
+  "schema_version": 1,
+  "environment": {
+    "timestamp_utc": "2026-12-19T07:53:56.233850+00:00",
+    "git_sha": "3e716d2812c7974fd75a63f7c515b08d9996eba7",
+    "neural_compiler_version": "0.1.0",
+    "python": "3.13.16",
+    "torch": "2.11.0+cu130",
+    "cuda_available": true,
+    "cuda_device_count": 2,
+    "gpu_name": "Tesla T4",
+    "gpu_vram_gb": 14.56,
+    "model": "Qwen/Qwen3.5-4B",
+    "dtype": "float16",
+    "device_map": "cuda:0",
+    "lora": "/kaggle/working/neural-compiler-runs/qwen35_4b_kaggle_2xt4_v4_router_full/grpo_lora.safetensors",
+    "modes": [
+      "live_pause_resume",
+      "prefix_cached_resubmission",
+      "full_reprefill_resubmission"
+    ],
+    "tasks": 10,
+    "max_store_bytes": 1073741824,
+    "max_checkpoint_bytes": 268435456,
+    "prompt_mode": "router"
+  },
+  "serving_cases_path": "/kaggle/working/neural-compiler-runs/qwen35_4b_kaggle_2xt4_v4_router_full/serving_cases.json",
+  "tasks_path": "/kaggle/working/neural-compiler-runs/qwen35_4b_kaggle_2xt4_v4_router_full/serving_tasks.json",
+  "omit_logits": true,
+  "serving_summary": {
+    "by_mode": {
+      "live_pause_resume": {
+        "cases": 10,
+        "correct": 10,
+        "accuracy": 1.0,
+        "accuracy_ci_95": [
+          0.7224672001371107,
+          0.9999999999999999
+        ],
+        "elapsed_seconds": 154.73288025898364,
+        "elapsed_p50_seconds": 15.368082130498806,
+        "elapsed_p95_seconds": 24.9002060624476,
+        "execution_seconds": 6.168225517016253,
+        "execution_p50_seconds": 0.10945068900036858,
+        "execution_p95_seconds": 2.8970403171515446,
+        "response_seconds": 1.0890883299871348,
+        "response_timing_samples": 10,
+        "response_p50_seconds": 0.1028845225009718,
+        "response_p95_seconds": 0.1281754681986058,
+        "seconds_per_correct": 15.473288025898364,
+        "seconds_per_correct_ci_95": [
+          11.318760345734118,
+          19.615407369730836
+        ],
+        "seconds_per_correct_ci_status": "defined",
+        "ratio_status": "defined",
+        "generated_tokens": 2320,
+        "injected_tokens": 539,
+        "prompt_tokens": 3996,
+        "prompt_token_samples": 10,
+        "task_text_samples": 10,
+        "budget_samples": 10,
+        "total_tokens": 2859,
+        "tool_calls": 10,
+        "calls_by_language": {
+          "python": 10
+        },
+        "outcomes": {
+          "correct": 10,
+          "wrong_answer": 0,
+          "invalid_answer": 0,
+          "protocol_error": 0,
+          "budget_exhausted": 0,
+          "timeout": 0,
+          "sandbox_error": 0
+        },
+        "prefill_tokens": 4545,
+        "checkpoint_bytes_peak": 0,
+        "cache_hits": 0,
+        "cache_misses": 0,
+        "checkpoints_evicted": 0
+      },
+      "prefix_cached_resubmission": {
+        "cases": 10,
+        "correct": 10,
+        "accuracy": 1.0,
+        "accuracy_ci_95": [
+          0.7224672001371107,
+          0.9999999999999999
+        ],
+        "elapsed_seconds": 154.90490871700604,
+        "elapsed_p50_seconds": 15.270510643000307,
+        "elapsed_p95_seconds": 24.987852770099913,
+        "execution_seconds": 5.977961879994837,
+        "execution_p50_seconds": 0.11018107299969415,
+        "execution_p95_seconds": 2.788713783999623,
+        "response_seconds": 1.217200362996664,
+        "response_timing_samples": 10,
+        "response_p50_seconds": 0.11665077649740851,
+        "response_p95_seconds": 0.14073431175165751,
+        "seconds_per_correct": 15.490490871700604,
+        "seconds_per_correct_ci_95": [
+          11.345265059007762,
+          19.684902365785984
+        ],
+        "seconds_per_correct_ci_status": "defined",
+        "ratio_status": "defined",
+        "generated_tokens": 2320,
+        "injected_tokens": 539,
+        "prompt_tokens": 3996,
+        "prompt_token_samples": 10,
+        "task_text_samples": 10,
+        "budget_samples": 10,
+        "total_tokens": 2859,
+        "tool_calls": 10,
+        "calls_by_language": {
+          "python": 10
+        },
+        "outcomes": {
+          "correct": 10,
+          "wrong_answer": 0,
+          "invalid_answer": 0,
+          "protocol_error": 0,
+          "budget_exhausted": 0,
+          "timeout": 0,
+          "sandbox_error": 0
+        },
+        "prefill_tokens": 4545,
+        "checkpoint_bytes_peak": 146548736,
+        "cache_hits": 10,
+        "cache_misses": 10,
+        "checkpoints_evicted": 0
+      },
+      "full_reprefill_resubmission": {
+        "cases": 10,
+        "correct": 10,
+        "accuracy": 1.0,
+        "accuracy_ci_95": [
+          0.7224672001371107,
+          0.9999999999999999
+        ],
+        "elapsed_seconds": 160.29623480300506,
+        "elapsed_p50_seconds": 15.784008366001217,
+        "elapsed_p95_seconds": 25.54491309840013,
+        "execution_seconds": 6.188186916988343,
+        "execution_p50_seconds": 0.11038447849568911,
+        "execution_p95_seconds": 2.901095337749206,
+        "response_seconds": 6.4188559589965735,
+        "response_timing_samples": 10,
+        "response_p50_seconds": 0.6649129875004292,
+        "response_p95_seconds": 0.7920705846005147,
+        "seconds_per_correct": 16.029623480300508,
+        "seconds_per_correct_ci_95": [
+          11.840933975122462,
+          20.195174819698256
+        ],
+        "seconds_per_correct_ci_status": "defined",
+        "ratio_status": "defined",
+        "generated_tokens": 2320,
+        "injected_tokens": 539,
+        "prompt_tokens": 3996,
+        "prompt_token_samples": 10,
+        "task_text_samples": 10,
+        "budget_samples": 10,
+        "total_tokens": 2859,
+        "tool_calls": 10,
+        "calls_by_language": {
+          "python": 10
+        },
+        "outcomes": {
+          "correct": 10,
+          "wrong_answer": 0,
+          "invalid_answer": 0,
+          "protocol_error": 0,
+          "budget_exhausted": 0,
+          "timeout": 0,
+          "sandbox_error": 0
+        },
+        "prefill_tokens": 10716,
+        "checkpoint_bytes_peak": 0,
+        "cache_hits": 0,
+        "cache_misses": 0,
+        "checkpoints_evicted": 0
+      }
+    },
+    "by_family": {
+      "continued_fraction": {
+        "live_pause_resume": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 27.998898972997267,
+          "elapsed_p50_seconds": 13.999449486498634,
+          "elapsed_p95_seconds": 14.087908237848387,
+          "execution_seconds": 0.22809582899935776,
+          "execution_p50_seconds": 0.11404791449967888,
+          "execution_p95_seconds": 0.11808291375382396,
+          "response_seconds": 0.2538839519911562,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.1269419759955781,
+          "response_p95_seconds": 0.12733881209678657,
+          "seconds_per_correct": 13.999449486498634,
+          "seconds_per_correct_ci_95": [
+            13.901161984998907,
+            14.09773698799836
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 432,
+          "injected_tokens": 130,
+          "prompt_tokens": 793,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 562,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 925,
+          "checkpoint_bytes_peak": 0,
+          "cache_hits": 0,
+          "cache_misses": 0,
+          "checkpoints_evicted": 0
+        },
+        "prefix_cached_resubmission": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 28.138638137003,
+          "elapsed_p50_seconds": 14.0693190685015,
+          "elapsed_p95_seconds": 14.070988760648834,
+          "execution_seconds": 0.23660878000373486,
+          "execution_p50_seconds": 0.11830439000186743,
+          "execution_p95_seconds": 0.11921054060003371,
+          "response_seconds": 0.2794876749976538,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.1397438374988269,
+          "response_p95_seconds": 0.13989449974615126,
+          "seconds_per_correct": 14.0693190685015,
+          "seconds_per_correct_ci_95": [
+            14.067463855004462,
+            14.071174281998537
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 432,
+          "injected_tokens": 130,
+          "prompt_tokens": 793,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 562,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 925,
+          "checkpoint_bytes_peak": 137373696,
+          "cache_hits": 2,
+          "cache_misses": 2,
+          "checkpoints_evicted": 0
+        },
+        "full_reprefill_resubmission": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 29.43628635899222,
+          "elapsed_p50_seconds": 14.71814317949611,
+          "elapsed_p95_seconds": 14.725616084245848,
+          "execution_seconds": 0.23668125599942869,
+          "execution_p50_seconds": 0.11834062799971434,
+          "execution_p95_seconds": 0.1184990514015226,
+          "response_seconds": 1.3194875300032436,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.6597437650016218,
+          "response_p95_seconds": 0.6679675393035723,
+          "seconds_per_correct": 14.71814317949611,
+          "seconds_per_correct_ci_95": [
+            14.7098399519964,
+            14.72644640699582
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 432,
+          "injected_tokens": 130,
+          "prompt_tokens": 793,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 562,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 2119,
+          "checkpoint_bytes_peak": 0,
+          "cache_hits": 0,
+          "cache_misses": 0,
+          "checkpoints_evicted": 0
+        }
+      },
+      "divisor_sum": {
+        "live_pause_resume": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 38.94431749799696,
+          "elapsed_p50_seconds": 19.47215874899848,
+          "elapsed_p95_seconds": 19.567989578100967,
+          "execution_seconds": 0.22281404199748067,
+          "execution_p50_seconds": 0.11140702099874034,
+          "execution_p95_seconds": 0.11398406569605868,
+          "response_seconds": 0.256301433997578,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.128150716998789,
+          "response_p95_seconds": 0.12837347779714037,
+          "seconds_per_correct": 19.47215874899848,
+          "seconds_per_correct_ci_95": [
+            19.365680049995717,
+            19.578637448001246
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 607,
+          "injected_tokens": 153,
+          "prompt_tokens": 750,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 760,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 905,
+          "checkpoint_bytes_peak": 0,
+          "cache_hits": 0,
+          "cache_misses": 0,
+          "checkpoints_evicted": 0
+        },
+        "prefix_cached_resubmission": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 38.9187394469991,
+          "elapsed_p50_seconds": 19.45936972349955,
+          "elapsed_p95_seconds": 19.506949527148755,
+          "execution_seconds": 0.21934931799478363,
+          "execution_p50_seconds": 0.10967465899739182,
+          "execution_p95_seconds": 0.11046202939687645,
+          "response_seconds": 0.28132279500277946,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.14066139750138973,
+          "response_p95_seconds": 0.1413176257537998,
+          "seconds_per_correct": 19.45936972349955,
+          "seconds_per_correct_ci_95": [
+            19.406503275000432,
+            19.512236171998666
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 607,
+          "injected_tokens": 153,
+          "prompt_tokens": 750,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 760,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 905,
+          "checkpoint_bytes_peak": 138913792,
+          "cache_hits": 2,
+          "cache_misses": 2,
+          "checkpoints_evicted": 0
+        },
+        "full_reprefill_resubmission": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 40.25411518300098,
+          "elapsed_p50_seconds": 20.12705759150049,
+          "elapsed_p95_seconds": 20.131565431848504,
+          "execution_seconds": 0.23001578599360073,
+          "execution_p50_seconds": 0.11500789299680036,
+          "execution_p95_seconds": 0.11907349179637094,
+          "response_seconds": 1.4273947780020535,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.7136973890010267,
+          "response_p95_seconds": 0.7145868086001428,
+          "seconds_per_correct": 20.12705759150049,
+          "seconds_per_correct_ci_95": [
+            20.122048880002694,
+            20.132066302998282
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 607,
+          "injected_tokens": 153,
+          "prompt_tokens": 750,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 760,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 2236,
+          "checkpoint_bytes_peak": 0,
+          "cache_hits": 0,
+          "cache_misses": 0,
+          "checkpoints_evicted": 0
+        }
+      },
+      "fibonacci_mod": {
+        "live_pause_resume": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 44.33343478498864,
+          "elapsed_p50_seconds": 22.16671739249432,
+          "elapsed_p95_seconds": 28.54546681154461,
+          "execution_seconds": 5.2797027160049765,
+          "execution_p50_seconds": 2.6398513580024883,
+          "execution_p95_seconds": 4.91731446379963,
+          "response_seconds": 0.20469723799760686,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.10234861899880343,
+          "response_p95_seconds": 0.10977336519972596,
+          "seconds_per_correct": 22.16671739249432,
+          "seconds_per_correct_ci_95": [
+            15.079218037993996,
+            29.254216746994643
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 615,
+          "injected_tokens": 86,
+          "prompt_tokens": 828,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 701,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 916,
+          "checkpoint_bytes_peak": 0,
+          "cache_hits": 0,
+          "cache_misses": 0,
+          "checkpoints_evicted": 0
+        },
+        "prefix_cached_resubmission": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 44.396459121999214,
+          "elapsed_p50_seconds": 22.198229560999607,
+          "elapsed_p95_seconds": 28.74093539870082,
+          "execution_seconds": 5.082143077997898,
+          "execution_p50_seconds": 2.541071538998949,
+          "execution_p95_seconds": 4.7296005354994115,
+          "response_seconds": 0.23124589899816783,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.11562294949908392,
+          "response_p95_seconds": 0.1248409002491826,
+          "seconds_per_correct": 22.198229560999607,
+          "seconds_per_correct_ci_95": [
+            14.928556407998258,
+            29.467902714000957
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 615,
+          "injected_tokens": 86,
+          "prompt_tokens": 828,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 701,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 916,
+          "checkpoint_bytes_peak": 146548736,
+          "cache_hits": 2,
+          "cache_misses": 2,
+          "checkpoints_evicted": 0
+        },
+        "full_reprefill_resubmission": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 45.65220815700013,
+          "elapsed_p50_seconds": 22.826104078500066,
+          "elapsed_p95_seconds": 29.258855745751497,
+          "execution_seconds": 5.284495052001148,
+          "execution_p50_seconds": 2.642247526000574,
+          "execution_p95_seconds": 4.923457639601475,
+          "response_seconds": 1.4707025999960024,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.7353512999980012,
+          "response_p95_seconds": 0.8433821205006098,
+          "seconds_per_correct": 22.826104078500066,
+          "seconds_per_correct_ci_95": [
+            15.678602225998475,
+            29.973605931001657
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 615,
+          "injected_tokens": 86,
+          "prompt_tokens": 828,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 701,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 2329,
+          "checkpoint_bytes_peak": 0,
+          "cache_hits": 0,
+          "cache_misses": 0,
+          "checkpoints_evicted": 0
+        }
+      },
+      "gcd_lcm_pair": {
+        "live_pause_resume": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 8.973304064995318,
+          "elapsed_p50_seconds": 4.486652032497659,
+          "elapsed_p95_seconds": 4.562538163645876,
+          "execution_seconds": 0.2178176150046056,
+          "execution_p50_seconds": 0.1089088075023028,
+          "execution_p95_seconds": 0.10925802775018383,
+          "response_seconds": 0.18792812000174308,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.09396406000087154,
+          "response_p95_seconds": 0.09505004320199077,
+          "seconds_per_correct": 4.486652032497659,
+          "seconds_per_correct_ci_95": [
+            4.402334108999639,
+            4.570969955995679
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 131,
+          "injected_tokens": 84,
+          "prompt_tokens": 759,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 215,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 845,
+          "checkpoint_bytes_peak": 0,
+          "cache_hits": 0,
+          "cache_misses": 0,
+          "checkpoints_evicted": 0
+        },
+        "prefix_cached_resubmission": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 9.081217115999607,
+          "elapsed_p50_seconds": 4.5406085579998035,
+          "elapsed_p95_seconds": 4.667469490800068,
+          "execution_seconds": 0.21941013400646625,
+          "execution_p50_seconds": 0.10970506700323313,
+          "execution_p95_seconds": 0.1098018746026355,
+          "response_seconds": 0.2111462839966407,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.10557314199832035,
+          "response_p95_seconds": 0.10725010659589315,
+          "seconds_per_correct": 4.5406085579998035,
+          "seconds_per_correct_ci_95": [
+            4.39965196599951,
+            4.681565150000097
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 131,
+          "injected_tokens": 84,
+          "prompt_tokens": 759,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 215,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 845,
+          "checkpoint_bytes_peak": 131409920,
+          "cache_hits": 2,
+          "cache_misses": 2,
+          "checkpoints_evicted": 0
+        },
+        "full_reprefill_resubmission": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 9.64736343700497,
+          "elapsed_p50_seconds": 4.823681718502485,
+          "elapsed_p95_seconds": 4.90150125035434,
+          "execution_seconds": 0.21938413499447051,
+          "execution_p50_seconds": 0.10969206749723526,
+          "execution_p95_seconds": 0.11021976314441417,
+          "response_seconds": 0.8469047379985568,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.4234523689992784,
+          "response_p95_seconds": 0.42349220029755086,
+          "seconds_per_correct": 4.823681718502485,
+          "seconds_per_correct_ci_95": [
+            4.737215572000423,
+            4.9101478650045465
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 131,
+          "injected_tokens": 84,
+          "prompt_tokens": 759,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 215,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 1707,
+          "checkpoint_bytes_peak": 0,
+          "cache_hits": 0,
+          "cache_misses": 0,
+          "checkpoints_evicted": 0
+        }
+      },
+      "polynomial_eval_mod": {
+        "live_pause_resume": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 34.48292493800545,
+          "elapsed_p50_seconds": 17.241462469002727,
+          "elapsed_p95_seconds": 18.667527090401926,
+          "execution_seconds": 0.21979531500983285,
+          "execution_p50_seconds": 0.10989765750491642,
+          "execution_p95_seconds": 0.11061413985407853,
+          "response_seconds": 0.18627758599905064,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.09313879299952532,
+          "response_p95_seconds": 0.09341372050075733,
+          "seconds_per_correct": 17.241462469002727,
+          "seconds_per_correct_ci_95": [
+            15.656946223003615,
+            18.82597871500184
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 535,
+          "injected_tokens": 86,
+          "prompt_tokens": 866,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 621,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 954,
+          "checkpoint_bytes_peak": 0,
+          "cache_hits": 0,
+          "cache_misses": 0,
+          "checkpoints_evicted": 0
+        },
+        "prefix_cached_resubmission": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 34.36985489500512,
+          "elapsed_p50_seconds": 17.18492744750256,
+          "elapsed_p95_seconds": 18.600143760052745,
+          "execution_seconds": 0.22045056999195367,
+          "execution_p50_seconds": 0.11022528499597684,
+          "execution_p95_seconds": 0.11190056749619544,
+          "response_seconds": 0.2139977100014221,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.10699885500071105,
+          "response_p95_seconds": 0.1071590927997022,
+          "seconds_per_correct": 17.18492744750256,
+          "seconds_per_correct_ci_95": [
+            15.612464878002356,
+            18.757390017002763
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 535,
+          "injected_tokens": 86,
+          "prompt_tokens": 866,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 621,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 954,
+          "checkpoint_bytes_peak": 142387200,
+          "cache_hits": 2,
+          "cache_misses": 2,
+          "checkpoints_evicted": 0
+        },
+        "full_reprefill_resubmission": {
+          "cases": 2,
+          "correct": 2,
+          "accuracy": 1.0,
+          "accuracy_ci_95": [
+            0.34238022750665303,
+            1.0
+          ],
+          "elapsed_seconds": 35.306261667006765,
+          "elapsed_p50_seconds": 17.653130833503383,
+          "elapsed_p95_seconds": 19.240475528252862,
+          "execution_seconds": 0.21761068799969507,
+          "execution_p50_seconds": 0.10880534399984754,
+          "execution_p95_seconds": 0.11004040319930936,
+          "response_seconds": 1.3543663129967172,
+          "response_timing_samples": 2,
+          "response_p50_seconds": 0.6771831564983586,
+          "response_p95_seconds": 0.6917977826495189,
+          "seconds_per_correct": 17.653130833503383,
+          "seconds_per_correct_ci_95": [
+            15.889414506003959,
+            19.416847161002806
+          ],
+          "seconds_per_correct_ci_status": "defined",
+          "ratio_status": "defined",
+          "generated_tokens": 535,
+          "injected_tokens": 86,
+          "prompt_tokens": 866,
+          "prompt_token_samples": 2,
+          "task_text_samples": 2,
+          "budget_samples": 2,
+          "total_tokens": 621,
+          "tool_calls": 2,
+          "calls_by_language": {
+            "python": 2
+          },
+          "outcomes": {
+            "correct": 2,
+            "wrong_answer": 0,
+            "invalid_answer": 0,
+            "protocol_error": 0,
+            "budget_exhausted": 0,
+            "timeout": 0,
+            "sandbox_error": 0
+          },
+          "prefill_tokens": 2325,
+          "checkpoint_bytes_peak": 0,
+          "cache_hits": 0,
+          "cache_misses": 0,
+          "checkpoints_evicted": 0
+        }
+      }
+    },
+    "paired_cases": 10,
+    "task_text_complete_pairs": 10,
+    "budget_complete_pairs": 10,
+    "paired_deltas": {
+      "prefix_cached_resubmission_vs_live_pause_resume": {
+        "pairs": 10,
+        "accuracy_delta": 0.0,
+        "both_correct": 10,
+        "target_only_correct": 0,
+        "baseline_only_correct": 0,
+        "neither_correct": 0,
+        "elapsed_delta_mean_seconds": 0.01720284580223961,
+        "elapsed_delta_p50_seconds": -0.016477637997013517
+      },
+      "full_reprefill_resubmission_vs_live_pause_resume": {
+        "pairs": 10,
+        "accuracy_delta": 0.0,
+        "both_correct": 10,
+        "target_only_correct": 0,
+        "baseline_only_correct": 0,
+        "neither_correct": 0,
+        "elapsed_delta_mean_seconds": 0.5563354544021422,
+        "elapsed_delta_p50_seconds": 0.5951263170027232
+      }
+    },
+    "paired_deltas_by_family": {
+      "continued_fraction": {
+        "prefix_cached_resubmission_vs_live_pause_resume": {
+          "pairs": 2,
+          "accuracy_delta": 0.0,
+          "both_correct": 2,
+          "target_only_correct": 0,
+          "baseline_only_correct": 0,
+          "neither_correct": 0,
+          "elapsed_delta_mean_seconds": 0.06986958200286608,
+          "elapsed_delta_p50_seconds": 0.06986958200286608
+        },
+        "full_reprefill_resubmission_vs_live_pause_resume": {
+          "pairs": 2,
+          "accuracy_delta": 0.0,
+          "both_correct": 2,
+          "target_only_correct": 0,
+          "baseline_only_correct": 0,
+          "neither_correct": 0,
+          "elapsed_delta_mean_seconds": 0.7186936929974763,
+          "elapsed_delta_p50_seconds": 0.7186936929974763
+        }
+      },
+      "divisor_sum": {
+        "prefix_cached_resubmission_vs_live_pause_resume": {
+          "pairs": 2,
+          "accuracy_delta": 0.0,
+          "both_correct": 2,
+          "target_only_correct": 0,
+          "baseline_only_correct": 0,
+          "neither_correct": 0,
+          "elapsed_delta_mean_seconds": -0.01278902549893246,
+          "elapsed_delta_p50_seconds": -0.01278902549893246
+        },
+        "full_reprefill_resubmission_vs_live_pause_resume": {
+          "pairs": 2,
+          "accuracy_delta": 0.0,
+          "both_correct": 2,
+          "target_only_correct": 0,
+          "baseline_only_correct": 0,
+          "neither_correct": 0,
+          "elapsed_delta_mean_seconds": 0.654898842502007,
+          "elapsed_delta_p50_seconds": 0.654898842502007
+        }
+      },
+      "fibonacci_mod": {
+        "prefix_cached_resubmission_vs_live_pause_resume": {
+          "pairs": 2,
+          "accuracy_delta": 0.0,
+          "both_correct": 2,
+          "target_only_correct": 0,
+          "baseline_only_correct": 0,
+          "neither_correct": 0,
+          "elapsed_delta_mean_seconds": 0.031512168505287264,
+          "elapsed_delta_p50_seconds": 0.031512168505287264
+        },
+        "full_reprefill_resubmission_vs_live_pause_resume": {
+          "pairs": 2,
+          "accuracy_delta": 0.0,
+          "both_correct": 2,
+          "target_only_correct": 0,
+          "baseline_only_correct": 0,
+          "neither_correct": 0,
+          "elapsed_delta_mean_seconds": 0.659386686005746,
+          "elapsed_delta_p50_seconds": 0.659386686005746
+        }
+      },
+      "gcd_lcm_pair": {
+        "prefix_cached_resubmission_vs_live_pause_resume": {
+          "pairs": 2,
+          "accuracy_delta": 0.0,
+          "both_correct": 2,
+          "target_only_correct": 0,
+          "baseline_only_correct": 0,
+          "neither_correct": 0,
+          "elapsed_delta_mean_seconds": 0.05395652550214436,
+          "elapsed_delta_p50_seconds": 0.05395652550214436
+        },
+        "full_reprefill_resubmission_vs_live_pause_resume": {
+          "pairs": 2,
+          "accuracy_delta": 0.0,
+          "both_correct": 2,
+          "target_only_correct": 0,
+          "baseline_only_correct": 0,
+          "neither_correct": 0,
+          "elapsed_delta_mean_seconds": 0.33702968600482563,
+          "elapsed_delta_p50_seconds": 0.33702968600482563
+        }
+      },
+      "polynomial_eval_mod": {
+        "prefix_cached_resubmission_vs_live_pause_resume": {
+          "pairs": 2,
+          "accuracy_delta": 0.0,
+          "both_correct": 2,
+          "target_only_correct": 0,
+          "baseline_only_correct": 0,
+          "neither_correct": 0,
+          "elapsed_delta_mean_seconds": -0.056535021500167204,
+          "elapsed_delta_p50_seconds": -0.056535021500167204
+        },
+        "full_reprefill_resubmission_vs_live_pause_resume": {
+          "pairs": 2,
+          "accuracy_delta": 0.0,
+          "both_correct": 2,
+          "target_only_correct": 0,
+          "baseline_only_correct": 0,
+          "neither_correct": 0,
+          "elapsed_delta_mean_seconds": 0.411668364500656,
+          "elapsed_delta_p50_seconds": 0.411668364500656
+        }
+      }
+    },
+    "reference_validation": {
+      "tasks": 10,
+      "records": 30,
+      "answer_checks": 30,
+      "task_text_checks": 30,
+      "nonfinal_records": 0
+    }
+  },
+  "logit_diagnostics": {
+    "live_vs_full_reprefill": {
+      "compared_cases": 10,
+      "exact_token_history_matches": 10,
+      "exact_logit_tensor_matches": 0,
+      "max_abs_logit_diff": 0.0712890625
+    },
+    "prefix_vs_full_reprefill": {
+      "compared_cases": 10,
+      "exact_token_history_matches": 10,
+      "exact_logit_tensor_matches": 0,
+      "max_abs_logit_diff": 0.0712890625
+    },
+    "prefix_vs_live": {
+      "compared_cases": 10,
+      "exact_token_history_matches": 10,
+      "exact_logit_tensor_matches": 10,
+      "max_abs_logit_diff": 0.0
+    }
+  }
+}
