@@ -515,12 +515,18 @@ def test_filter_sft_top_k_per_case_and_router_prompt_mode():
     with pytest.raises(ValueError, match="top_k_per_case"):
         filter_sft_trajectories(records, top_k_per_case=True)  # type: ignore[arg-type]
 
-    assert ALL_PROMPT_MODES == ("neutral", "compiler", "router")
+    assert ALL_PROMPT_MODES == ("neutral", "compiler", "router", "router_plan")
     sample_task = Task("p0", "prime_sum_sieve", "Sum primes <= 10.", IntegerChecker(17))
     router_prompt = _build_system_prompt(
         sample_task,
         "current_best",
         prompt_mode="router",
+        allowed_languages=("python", "c", "dsl"),
+    )
+    router_plan_prompt = _build_system_prompt(
+        sample_task,
+        "current_best",
+        prompt_mode="router_plan",
         allowed_languages=("python", "c", "dsl"),
     )
     compiler_prompt = _build_system_prompt(
@@ -531,18 +537,172 @@ def test_filter_sft_top_k_per_case_and_router_prompt_mode():
     )
     assert "Tier guide:" in router_prompt
     assert "dsl:" in router_prompt and "c:" in router_prompt and "python:" in router_prompt
-    assert len(router_prompt) < len(compiler_prompt) * 0.6
-    # Single-tier and no_tool router prompts delegate cleanly to compiler mode.
-    assert _build_system_prompt(
-        sample_task, "current_best", prompt_mode="router", allowed_languages=("dsl",)
-    ) == _build_system_prompt(
-        sample_task, "current_best", prompt_mode="compiler", allowed_languages=("dsl",)
+    assert ">= 10^5 steps" in router_prompt
+    assert "timeout retries" in router_prompt
+    assert len(router_prompt) < len(compiler_prompt) * 0.65
+    assert "Plan: scale=<N>, work=<O(...)>, fits_i64=<yes|no>" in router_plan_prompt
+    assert "without naming a language" in router_plan_prompt
+    assert "Tier guide:" in router_plan_prompt
+    # Single-tier and no_tool router/router_plan prompts delegate cleanly to compiler mode.
+    for mode in ("router", "router_plan"):
+        assert _build_system_prompt(
+            sample_task, "current_best", prompt_mode=mode, allowed_languages=("dsl",)
+        ) == _build_system_prompt(
+            sample_task, "current_best", prompt_mode="compiler", allowed_languages=("dsl",)
+        )
+        assert _build_system_prompt(
+            sample_task, "no_tool", prompt_mode=mode, allowed_languages=("python",)
+        ) == _build_system_prompt(
+            sample_task, "no_tool", prompt_mode="compiler", allowed_languages=("python",)
+        )
+
+
+def test_execution_grace_seconds_and_timeout_recovery_masking(
+    tokenizer, hybrid_model, monkeypatch
+):
+    from neural_compiler.eval import (
+        filter_timeout_recovery_trajectories,
+        mask_failed_first_turn,
     )
-    assert _build_system_prompt(
-        sample_task, "no_tool", prompt_mode="router", allowed_languages=("python",)
-    ) == _build_system_prompt(
-        sample_task, "no_tool", prompt_mode="compiler", allowed_languages=("python",)
+    from neural_compiler.train import build_routing_token_weights
+
+    # 1. execution_grace_seconds eliminates cold-start exec skew while penalizing slow compute.
+    grace_cfg = RewardConfig(
+        length_penalty_per_token=0.0,
+        execution_penalty_per_second=0.25,
+        execution_grace_seconds=0.25,
+        gate_efficiency_on_correct=True,
     )
+    fast_c = CaseResult(
+        case_id="c1",
+        family="binomial_coefficient",
+        path="current_best",
+        outcome="correct",
+        elapsed_seconds=0.3,
+        prompt_tokens=10,
+        generated_tokens=90,
+        injected_tokens=4,
+        calls=(CallRecord("ok", 0.008, 4, 0.008, language="c"),),
+        answer="Final answer: 10",
+        diagnostic="",
+    )
+    fast_dsl = CaseResult(
+        case_id="c1",
+        family="binomial_coefficient",
+        path="current_best",
+        outcome="correct",
+        elapsed_seconds=0.3,
+        prompt_tokens=10,
+        generated_tokens=45,
+        injected_tokens=4,
+        calls=(CallRecord("ok", 0.148, 4, 0.148, language="dsl"),),
+        answer="Final answer: 10",
+        diagnostic="",
+    )
+    slow_py = CaseResult(
+        case_id="c2",
+        family="divisor_sum_prefix",
+        path="current_best",
+        outcome="correct",
+        elapsed_seconds=2.5,
+        prompt_tokens=10,
+        generated_tokens=80,
+        injected_tokens=4,
+        calls=(CallRecord("ok", 2.25, 4, 2.25, language="python"),),
+        answer="Final answer: 10",
+        diagnostic="",
+    )
+    assert math.isclose(compute_execution_reward(fast_c, grace_cfg), 1.0)
+    assert math.isclose(compute_execution_reward(fast_dsl, grace_cfg), 1.0)
+    assert math.isclose(compute_execution_reward(slow_py, grace_cfg), 0.5)
+
+    for bad_grace in (-0.1, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="execution_grace_seconds"):
+            RewardConfig(execution_grace_seconds=bad_grace)  # type: ignore[arg-type]
+
+    # 2. collect_trajectories first_call_timeout_seconds + filter_timeout_recovery_trajectories.
+    script = (
+        "<tool_call>\n<function=run>\n<parameter=language>\npython\n</parameter>\n"
+        "<parameter=code>\nwhile True: pass\n</parameter>\n</function>\n</tool_call>"
+        "<tool_call>\n<function=run>\n<parameter=language>\nc\n</parameter>\n"
+        "<parameter=code>\nint main(){return 0;}\n</parameter>\n</function>\n</tool_call>"
+        "Final answer: 42<|im_end|>"
+    )
+    stream = iter(tokenizer.encode(script, add_special_tokens=False))
+    monkeypatch.setattr(LiveSession, "_next_token", lambda _: next(stream))
+
+    observed_timeouts: list[tuple[str, float]] = []
+
+    def fake_lang_exec(lang: str, code: str, timeout: float) -> ExecutionResult:
+        observed_timeouts.append((lang, timeout))
+        if lang == "python":
+            return ExecutionResult("timeout", "", "CPU time limit exceeded", None)
+        return ExecutionResult("ok", "42\n", "", 0)
+
+    task = Task("rec-1", "divisor_sum_prefix", "Compute 42.", IntegerChecker(42))
+    records = collect_trajectories(
+        (task,),
+        tokenizer,
+        hybrid_model,
+        path="current_best",
+        num_rollouts=1,
+        sampling=SamplingConfig(temperature=0.0, seed=0),
+        budgets=Budgets(
+            generated_tokens=256,
+            turn_tokens=256,
+            calls=3,
+            wall_seconds=30.0,
+            execution_seconds=5.0,
+        ),
+        allowed_languages=("python", "c", "dsl"),
+        language_executor=fake_lang_exec,
+        reward_config=grace_cfg,
+        prompt_mode="router",
+        first_call_timeout_seconds=1.5,
+    )
+    assert len(records) == 1
+    assert observed_timeouts == [("python", 1.5), ("c", 5.0)]
+    raw_rec = records[0]
+    assert raw_rec.outcome == "correct"
+    assert [c.status for c in raw_rec.calls] == ["timeout", "ok"]
+    assert [c.language for c in raw_rec.calls] == ["python", "c"]
+
+    filtered = filter_timeout_recovery_trajectories(
+        records, recovery_language="c", top_k_per_case=1
+    )
+    assert len(filtered) == 1
+    masked_rec = filtered[0]
+    assert masked_rec.prompt_tokens > raw_rec.prompt_tokens
+    assert masked_rec.generated_tokens < raw_rec.generated_tokens
+    assert (
+        masked_rec.prompt_tokens
+        + masked_rec.generated_tokens
+        + masked_rec.injected_tokens
+        == len(masked_rec.token_ids)
+    )
+    assert sum(masked_rec.loss_mask) == masked_rec.generated_tokens
+
+    # Routing-token weights upweight ONLY Turn 2's `c` token (Turn 1 `python` is masked out).
+    weights = build_routing_token_weights(
+        masked_rec, tokenizer, routing_token_weight=25.0
+    )
+    upweighted = [
+        tokenizer.decode([tid], skip_special_tokens=False)
+        for tid, w in zip(masked_rec.token_ids, weights)
+        if w == 25.0
+    ]
+    assert upweighted == ["c"]
+
+    # Non-matching recovery language or single-turn records are excluded cleanly.
+    assert filter_timeout_recovery_trajectories(records, recovery_language="dsl") == ()
+    assert mask_failed_first_turn(masked_rec).generated_tokens > 0
+    with pytest.raises(ValueError, match="first_call_timeout_seconds"):
+        collect_trajectories(
+            (task,),
+            tokenizer,
+            hybrid_model,
+            first_call_timeout_seconds=0.0,
+        )
 
 
 

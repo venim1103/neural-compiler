@@ -1049,6 +1049,59 @@ def test_cli_constrain_dsl_grammar_guards_and_builder(tokenizer, capsys) -> None
             forced_language="dsl",
         )
 
+    # retry_language forces Turn 1 to forced_language and Turn 2+ (after `</tool_response>`) to retry_language.
+    retry_constraint = _build_logit_constraint(
+        tokenizer,
+        allowed_languages=("python", "c", "dsl"),
+        constrain_tool_syntax=False,
+        constrain_dsl_grammar=False,
+        forced_language="python",
+        retry_language="c",
+    )
+    assert isinstance(retry_constraint, ToolCallSyntaxConstraint)
+    assert retry_constraint.forced_language == "python"
+    assert retry_constraint.retry_language == "c"
+
+    turn1_prefix = tokenizer.encode(
+        "\n<function=run>\n<parameter=language>\npython\n</parameter>\n<parameter=code>\n",
+        add_special_tokens=False,
+    )
+    turn1_hist = list(tokenizer.encode("<tool_call>", add_special_tokens=False))
+    for expected_tid in turn1_prefix:
+        masked = retry_constraint(tuple(turn1_hist), uniform)
+        finite_ids = torch.isfinite(masked[0]).nonzero(as_tuple=False).flatten().tolist()
+        assert finite_ids == [expected_tid]
+        turn1_hist.append(expected_tid)
+
+    turn2_prefix = tokenizer.encode(
+        "\n<function=run>\n<parameter=language>\nc\n</parameter>\n<parameter=code>\n",
+        add_special_tokens=False,
+    )
+    turn2_hist = turn1_hist + list(
+        tokenizer.encode(
+            "print(1)\n</parameter>\n</function>\n</tool_call>\n"
+            "<tool_response>\n{\"status\":\"timeout\"}\n</tool_response>\n<tool_call>",
+            add_special_tokens=False,
+        )
+    )
+    for expected_tid in turn2_prefix:
+        masked = retry_constraint(tuple(turn2_hist), uniform)
+        finite_ids = torch.isfinite(masked[0]).nonzero(as_tuple=False).flatten().tolist()
+        assert finite_ids == [expected_tid]
+        turn2_hist.append(expected_tid)
+
+    with pytest.raises(ValueError, match="retry_language requires forced_language"):
+        ToolCallSyntaxConstraint(
+            tokenizer, allowed_languages=("python", "c"), retry_language="c"
+        )
+    with pytest.raises(ValueError, match="retry_language"):
+        ToolCallSyntaxConstraint(
+            tokenizer,
+            allowed_languages=("python", "c"),
+            forced_language="python",
+            retry_language="dsl",
+        )
+
     # CLI validation guards for --force-language and --top-k-per-case.
     with pytest.raises(SystemExit) as exc:
         main(["--version", "--force-language", "dsl"])

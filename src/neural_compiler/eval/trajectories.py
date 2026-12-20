@@ -49,6 +49,7 @@ class RewardConfig:
     protocol_error_penalty: float = 0.2
     length_penalty_per_token: float = 0.0
     execution_penalty_per_second: float = 0.0
+    execution_grace_seconds: float = 0.0
     gate_efficiency_on_correct: bool = False
 
     def __post_init__(self) -> None:
@@ -59,6 +60,7 @@ class RewardConfig:
             "protocol_error_penalty",
             "length_penalty_per_token",
             "execution_penalty_per_second",
+            "execution_grace_seconds",
         ):
             value = getattr(self, name)
             if (
@@ -89,10 +91,11 @@ def compute_execution_reward(
         reward -= config.protocol_error_penalty
     failed_calls = sum(1 for call in case.calls if call.status != "ok")
     exec_seconds = sum(call.execution_seconds for call in case.calls)
+    penalized_exec_seconds = max(0.0, exec_seconds - config.execution_grace_seconds)
     reward -= config.tool_error_penalty * failed_calls
     efficiency_penalty = (
         config.length_penalty_per_token * case.generated_tokens
-        + config.execution_penalty_per_second * exec_seconds
+        + config.execution_penalty_per_second * penalized_exec_seconds
     )
     if config.gate_efficiency_on_correct:
         if case.outcome == "correct":
@@ -222,6 +225,7 @@ def collect_trajectories(
     reward_config: RewardConfig = RewardConfig(),
     logit_processor: Callable[[tuple[int, ...], object], object] | None = None,
     prompt_mode: PromptMode = "neutral",
+    first_call_timeout_seconds: float | None = None,
     synchronize: Callable[[], None] | None = None,
 ) -> tuple[TrajectoryRecord, ...]:
     """Collect verified masked trajectories across tasks and rollouts."""
@@ -243,6 +247,13 @@ def collect_trajectories(
         raise ValueError("record_logprobs must be a boolean")
     if logit_processor is not None and not callable(logit_processor):
         raise ValueError("logit_processor must be callable or None")
+    if first_call_timeout_seconds is not None and (
+        isinstance(first_call_timeout_seconds, bool)
+        or not isinstance(first_call_timeout_seconds, (int, float))
+        or not math.isfinite(first_call_timeout_seconds)
+        or first_call_timeout_seconds <= 0.0
+    ):
+        raise ValueError("first_call_timeout_seconds must be a finite positive number")
     resolved_prompt_mode = _validate_prompt_mode(prompt_mode)
     languages = _validate_allowed_languages(allowed_languages)
     sync = make_device_synchronizer(model) if synchronize is None else synchronize
@@ -289,15 +300,58 @@ def collect_trajectories(
                 captured.append(session)
                 return session
 
+            rollout_single_exec = single_exec
+            rollout_lang_exec = lang_exec
+            if first_call_timeout_seconds is not None:
+                first_timeout = float(first_call_timeout_seconds)
+                call_counter = 0
+                if rollout_lang_exec is not None:
+                    base_lang_exec = rollout_lang_exec
+
+                    def _capped_lang_exec(
+                        lang: Language,
+                        code: str,
+                        timeout: float,
+                        _base=base_lang_exec,
+                    ) -> ExecutionResult:
+                        nonlocal call_counter
+                        call_counter += 1
+                        effective = (
+                            min(timeout, first_timeout)
+                            if call_counter == 1
+                            else timeout
+                        )
+                        return _base(lang, code, effective)
+
+                    rollout_lang_exec = _capped_lang_exec
+                elif rollout_single_exec is not None:
+                    base_single_exec = rollout_single_exec
+
+                    def _capped_single_exec(
+                        code: str,
+                        timeout: float = 20,
+                        _base=base_single_exec,
+                    ) -> ExecutionResult:
+                        nonlocal call_counter
+                        call_counter += 1
+                        effective = (
+                            min(timeout, first_timeout)
+                            if call_counter == 1
+                            else timeout
+                        )
+                        return _base(code, timeout=effective)
+
+                    rollout_single_exec = _capped_single_exec
+
             harness = EvaluationHarness(
                 tokenizer,
                 session_factory,
                 sync,
                 budgets=budgets,
-                executor=single_exec if single_exec is not None else execute_program,  # type: ignore[arg-type]
+                executor=rollout_single_exec if rollout_single_exec is not None else execute_program,  # type: ignore[arg-type]
                 tool_description=tool_description,
                 allowed_languages=languages,
-                language_executor=lang_exec,
+                language_executor=rollout_lang_exec,
                 prompt_mode=resolved_prompt_mode,
             )
             case = harness.run(task, path)
@@ -379,6 +433,84 @@ def filter_sft_trajectories(
         if max_calls is not None and len(record.calls) > max_calls:
             continue
         kept.append(record)
+    if top_k_per_case is None:
+        return tuple(kept)
+    by_case: dict[str, list[TrajectoryRecord]] = {}
+    for record in kept:
+        by_case.setdefault(record.case_id, []).append(record)
+    selected: list[TrajectoryRecord] = []
+    for group in by_case.values():
+        group.sort(
+            key=lambda r: (-r.reward, r.generated_tokens, r.elapsed_seconds)
+        )
+        selected.extend(group[:top_k_per_case])
+    return tuple(selected)
+
+
+def mask_failed_first_turn(record: TrajectoryRecord) -> TrajectoryRecord:
+    """Zero `loss_mask` across Turn 1's generated tokens so SFT learns only recovery."""
+    if not isinstance(record, TrajectoryRecord):
+        raise TypeError("record must be a TrajectoryRecord instance")
+    if not record.token_ids or record.generated_tokens == 0:
+        return record
+    start = record.prompt_tokens
+    n_tokens = len(record.loss_mask)
+    if start >= n_tokens or record.loss_mask[start] != 1:
+        return record
+    end = start
+    while end < n_tokens and record.loss_mask[end] == 1:
+        end += 1
+    masked_count = end - start
+    if masked_count <= 0 or masked_count >= record.generated_tokens:
+        return record
+    new_loss_mask = (
+        record.loss_mask[:start] + (0,) * masked_count + record.loss_mask[end:]
+    )
+    new_logprobs = (
+        record.token_logprobs[:start]
+        + (None,) * masked_count
+        + record.token_logprobs[end:]
+    )
+    return replace(
+        record,
+        loss_mask=new_loss_mask,
+        token_logprobs=new_logprobs,
+        prompt_tokens=record.prompt_tokens + masked_count,
+        generated_tokens=record.generated_tokens - masked_count,
+    )
+
+
+def filter_timeout_recovery_trajectories(
+    records: Sequence[TrajectoryRecord],
+    *,
+    recovery_language: Language | None = "c",
+    top_k_per_case: int | None = None,
+) -> tuple[TrajectoryRecord, ...]:
+    """Keep correct Turn-1 timeout -> Turn-2 recovery trajectories with Turn 1 masked."""
+    from neural_compiler.bridge.native import ALL_LANGUAGES
+
+    if recovery_language is not None and recovery_language not in ALL_LANGUAGES:
+        raise ValueError(f"Unsupported recovery_language: {recovery_language!r}")
+    if top_k_per_case is not None and (
+        type(top_k_per_case) is not int or top_k_per_case <= 0
+    ):
+        raise ValueError("top_k_per_case must be a positive integer or None")
+    kept: list[TrajectoryRecord] = []
+    for record in records:
+        if record.outcome != "correct" or len(record.calls) < 2:
+            continue
+        if record.calls[0].status != "timeout":
+            continue
+        if not any(
+            call.status == "ok"
+            and (recovery_language is None or call.language == recovery_language)
+            for call in record.calls[1:]
+        ):
+            continue
+        masked = mask_failed_first_turn(record)
+        if masked.generated_tokens <= 0 or masked.prompt_tokens == record.prompt_tokens:
+            continue
+        kept.append(masked)
     if top_k_per_case is None:
         return tuple(kept)
     by_case: dict[str, list[TrajectoryRecord]] = {}

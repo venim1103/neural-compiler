@@ -551,3 +551,47 @@ def test_harness_multi_tier_dispatch_and_syntax_error_recovery(
             lambda: None,
             allowed_languages=("python", "c"),
         )
+
+
+def test_timeout_response_injects_c_escalation_hint_only_for_multitier_non_c(
+    tokenizer,
+) -> None:
+    multi = QwenToolProtocol(tokenizer, allowed_languages=("python", "c", "dsl"))
+    timeout_res = ExecutionResult("timeout", "", "CPU time limit exceeded", None)
+
+    py_payload = response_payload(
+        multi, multi.response_ids(ToolCall("while True: pass", "python"), timeout_res)
+    )
+    assert "retry with language='c'" in py_payload["stderr"]
+    assert "CPU time limit exceeded" in py_payload["stderr"]
+
+    dsl_payload = response_payload(
+        multi,
+        multi.response_ids(
+            ToolCall("print(1)", "dsl"), ExecutionResult("timeout", "", "", None)
+        ),
+    )
+    assert "retry with language='c'" in dsl_payload["stderr"]
+
+    # Do not hint when already running C or when status is not timeout.
+    c_payload = response_payload(
+        multi, multi.response_ids(ToolCall("int main(){return 0;}", "c"), timeout_res)
+    )
+    assert "retry with language='c'" not in c_payload["stderr"]
+
+    err_payload = response_payload(
+        multi,
+        multi.response_ids(
+            ToolCall("1/0", "python"),
+            ExecutionResult("runtime_error", "", "ZeroDivisionError", 1),
+        ),
+    )
+    assert "retry with language='c'" not in err_payload["stderr"]
+
+    # Single-tier Python protocol must remain untouched on timeout.
+    py_only = QwenToolProtocol(tokenizer, allowed_languages=("python",))
+    py_only_payload = response_payload(
+        py_only,
+        py_only.response_ids(ToolCall("while True: pass", "python"), timeout_res),
+    )
+    assert "retry with language='c'" not in py_only_payload["stderr"]

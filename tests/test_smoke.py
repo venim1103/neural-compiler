@@ -908,9 +908,110 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     probe_tokens = shlex.split(probe_lines[0])
     assert probe_tokens[probe_tokens.index("--max-tasks-per-family") + 1] == "4"
     assert probe_tokens[probe_tokens.index("--num-rollouts") + 1] == "1"
+    assert probe_tokens[probe_tokens.index("--temperature") + 1] == "0.0"
     assert probe_tokens[probe_tokens.index("--languages") + 1] == "python,c,dsl"
     assert probe_tokens[probe_tokens.index("--path") + 1] == "current_best"
     assert "--lora" in probe_tokens
+
+    # 3e. v6 dry-run: dev-per-family, compute_bound_dev, exec-grace-seconds,
+    #     collect-timeout-recovery, router_plan, and greedy sft_router_probe.
+    v6_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--run-dir",
+            str(run_dir),
+            "--stages",
+            "cohorts,collect,sft,sft_router_probe,grpo,router_eval",
+            "--dev-families",
+            "core,compute_bound_dev",
+            "--eval-families",
+            "held_out,totient_sum",
+            "--dev-per-family",
+            "16",
+            "--per-family",
+            "20",
+            "--prompt-mode",
+            "router_plan",
+            "--sft-languages",
+            "dsl,c,python",
+            "--router-sft",
+            "--collect-timeout-recovery",
+            "--recovery-first-call-timeout",
+            "1.5",
+            "--recovery-max-tasks-per-family",
+            "3",
+            "--routing-token-weight",
+            "25.0",
+            "--sft-probe-temperature",
+            "0.0",
+            "--grpo-languages",
+            "python,c,dsl",
+            "--length-penalty",
+            "0.0",
+            "--exec-penalty",
+            "0.25",
+            "--exec-grace-seconds",
+            "0.25",
+            "--gate-efficiency-on-correct",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert v6_dry.returncode == 0, v6_dry.stderr
+    v6_dev_lines = [
+        line
+        for line in v6_dry.stdout.splitlines()
+        if "--export-tasks" in line and "export_dev.json" in line
+    ]
+    v6_eval_lines = [
+        line
+        for line in v6_dry.stdout.splitlines()
+        if "--export-tasks" in line and "export_eval.json" in line
+    ]
+    assert len(v6_dev_lines) == 1 and len(v6_eval_lines) == 1, v6_dry.stdout
+    v6_dev_toks = shlex.split(v6_dev_lines[0])
+    v6_eval_toks = shlex.split(v6_eval_lines[0])
+    assert v6_dev_toks[v6_dev_toks.index("--families") + 1] == "core,compute_bound_dev"
+    assert v6_dev_toks[v6_dev_toks.index("--per-family") + 1] == "16"
+    assert v6_eval_toks[v6_eval_toks.index("--families") + 1] == "held_out,totient_sum"
+    assert v6_eval_toks[v6_eval_toks.index("--per-family") + 1] == "20"
+
+    v6_rec_lines = [
+        line
+        for line in v6_dry.stdout.splitlines()
+        if "--collect-trajectories" in line and "--timeout-recovery-only" in line
+    ]
+    assert len(v6_rec_lines) == 1, v6_dry.stdout
+    v6_rec_toks = shlex.split(v6_rec_lines[0])
+    assert v6_rec_toks[v6_rec_toks.index("--prompt-mode") + 1] == "router_plan"
+    assert v6_rec_toks[v6_rec_toks.index("--force-language") + 1] == "python"
+    assert v6_rec_toks[v6_rec_toks.index("--retry-language") + 1] == "c"
+    assert v6_rec_toks[v6_rec_toks.index("--first-call-timeout") + 1] == "1.5"
+    assert v6_rec_toks[v6_rec_toks.index("--max-tasks-per-family") + 1] == "3"
+    assert v6_rec_toks[v6_rec_toks.index("--exec-grace-seconds") + 1] == "0.25"
+    assert v6_rec_toks[v6_rec_toks.index("--top-k-per-case") + 1] == "1"
+
+    v6_merge_lines = [
+        line for line in v6_dry.stdout.splitlines() if "--merge-trajectories" in line
+    ]
+    assert len(v6_merge_lines) == 2, v6_dry.stdout
+    assert "sft_trajectories.best.jsonl" in v6_merge_lines[1]
+    assert "sft_trajectories.timeout_recovery.jsonl" in v6_merge_lines[1]
+
+    v6_probe_lines = [
+        line
+        for line in v6_dry.stdout.splitlines()
+        if "--collect-trajectories" in line and "sft_router_probe.jsonl" in line
+    ]
+    assert len(v6_probe_lines) == 1, v6_dry.stdout
+    v6_probe_toks = shlex.split(v6_probe_lines[0])
+    assert v6_probe_toks[v6_probe_toks.index("--temperature") + 1] == "0.0"
+    assert v6_probe_toks[v6_probe_toks.index("--exec-grace-seconds") + 1] == "0.25"
+    assert v6_probe_toks[v6_probe_toks.index("--prompt-mode") + 1] == "router_plan"
 
     # 3d. Offline verification of sft_router_probe per-family logging & --require-multitier-sft gate.
     probe_dir = tmp_path / "probe_gate_run"
@@ -1016,6 +1117,42 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert eval_log["tasks"] == 10
     assert eval_log["task_overlap"]["overlapping_families"] == []
 
+    # 4b. Offline v6 cohorts: core,compute_bound_dev (--dev-per-family 1) vs held_out,totient_sum (--per-family 2).
+    v6_cohort_dir = tmp_path / "v6_cohort_run"
+    v6_cohort_proc = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--run-dir",
+            str(v6_cohort_dir),
+            "--stages",
+            "cohorts",
+            "--dev-families",
+            "core,compute_bound_dev",
+            "--eval-families",
+            "held_out,totient_sum",
+            "--dev-per-family",
+            "1",
+            "--per-family",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert v6_cohort_proc.returncode == 0, v6_cohort_proc.stderr
+    v6_dev_log = json.loads(
+        (v6_cohort_dir / "logs" / "export_dev.json").read_text(encoding="utf-8")
+    )
+    v6_eval_log = json.loads(
+        (v6_cohort_dir / "logs" / "export_eval.json").read_text(encoding="utf-8")
+    )
+    assert v6_dev_log["tasks"] == 11
+    assert v6_eval_log["tasks"] == 12
+    assert v6_eval_log["task_overlap"]["overlapping_families"] == []
+    assert v6_eval_log["task_overlap"]["overlapping_case_ids"] == []
+
     # 5. Multi-worker 2xT4 sharding + explicit container sandbox dry-run & guards.
     sharded_dry = subprocess.run(
         [
@@ -1056,6 +1193,12 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
         ["--grpo-adv-std-floor", "-0.1"],
         ["--routing-token-weight", "0.5"],
         ["--sft-probe-per-family", "0"],
+        ["--dev-per-family", "0"],
+        ["--exec-grace-seconds", "-0.1"],
+        ["--sft-probe-temperature", "-0.5"],
+        ["--recovery-first-call-timeout", "0"],
+        ["--recovery-max-tasks-per-family", "0"],
+        ["--sft-languages", "python", "--collect-timeout-recovery"],
     ):
         bad_run = subprocess.run(
             [bash, str(script), "--dry-run", *bad_flag],
@@ -1153,13 +1296,25 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "--sft-top-k-per-case",
         'SFT_LR = "1e-5"',
         "ROUTING_TOKEN_WEIGHT = 1.0",
+        "DEV_PER_FAMILY = 0",
+        "COLLECT_TIMEOUT_RECOVERY = False",
+        "RECOVERY_FIRST_CALL_TIMEOUT = 2.0",
+        "RECOVERY_MAX_TASKS_PER_FAMILY = 4",
         "RUN_SFT_ROUTER_PROBE = False",
         "SFT_PROBE_PER_FAMILY = 4",
+        "SFT_PROBE_TEMPERATURE = 0.0",
         "REQUIRE_MULTITIER_SFT = False",
+        "EXEC_GRACE_SECONDS = 0.0",
         "sft_router_probe",
+        "--dev-per-family",
+        "--exec-grace-seconds",
+        "--sft-probe-temperature",
+        "--collect-timeout-recovery",
         "--routing-token-weight",
         "--sft-probe-per-family",
         "--require-multitier-sft",
+        "collect_sft_best.json",
+        "collect_sft_timeout_recovery.json",
         "route_w=",
         "GRPO_ITERATIONS = 4",
         'GRPO_LR = "5e-6"',
@@ -1283,25 +1438,26 @@ def test_benchmark_serving_dry_run_accepts_router_prompt_mode() -> None:
     import sys
 
     script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_serving.py"
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "--model",
-            "/tmp/fake-model",
-            "--prompt-mode",
-            "router",
-            "--per-family",
-            "1",
-            "--dry-run",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    plan = json.loads(result.stdout)
-    assert plan["dry_run"] is True
-    assert plan["environment"]["prompt_mode"] == "router"
+    for mode in ("router", "router_plan"):
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--model",
+                "/tmp/fake-model",
+                "--prompt-mode",
+                mode,
+                "--per-family",
+                "1",
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        plan = json.loads(result.stdout)
+        assert plan["dry_run"] is True
+        assert plan["environment"]["prompt_mode"] == mode
 
 

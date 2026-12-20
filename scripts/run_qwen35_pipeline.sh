@@ -26,6 +26,7 @@ RUN_DIR="${REPO_ROOT}/.runs/qwen35_4b"
 DTYPE="bfloat16"
 DEVICE_MAP="cuda"
 PER_FAMILY=20
+DEV_PER_FAMILY=""
 DEV_FAMILIES="core"
 EVAL_FAMILIES="held_out"
 DEV_SEED=0
@@ -56,7 +57,11 @@ SFT_GRAD_ACCUM=4
 SFT_LR="5e-5"
 ROUTING_TOKEN_WEIGHT="1.0"
 SFT_PROBE_PER_FAMILY=4
+SFT_PROBE_TEMPERATURE="0.0"
 REQUIRE_MULTITIER_SFT=0
+COLLECT_TIMEOUT_RECOVERY=0
+RECOVERY_FIRST_CALL_TIMEOUT="2.0"
+RECOVERY_MAX_TASKS_PER_FAMILY=4
 
 GRPO_ITERATIONS=5
 GRPO_TASKS_PER_ITER=8
@@ -67,6 +72,7 @@ GRPO_LANGUAGES="python,c"
 ROUTER_LANGUAGES="python,c,dsl"
 LENGTH_PENALTY="0.0"
 EXEC_PENALTY="0.0"
+EXEC_GRACE_SECONDS="0.0"
 GATE_EFFICIENCY_ON_CORRECT=0
 KL_BETA="0.02"
 CLIP_EPS="0.2"
@@ -111,7 +117,8 @@ Core options:
   -h, --help                    Show this help message and exit
 
 Cohort & budget options:
-  --per-family N                Tasks per synthetic family (default: 20 => 100 dev + 100 eval)
+  --per-family N                Tasks per synthetic family for eval (and dev unless --dev-per-family is set; default: 20)
+  --dev-per-family N            Optional override for tasks per family in Stage 1 dev cohort (default: same as --per-family)
   --dev-families LIST           Preset/family mix for Stage 1 dev cohort (default: core)
   --eval-families LIST          Preset/family mix for Stage 1 eval cohort (default: held_out)
   --dev-seed N                  Seed for dev cohort (default: 0)
@@ -124,7 +131,7 @@ Cohort & budget options:
   --baseline-best-lang LANG     current_best language for baseline/eval (default: c)
   --compiler COMPILER           C compiler inside jail: gcc|tcc (default: tcc)
   --sandbox MODE                Sandbox backend: bwrap (default) | container (explicit opt-in)
-  --prompt-mode MODE            System prompt style: neutral|compiler|router (default: neutral)
+  --prompt-mode MODE            System prompt style: neutral|compiler|router|router_plan (default: neutral)
   --num-workers N               Data-parallel GPU workers for Stages 2/3/6/7 (default: 1)
   --worker-stagger-seconds SEC  Delay between launching parallel GPU workers (default: 15)
   --constrain-tool-syntax       Enable ToolCallSyntaxConstraint during baseline/collect/grpo/eval
@@ -143,7 +150,11 @@ Training options:
   --sft-lr FLOAT                SFT learning rate (default: 5e-5)
   --routing-token-weight FLOAT  Loss weight multiplier (>= 1.0) on <parameter=language> tokens in Stage 4 SFT (default: 1.0)
   --sft-probe-per-family N      Max dev tasks per family for opt-in sft_router_probe stage (default: 4)
+  --sft-probe-temperature FLOAT Sampling temperature for sft_router_probe (default: 0.0 greedy)
   --require-multitier-sft       Fail fast in sft_router_probe if fewer than 2 tiers are called
+  --collect-timeout-recovery    Opt-in: collect masked Turn-1 python timeout -> Turn-2 C recovery SFT trajectories in Stage 3
+  --recovery-first-call-timeout SEC  Call-1 timeout cap in seconds for --collect-timeout-recovery (default: 2.0)
+  --recovery-max-tasks-per-family N  Max dev tasks per family sampled for --collect-timeout-recovery (default: 4)
   --grpo-iterations N           Online GRPO outer iterations (default: 5)
   --grpo-tasks-per-iter N       Tasks sampled per GRPO iteration (default: 8)
   --grpo-batch-size N           GRPO microbatch size (default: 4)
@@ -153,6 +164,7 @@ Training options:
   --router-languages LIST       Comma-separated languages for opt-in router_eval (default: python,c,dsl)
   --length-penalty FLOAT        Per-generated-token reward penalty for collect/GRPO (default: 0.0)
   --exec-penalty FLOAT          Per-second tool execution reward penalty for collect/GRPO (default: 0.0)
+  --exec-grace-seconds FLOAT    Grace threshold (s) subtracted from exec time before --exec-penalty (default: 0.0)
   --gate-efficiency-on-correct  Apply length/exec penalties only on correct rollouts (capped at 0.5*correct_reward)
   --kl-beta FLOAT               GRPO reference KL weight (default: 0.02)
   --clip-eps FLOAT              GRPO clip epsilon (default: 0.2)
@@ -180,6 +192,7 @@ while [[ $# -gt 0 ]]; do
         --dtype) require_value "$1" "$#"; DTYPE="$2"; shift 2 ;;
         --device-map) require_value "$1" "$#"; DEVICE_MAP="$2"; shift 2 ;;
         --per-family) require_value "$1" "$#"; PER_FAMILY="$2"; shift 2 ;;
+        --dev-per-family) require_value "$1" "$#"; DEV_PER_FAMILY="$2"; shift 2 ;;
         --dev-families) require_value "$1" "$#"; DEV_FAMILIES="$2"; shift 2 ;;
         --eval-families) require_value "$1" "$#"; EVAL_FAMILIES="$2"; shift 2 ;;
         --dev-seed) require_value "$1" "$#"; DEV_SEED="$2"; shift 2 ;;
@@ -207,7 +220,11 @@ while [[ $# -gt 0 ]]; do
         --sft-lr) require_value "$1" "$#"; SFT_LR="$2"; shift 2 ;;
         --routing-token-weight) require_value "$1" "$#"; ROUTING_TOKEN_WEIGHT="$2"; shift 2 ;;
         --sft-probe-per-family) require_value "$1" "$#"; SFT_PROBE_PER_FAMILY="$2"; shift 2 ;;
+        --sft-probe-temperature) require_value "$1" "$#"; SFT_PROBE_TEMPERATURE="$2"; shift 2 ;;
         --require-multitier-sft) REQUIRE_MULTITIER_SFT=1; shift ;;
+        --collect-timeout-recovery) COLLECT_TIMEOUT_RECOVERY=1; shift ;;
+        --recovery-first-call-timeout) require_value "$1" "$#"; RECOVERY_FIRST_CALL_TIMEOUT="$2"; shift 2 ;;
+        --recovery-max-tasks-per-family) require_value "$1" "$#"; RECOVERY_MAX_TASKS_PER_FAMILY="$2"; shift 2 ;;
         --grpo-iterations) require_value "$1" "$#"; GRPO_ITERATIONS="$2"; shift 2 ;;
         --grpo-tasks-per-iter) require_value "$1" "$#"; GRPO_TASKS_PER_ITER="$2"; shift 2 ;;
         --grpo-batch-size) require_value "$1" "$#"; GRPO_BATCH_SIZE="$2"; shift 2 ;;
@@ -217,6 +234,7 @@ while [[ $# -gt 0 ]]; do
         --router-languages) require_value "$1" "$#"; ROUTER_LANGUAGES="$2"; shift 2 ;;
         --length-penalty) require_value "$1" "$#"; LENGTH_PENALTY="$2"; shift 2 ;;
         --exec-penalty) require_value "$1" "$#"; EXEC_PENALTY="$2"; shift 2 ;;
+        --exec-grace-seconds) require_value "$1" "$#"; EXEC_GRACE_SECONDS="$2"; shift 2 ;;
         --gate-efficiency-on-correct) GATE_EFFICIENCY_ON_CORRECT=1; shift ;;
         --kl-beta) require_value "$1" "$#"; KL_BETA="$2"; shift 2 ;;
         --clip-eps) require_value "$1" "$#"; CLIP_EPS="$2"; shift 2 ;;
@@ -261,10 +279,16 @@ if [[ ! "$WORKER_STAGGER_SECONDS" =~ ^[0-9]+$ ]]; then
     exit 2
 fi
 
-if [[ "$PROMPT_MODE" != "neutral" && "$PROMPT_MODE" != "compiler" && "$PROMPT_MODE" != "router" ]]; then
-    printf 'Error: unsupported --prompt-mode %s (valid: neutral, compiler, router)\n' "$PROMPT_MODE" >&2
+if [[ "$PROMPT_MODE" != "neutral" && "$PROMPT_MODE" != "compiler" && "$PROMPT_MODE" != "router" && "$PROMPT_MODE" != "router_plan" ]]; then
+    printf 'Error: unsupported --prompt-mode %s (valid: neutral, compiler, router, router_plan)\n' "$PROMPT_MODE" >&2
     exit 2
 fi
+
+if [[ -n "$DEV_PER_FAMILY" && ! "$DEV_PER_FAMILY" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Error: unsupported --dev-per-family %s (must be a positive integer)\n' "$DEV_PER_FAMILY" >&2
+    exit 2
+fi
+EFFECTIVE_DEV_PER_FAMILY="${DEV_PER_FAMILY:-$PER_FAMILY}"
 
 if [[ -z "$DEV_FAMILIES" || "$DEV_FAMILIES" == ,* || "$DEV_FAMILIES" == *, || "$DEV_FAMILIES" == *,,* ]]; then
     printf 'Error: invalid --dev-families %s\n' "$DEV_FAMILIES" >&2
@@ -291,6 +315,21 @@ if [[ ! "$SFT_PROBE_PER_FAMILY" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 
+if [[ ! "$SFT_PROBE_TEMPERATURE" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]]; then
+    printf 'Error: unsupported --sft-probe-temperature %s (must be a finite nonnegative number)\n' "$SFT_PROBE_TEMPERATURE" >&2
+    exit 2
+fi
+
+if [[ ! "$RECOVERY_FIRST_CALL_TIMEOUT" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]] || ! "$PYTHON_BIN" -c 'import math, sys; v = float(sys.argv[1]); sys.exit(0 if math.isfinite(v) and v > 0.0 else 1)' "$RECOVERY_FIRST_CALL_TIMEOUT"; then
+    printf 'Error: unsupported --recovery-first-call-timeout %s (must be a finite positive number)\n' "$RECOVERY_FIRST_CALL_TIMEOUT" >&2
+    exit 2
+fi
+
+if [[ ! "$RECOVERY_MAX_TASKS_PER_FAMILY" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Error: unsupported --recovery-max-tasks-per-family %s (must be a positive integer)\n' "$RECOVERY_MAX_TASKS_PER_FAMILY" >&2
+    exit 2
+fi
+
 if [[ -z "$SFT_LANGUAGES" || "$SFT_LANGUAGES" == ,* || "$SFT_LANGUAGES" == *, || "$SFT_LANGUAGES" == *,,* ]]; then
     printf 'Error: invalid --sft-languages %s (must be comma-separated list from: python,c,asm,wat,hex,dsl)\n' "$SFT_LANGUAGES" >&2
     exit 2
@@ -309,6 +348,22 @@ done
 if [[ "$ROUTER_SFT" -eq 1 && ${#SFT_LANG_LIST[@]} -lt 2 ]]; then
     printf 'Error: --router-sft requires at least two languages in --sft-languages (got: %s)\n' "$SFT_LANGUAGES" >&2
     exit 2
+fi
+
+if [[ "$COLLECT_TIMEOUT_RECOVERY" -eq 1 ]]; then
+    has_py_sft=0
+    has_c_sft=0
+    for lang in "${SFT_LANG_LIST[@]}"; do
+        if [[ "$lang" == "python" ]]; then
+            has_py_sft=1
+        elif [[ "$lang" == "c" ]]; then
+            has_c_sft=1
+        fi
+    done
+    if [[ "$has_py_sft" -ne 1 || "$has_c_sft" -ne 1 ]]; then
+        printf 'Error: --collect-timeout-recovery requires both python and c in --sft-languages (got: %s)\n' "$SFT_LANGUAGES" >&2
+        exit 2
+    fi
 fi
 
 if [[ -z "$GRPO_LANGUAGES" || "$GRPO_LANGUAGES" == ,* || "$GRPO_LANGUAGES" == *, || "$GRPO_LANGUAGES" == *,,* ]]; then
@@ -348,6 +403,11 @@ fi
 
 if [[ ! "$EXEC_PENALTY" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]]; then
     printf 'Error: unsupported --exec-penalty %s (must be a finite nonnegative number)\n' "$EXEC_PENALTY" >&2
+    exit 2
+fi
+
+if [[ ! "$EXEC_GRACE_SECONDS" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]]; then
+    printf 'Error: unsupported --exec-grace-seconds %s (must be a finite nonnegative number)\n' "$EXEC_GRACE_SECONDS" >&2
     exit 2
 fi
 
@@ -640,6 +700,9 @@ if [[ "$GRADIENT_CHECKPOINTING" -eq 1 ]]; then
 fi
 
 REWARD_GATE_FLAGS=()
+if [[ "$EXEC_GRACE_SECONDS" != "0.0" && "$EXEC_GRACE_SECONDS" != "0" ]]; then
+    REWARD_GATE_FLAGS+=(--exec-grace-seconds "$EXEC_GRACE_SECONDS")
+fi
 if [[ "$GATE_EFFICIENCY_ON_CORRECT" -eq 1 ]]; then
     REWARD_GATE_FLAGS+=(--gate-efficiency-on-correct)
 fi
@@ -788,7 +851,7 @@ if stage_enabled cohorts; then
         run_cli_logged "${LOG_DIR}/export_dev.json" \
             --export-tasks "$DEV_TASKS" \
             --families "$DEV_FAMILIES" \
-            --per-family "$PER_FAMILY" \
+            --per-family "$EFFECTIVE_DEV_PER_FAMILY" \
             --seed "$DEV_SEED"
         run_cli_logged "${LOG_DIR}/export_eval.json" \
             --export-tasks "$EVAL_TASKS" \
@@ -912,13 +975,60 @@ if stage_enabled collect; then
         elif [[ "$ROUTER_SFT" -eq 1 ]]; then
             SFT_MERGE_TOPK_FLAGS+=(--top-k-per-case 1)
         fi
-        run_cli_logged "${LOG_DIR}/collect_sft.json" \
-            --merge-trajectories "${SFT_LANG_OUTS[@]}" \
-            --eval-tasks "$DEV_TASKS" \
-            "${SFT_MERGE_TOPK_FLAGS[@]+"${SFT_MERGE_TOPK_FLAGS[@]}"}" \
-            --output "$SFT_TRAJ"
-        if [[ "$DRY_RUN" -eq 0 ]]; then
-            rm -f "${SFT_LANG_OUTS[@]}"
+        if [[ "$COLLECT_TIMEOUT_RECOVERY" -eq 1 ]]; then
+            SFT_BEST_TRAJ="${SFT_TRAJ%.jsonl}.best.jsonl"
+            SFT_RECOVERY_TRAJ="${SFT_TRAJ%.jsonl}.timeout_recovery.jsonl"
+            run_cli_logged "${LOG_DIR}/collect_sft_best.json" \
+                --merge-trajectories "${SFT_LANG_OUTS[@]}" \
+                --eval-tasks "$DEV_TASKS" \
+                "${SFT_MERGE_TOPK_FLAGS[@]+"${SFT_MERGE_TOPK_FLAGS[@]}"}" \
+                --output "$SFT_BEST_TRAJ"
+            if [[ "$RESUME" -eq 1 && "$DRY_RUN" -eq 0 && -f "$SFT_RECOVERY_TRAJ" && -s "${LOG_DIR}/collect_sft_timeout_recovery.json" ]]; then
+                printf 'Skipping timeout recovery collect (--resume): %s already exists.\n' "$SFT_RECOVERY_TRAJ"
+            else
+                if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+                    rm -f "$SFT_RECOVERY_TRAJ"
+                fi
+                run_sharded_collect \
+                    "${LOG_DIR}/collect_sft_timeout_recovery.json" \
+                    "$SFT_RECOVERY_TRAJ" \
+                    --collect-trajectories "$DEV_TASKS" \
+                    "${COMMON_MODEL_FLAGS[@]}" \
+                    "${COMMON_BUDGET_FLAGS[@]}" \
+                    "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+                    --languages "$SFT_LANGUAGES" \
+                    --force-language python \
+                    --retry-language c \
+                    --first-call-timeout "$RECOVERY_FIRST_CALL_TIMEOUT" \
+                    --max-tasks-per-family "$RECOVERY_MAX_TASKS_PER_FAMILY" \
+                    --path current_best \
+                    --compiler "$C_COMPILER" \
+                    --length-penalty "$LENGTH_PENALTY" \
+                    --exec-penalty "$EXEC_PENALTY" \
+                    "${REWARD_GATE_FLAGS[@]+"${REWARD_GATE_FLAGS[@]}"}" \
+                    --num-rollouts 1 \
+                    --temperature "$TEMPERATURE" \
+                    --top-p "$TOP_P" \
+                    --seed "$(( TRAIN_SEED + 90000 ))" \
+                    --timeout-recovery-only \
+                    --top-k-per-case 1
+            fi
+            run_cli_logged "${LOG_DIR}/collect_sft.json" \
+                --merge-trajectories "$SFT_BEST_TRAJ" "$SFT_RECOVERY_TRAJ" \
+                --eval-tasks "$DEV_TASKS" \
+                --output "$SFT_TRAJ"
+            if [[ "$DRY_RUN" -eq 0 ]]; then
+                rm -f "${SFT_LANG_OUTS[@]}" "$SFT_BEST_TRAJ" "$SFT_RECOVERY_TRAJ"
+            fi
+        else
+            run_cli_logged "${LOG_DIR}/collect_sft.json" \
+                --merge-trajectories "${SFT_LANG_OUTS[@]}" \
+                --eval-tasks "$DEV_TASKS" \
+                "${SFT_MERGE_TOPK_FLAGS[@]+"${SFT_MERGE_TOPK_FLAGS[@]}"}" \
+                --output "$SFT_TRAJ"
+            if [[ "$DRY_RUN" -eq 0 ]]; then
+                rm -f "${SFT_LANG_OUTS[@]}"
+            fi
         fi
     fi
 fi
@@ -994,7 +1104,7 @@ if stage_enabled sft_eval; then
 fi
 
 if stage_enabled sft_router_probe; then
-    log_section "Stage 4c (opt-in): Post-SFT dev tier-distribution probe (${GRPO_LANGUAGES}, <=${SFT_PROBE_PER_FAMILY}/family)"
+    log_section "Stage 4c (opt-in): Post-SFT dev tier-distribution probe (${GRPO_LANGUAGES}, <=${SFT_PROBE_PER_FAMILY}/family, temp=${SFT_PROBE_TEMPERATURE})"
     if [[ "$RESUME" -eq 1 && -s "$SFT_ROUTER_PROBE_TRAJ" && -s "${LOG_DIR}/sft_router_probe.json" ]]; then
         printf 'Skipping sft_router_probe (--resume): %s already exists.\n' "$SFT_ROUTER_PROBE_TRAJ"
     else
@@ -1024,7 +1134,7 @@ if stage_enabled sft_router_probe; then
             "${REWARD_GATE_FLAGS[@]+"${REWARD_GATE_FLAGS[@]}"}" \
             --max-tasks-per-family "$SFT_PROBE_PER_FAMILY" \
             --num-rollouts 1 \
-            --temperature "$TEMPERATURE" \
+            --temperature "$SFT_PROBE_TEMPERATURE" \
             --top-p "$TOP_P" \
             --seed "$TRAIN_SEED"
     fi

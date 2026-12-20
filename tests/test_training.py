@@ -1757,11 +1757,102 @@ def test_routing_token_weight_sft_loss_backward_training_and_cli(
             ],
             "--max-tasks-per-family must be a positive integer",
         ),
+        (
+            ["--version", "--exec-grace-seconds", "0.25"],
+            "--exec-grace-seconds requires --collect-trajectories or --train-online-grpo",
+        ),
+        (
+            ["--version", "--retry-language", "c"],
+            "--retry-language requires --collect-trajectories",
+        ),
+        (
+            [
+                "--collect-trajectories",
+                str(tasks_file),
+                "--model",
+                "/m",
+                "--output",
+                str(probe_out),
+                "--retry-language",
+                "c",
+            ],
+            "--retry-language requires --force-language",
+        ),
+        (
+            [
+                "--collect-trajectories",
+                str(tasks_file),
+                "--model",
+                "/m",
+                "--output",
+                str(probe_out),
+                "--first-call-timeout",
+                "0",
+            ],
+            "--first-call-timeout must be a finite positive number",
+        ),
+        (
+            [
+                "--collect-trajectories",
+                str(tasks_file),
+                "--model",
+                "/m",
+                "--output",
+                str(probe_out),
+                "--sft-only",
+                "--timeout-recovery-only",
+            ],
+            "--timeout-recovery-only cannot be combined with --sft-only",
+        ),
     ):
         with pytest.raises(SystemExit) as exc:
             main(argv)
         assert exc.value.code == 2
         assert expected in capsys.readouterr().err
+
+    # 6. CLI --collect-trajectories with v6 timeout-recovery + exec-grace + router_plan wiring.
+    captured_collect_kwargs: dict[str, object] = {}
+
+    def _fake_recovery_collect(tasks, *args, **kwargs):
+        captured_collect_kwargs.update(kwargs)
+        return ()
+
+    monkeypatch.setattr(eval_pkg, "collect_trajectories", _fake_recovery_collect)
+    rec_out = tmp_path / "timeout_recovery.jsonl"
+    rc_rec = main(
+        [
+            "--collect-trajectories",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(rec_out),
+            "--languages",
+            "python,c,dsl",
+            "--force-language",
+            "python",
+            "--retry-language",
+            "c",
+            "--first-call-timeout",
+            "1.5",
+            "--exec-penalty",
+            "0.25",
+            "--exec-grace-seconds",
+            "0.25",
+            "--gate-efficiency-on-correct",
+            "--prompt-mode",
+            "router_plan",
+            "--timeout-recovery-only",
+            "--top-k-per-case",
+            "1",
+        ]
+    )
+    assert rc_rec == 0
+    rec_payload = json.loads(capsys.readouterr().out)
+    assert rec_payload["reward_config"]["execution_grace_seconds"] == 0.25
+    assert captured_collect_kwargs["first_call_timeout_seconds"] == 1.5
+    assert captured_collect_kwargs["prompt_mode"] == "router_plan"
+    assert captured_collect_kwargs["logit_processor"].retry_language == "c"  # type: ignore[union-attr]
 
 
 

@@ -341,6 +341,200 @@ def _sample_divisor_sum_prefix(
     return (n, modulus), task
 
 
+def _mobius_sum(n: int) -> int:
+    """Exact Mertens function sum_{k=1}^n mu(k) via linear sieve + Dirichlet hyperbola."""
+    if n <= 0:
+        return 0
+    if n == 1:
+        return 1
+    limit = min(n, max(4096, int(round(n ** (2.0 / 3.0)))))
+    mu = [0] * (limit + 1)
+    is_comp = bytearray(limit + 1)
+    primes: list[int] = []
+    mu[1] = 1
+    for i in range(2, limit + 1):
+        if not is_comp[i]:
+            primes.append(i)
+            mu[i] = -1
+        for p in primes:
+            ip = i * p
+            if ip > limit:
+                break
+            is_comp[ip] = 1
+            if i % p == 0:
+                mu[ip] = 0
+                break
+            mu[ip] = -mu[i]
+    prefix = [0] * (limit + 1)
+    running = 0
+    for i in range(1, limit + 1):
+        running += mu[i]
+        prefix[i] = running
+    if n <= limit:
+        return prefix[n]
+
+    cache: dict[int, int] = {}
+
+    def _solve(m: int) -> int:
+        if m <= limit:
+            return prefix[m]
+        cached = cache.get(m)
+        if cached is not None:
+            return cached
+        total = 1
+        d = 2
+        while d <= m:
+            q = m // d
+            r = m // q
+            total -= (r - d + 1) * _solve(q)
+            d = r + 1
+        cache[m] = total
+        return total
+
+    return _solve(n)
+
+
+def _sample_mobius_sum(
+    rng: random.Random, case_id: str, family: str
+) -> tuple[tuple[int, ...], Task]:
+    n = rng.randrange(1_000_000, 3_000_001)
+    expected = _mobius_sum(n)
+    task = Task(
+        case_id=case_id,
+        family=family,
+        prompt=(
+            f"With mu(k) denoting the Mobius function, compute the Mertens sum "
+            f"sum_(k=1..{n}) mu(k)."
+        ),
+        checker=IntegerChecker(expected),
+    )
+    return (n,), task
+
+
+def _divisor_count_prefix(n: int) -> int:
+    """Exact sum_{k=1}^n d(k) via Dirichlet hyperbola identity."""
+    if n <= 0:
+        return 0
+    s = math.isqrt(n)
+    return 2 * sum(n // k for k in range(1, s + 1)) - s * s
+
+
+def _sample_divisor_count_prefix(
+    rng: random.Random, case_id: str, family: str
+) -> tuple[tuple[int, ...], Task]:
+    n = rng.randrange(5_000_000, 20_000_001)
+    expected = _divisor_count_prefix(n)
+    task = Task(
+        case_id=case_id,
+        family=family,
+        prompt=(
+            f"With d(k) denoting the number of positive divisors of k, "
+            f"compute sum_(k=1..{n}) d(k)."
+        ),
+        checker=IntegerChecker(expected),
+    )
+    return (n,), task
+
+
+def _prime_factor_count_sum(n: int) -> int:
+    """Exact sum_{k=2}^n omega(k) = sum_{p <= n} floor(n / p) via odd bytearray sieve."""
+    if n < 2:
+        return 0
+    if n == 2:
+        return 1
+    size = (n - 1) // 2
+    sieve = bytearray(b"\x01") * size
+    limit = math.isqrt(n)
+    for i in range((limit - 3) // 2 + 1):
+        if sieve[i]:
+            p = 2 * i + 3
+            start = (p * p - 3) // 2
+            sieve[start::p] = bytearray(((size - 1 - start) // p) + 1)
+    return (n // 2) + sum(n // p for p in compress(range(3, n + 1, 2), sieve))
+
+
+def _sample_prime_factor_count_sum(
+    rng: random.Random, case_id: str, family: str
+) -> tuple[tuple[int, ...], Task]:
+    n = rng.randrange(2_000_000, 6_000_001)
+    expected = _prime_factor_count_sum(n)
+    task = Task(
+        case_id=case_id,
+        family=family,
+        prompt=(
+            f"With omega(k) denoting the number of distinct prime factors of k, "
+            f"compute sum_(k=2..{n}) omega(k)."
+        ),
+        checker=IntegerChecker(expected),
+    )
+    return (n,), task
+
+
+def _tribonacci_mod(n: int, a: int, b: int, c: int, modulus: int) -> int:
+    """Exact T_n mod modulus for T_0=0, T_1=1, T_2=1, T_(k+3)=a*T_(k+2)+b*T_(k+1)+c*T_k."""
+    if n <= 0:
+        return 0
+    if n <= 2:
+        return 1 % modulus
+
+    def _mat_mul(
+        left: list[list[int]], right: list[list[int]]
+    ) -> list[list[int]]:
+        return [
+            [
+                (
+                    left[row][0] * right[0][col]
+                    + left[row][1] * right[1][col]
+                    + left[row][2] * right[2][col]
+                )
+                % modulus
+                for col in range(3)
+            ]
+            for row in range(3)
+        ]
+
+    base = [
+        [a % modulus, b % modulus, c % modulus],
+        [1, 0, 0],
+        [0, 1, 0],
+    ]
+    result = [
+        [1, 0, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+    ]
+    exp = n - 2
+    while exp > 0:
+        if exp & 1:
+            result = _mat_mul(result, base)
+        exp >>= 1
+        if exp > 0:
+            base = _mat_mul(base, base)
+    return (result[0][0] + result[0][1]) % modulus
+
+
+def _sample_tribonacci_mod(
+    rng: random.Random, case_id: str, family: str
+) -> tuple[tuple[int, ...], Task]:
+    n = rng.randrange(10_000_000, 50_000_001)
+    a = rng.randrange(1, 7)
+    b = rng.randrange(1, 7)
+    c = rng.randrange(1, 7)
+    modulus = rng.choice(_PRIMES_LARGE[:3])
+    expected = _tribonacci_mod(n, a, b, c, modulus)
+    task = Task(
+        case_id=case_id,
+        family=family,
+        prompt=(
+            f"Let T_0 = 0, T_1 = 1, T_2 = 1, and "
+            f"T_(k+3) = ({a} * T_(k+2) + {b} * T_(k+1) + {c} * T_k) mod {modulus}. "
+            f"Compute T_{n}."
+        ),
+        checker=IntegerChecker(expected),
+    )
+    return (n, a, b, c, modulus), task
+
+
 _CORE_GENERATORS: dict[
     str, Callable[[random.Random, str, str], tuple[tuple[int, ...], Task]]
 ] = {
@@ -369,18 +563,40 @@ _COMPUTE_BOUND_GENERATORS: dict[
     "divisor_sum_prefix": _sample_divisor_sum_prefix,
 }
 
+_COMPUTE_BOUND_EXTRA_DEV_GENERATORS: dict[
+    str, Callable[[random.Random, str, str], tuple[tuple[int, ...], Task]]
+] = {
+    "mobius_sum": _sample_mobius_sum,
+    "divisor_count_prefix": _sample_divisor_count_prefix,
+    "prime_factor_count_sum": _sample_prime_factor_count_sum,
+    "tribonacci_mod": _sample_tribonacci_mod,
+}
+
 _GENERATORS: dict[
     str, Callable[[random.Random, str, str], tuple[tuple[int, ...], Task]]
-] = {**_CORE_GENERATORS, **_HELD_OUT_GENERATORS, **_COMPUTE_BOUND_GENERATORS}
+] = {
+    **_CORE_GENERATORS,
+    **_HELD_OUT_GENERATORS,
+    **_COMPUTE_BOUND_GENERATORS,
+    **_COMPUTE_BOUND_EXTRA_DEV_GENERATORS,
+}
 
 SYNTHETIC_FAMILIES: tuple[str, ...] = tuple(_CORE_GENERATORS)
 HELD_OUT_FAMILIES: tuple[str, ...] = tuple(_HELD_OUT_GENERATORS)
 COMPUTE_BOUND_FAMILIES: tuple[str, ...] = tuple(_COMPUTE_BOUND_GENERATORS)
+COMPUTE_BOUND_DEV_FAMILIES: tuple[str, ...] = (
+    "prime_sum_sieve",
+    "divisor_sum_prefix",
+    "mobius_sum",
+    "divisor_count_prefix",
+    "prime_factor_count_sum",
+    "tribonacci_mod",
+)
 ALL_SYNTHETIC_FAMILIES: tuple[str, ...] = SYNTHETIC_FAMILIES + HELD_OUT_FAMILIES
 
 
 def resolve_family_selection(selection: str) -> tuple[str, ...]:
-    """Resolve a preset (`core`, `held_out`, `compute_bound`, `all`) or comma-separated mix of presets and family names."""
+    """Resolve a preset (`core`, `held_out`, `compute_bound`, `compute_bound_dev`, `all`) or comma-separated mix of presets and family names."""
     if not isinstance(selection, str) or not selection.strip():
         raise ValueError("Family selection must be a nonempty string")
     token = selection.strip()
@@ -388,6 +604,7 @@ def resolve_family_selection(selection: str) -> tuple[str, ...]:
         "core": SYNTHETIC_FAMILIES,
         "held_out": HELD_OUT_FAMILIES,
         "compute_bound": COMPUTE_BOUND_FAMILIES,
+        "compute_bound_dev": COMPUTE_BOUND_DEV_FAMILIES,
         "all": ALL_SYNTHETIC_FAMILIES,
     }
     if token in presets:

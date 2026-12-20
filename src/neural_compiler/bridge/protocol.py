@@ -233,6 +233,20 @@ class QwenToolProtocol:
 
     def response_ids(self, call: ToolCall, result: ExecutionResult) -> list[int]:
         payload = asdict(result)
+        if (
+            result.status == "timeout"
+            and call.language != "c"
+            and "c" in self.allowed_languages
+        ):
+            hint = (
+                "Hint: execution timed out; retry with language='c' "
+                "(strict C99, int64_t) for native compiled speed."
+            )
+            existing_stderr = str(payload.get("stderr") or "")
+            if hint not in existing_stderr:
+                payload["stderr"] = (
+                    f"{existing_stderr}\n{hint}" if existing_stderr else hint
+                )
         while True:
             ids = self._response_ids(
                 call, json.dumps(payload, ensure_ascii=True, separators=(",", ":"))

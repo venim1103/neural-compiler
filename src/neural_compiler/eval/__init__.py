@@ -2,6 +2,7 @@
 
 from .families import (
     ALL_SYNTHETIC_FAMILIES,
+    COMPUTE_BOUND_DEV_FAMILIES,
     COMPUTE_BOUND_FAMILIES,
     HELD_OUT_FAMILIES,
     SYNTHETIC_FAMILIES,
@@ -60,7 +61,9 @@ from .trajectories import (
     compute_execution_reward,
     dump_trajectories,
     filter_sft_trajectories,
+    filter_timeout_recovery_trajectories,
     load_trajectories,
+    mask_failed_first_turn,
     summarize_trajectory_languages,
 )
 
@@ -70,6 +73,7 @@ __all__ = [
     "ALL_SERVING_MODES",
     "ALL_SYNTHETIC_FAMILIES",
     "Budgets",
+    "COMPUTE_BOUND_DEV_FAMILIES",
     "COMPUTE_BOUND_FAMILIES",
     "CallRecord",
     "CaseResult",
@@ -97,6 +101,7 @@ __all__ = [
     "dump_trajectories",
     "export_task_cohort",
     "filter_sft_trajectories",
+    "filter_timeout_recovery_trajectories",
     "generate_family_tasks",
     "generate_matched_suite",
     "inspect_task_overlap",
@@ -106,6 +111,7 @@ __all__ = [
     "load_tasks",
     "load_trajectories",
     "make_device_synchronizer",
+    "mask_failed_first_turn",
     "matched_report",
     "resolve_family_selection",
     "run_matched",

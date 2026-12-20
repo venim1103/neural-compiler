@@ -368,9 +368,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--prompt-mode",
-        choices=("neutral", "compiler", "router"),
+        choices=("neutral", "compiler", "router", "router_plan"),
         default="neutral",
-        help="System prompt style (`neutral`, `compiler`, or `router`; default: neutral)",
+        help="System prompt style (`neutral`, `compiler`, `router`, or `router_plan`; default: neutral)",
     )
     parser.add_argument(
         "--max-store-mb",

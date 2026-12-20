@@ -21,6 +21,7 @@ def _build_logit_constraint(
     constrain_tool_syntax: bool,
     constrain_dsl_grammar: bool,
     forced_language: str | None = None,
+    retry_language: str | None = None,
 ) -> object | None:
     constraints: list[object] = []
     if constrain_tool_syntax or forced_language is not None:
@@ -31,6 +32,7 @@ def _build_logit_constraint(
                 tokenizer,
                 allowed_languages=allowed_languages,  # type: ignore[arg-type]
                 forced_language=forced_language,  # type: ignore[arg-type]
+                retry_language=retry_language,  # type: ignore[arg-type]
             )
         )
     if constrain_dsl_grammar and "dsl" in allowed_languages:
@@ -222,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         "--families",
         type=str,
         default=None,
-        help="Family preset (`core`, `held_out`, `all`) or comma list for --export-tasks",
+        help="Family preset (`core`, `held_out`, `compute_bound`, `compute_bound_dev`, `all`) or comma list for --export-tasks",
     )
     parser.add_argument(
         "--per-family",
@@ -357,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--prompt-mode",
-        choices=("neutral", "compiler", "router"),
+        choices=("neutral", "compiler", "router", "router_plan"),
         default=None,
         help="System prompt style for --run-eval, --collect-trajectories, or --train-online-grpo (default: neutral)",
     )
@@ -368,11 +370,29 @@ def main(argv: list[str] | None = None) -> int:
         help="Force `<parameter=language>` inside `<tool_call>` via ToolCallSyntaxConstraint during --collect-trajectories (off-policy multi-tier SFT sampling under a shared prompt)",
     )
     parser.add_argument(
+        "--retry-language",
+        choices=("python", "c", "asm", "wat", "hex", "dsl"),
+        default=None,
+        help="Force `<parameter=language>` on Turn 2+ calls (after `</tool_response>`) during --collect-trajectories (requires --force-language)",
+    )
+    parser.add_argument(
+        "--first-call-timeout",
+        type=float,
+        default=None,
+        metavar="SEC",
+        help="Optional shorter wall-clock timeout for Call 1 only during --collect-trajectories (useful for collecting Turn-1 timeout -> Turn-2 recovery SFT)",
+    )
+    parser.add_argument(
+        "--timeout-recovery-only",
+        action="store_true",
+        help="Keep only verified Turn-1 timeout -> Turn-2 recovery trajectories with Turn 1 masked out of loss_mask during --collect-trajectories",
+    )
+    parser.add_argument(
         "--top-k-per-case",
         type=int,
         default=None,
         metavar="COUNT",
-        help="Keep at most the top-K highest-reward verified trajectories per case_id during --collect-trajectories (--sft-only) or --merge-trajectories",
+        help="Keep at most the top-K highest-reward verified trajectories per case_id during --collect-trajectories (--sft-only or --timeout-recovery-only) or --merge-trajectories",
     )
     parser.add_argument(
         "--max-tasks-per-family",
@@ -392,6 +412,13 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=None,
         help="Per-second tool execution time reward penalty for --collect-trajectories or --train-online-grpo (default: 0.0)",
+    )
+    parser.add_argument(
+        "--exec-grace-seconds",
+        type=float,
+        default=None,
+        metavar="SEC",
+        help="Grace threshold in seconds subtracted from tool execution time before applying --exec-penalty (default: 0.0)",
     )
     parser.add_argument(
         "--gate-efficiency-on-correct",
@@ -826,6 +853,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--path", args.path),
         ("--length-penalty", args.length_penalty),
         ("--exec-penalty", args.exec_penalty),
+        ("--exec-grace-seconds", args.exec_grace_seconds),
     ):
         if value is not None and not rollout_action:
             parser.error(
@@ -837,20 +865,38 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.sft_only and args.collect_trajectories is None:
         parser.error("--sft-only requires --collect-trajectories")
+    if args.timeout_recovery_only and args.collect_trajectories is None:
+        parser.error("--timeout-recovery-only requires --collect-trajectories")
+    if args.timeout_recovery_only and args.sft_only:
+        parser.error("--timeout-recovery-only cannot be combined with --sft-only")
     if args.require_tool_call and not args.sft_only:
         parser.error("--require-tool-call requires --sft-only")
     if args.force_language is not None and args.collect_trajectories is None:
         parser.error("--force-language requires --collect-trajectories")
     if args.force_language is not None and args.path == "no_tool":
         parser.error("--force-language cannot be combined with --path no_tool")
+    if args.retry_language is not None:
+        if args.collect_trajectories is None:
+            parser.error("--retry-language requires --collect-trajectories")
+        if args.force_language is None:
+            parser.error("--retry-language requires --force-language")
+    if args.first_call_timeout is not None:
+        if args.collect_trajectories is None:
+            parser.error("--first-call-timeout requires --collect-trajectories")
+        if (
+            not math.isfinite(args.first_call_timeout)
+            or args.first_call_timeout <= 0.0
+        ):
+            parser.error("--first-call-timeout must be a finite positive number")
     if args.top_k_per_case is not None:
         if args.top_k_per_case <= 0:
             parser.error("--top-k-per-case must be a positive integer")
         if args.merge_trajectories is None and not (
-            args.collect_trajectories is not None and args.sft_only
+            args.collect_trajectories is not None
+            and (args.sft_only or args.timeout_recovery_only)
         ):
             parser.error(
-                "--top-k-per-case requires --merge-trajectories or (--collect-trajectories with --sft-only)"
+                "--top-k-per-case requires --merge-trajectories or (--collect-trajectories with --sft-only or --timeout-recovery-only)"
             )
     if args.max_tasks_per_family is not None:
         if args.collect_trajectories is None:
@@ -1237,6 +1283,7 @@ def main(argv: list[str] | None = None) -> int:
             RewardConfig,
             collect_trajectories,
             filter_sft_trajectories,
+            filter_timeout_recovery_trajectories,
             load_local_causal_lm,
             load_tasks,
             summarize_trajectory_languages,
@@ -1275,6 +1322,9 @@ def main(argv: list[str] | None = None) -> int:
             execution_penalty_per_second=(
                 0.0 if args.exec_penalty is None else args.exec_penalty
             ),
+            execution_grace_seconds=(
+                0.0 if args.exec_grace_seconds is None else args.exec_grace_seconds
+            ),
             gate_efficiency_on_correct=args.gate_efficiency_on_correct,
         )
         from neural_compiler.bridge.protocol import _validate_allowed_languages
@@ -1289,6 +1339,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.force_language is not None and args.force_language not in allowed_langs:
             raise ValueError(
                 f"--force-language {args.force_language!r} must be included in --languages ({','.join(allowed_langs)})"
+            )
+        if args.retry_language is not None and args.retry_language not in allowed_langs:
+            raise ValueError(
+                f"--retry-language {args.retry_language!r} must be included in --languages ({','.join(allowed_langs)})"
             )
         if args.output.exists() and args.output.is_dir():
             raise ValueError(
@@ -1335,6 +1389,12 @@ def main(argv: list[str] | None = None) -> int:
             constrain_tool_syntax=args.constrain_tool_syntax,
             constrain_dsl_grammar=args.constrain_dsl_grammar,
             forced_language=args.force_language,
+            retry_language=args.retry_language,
+        )
+        collect_extra = (
+            {"first_call_timeout_seconds": args.first_call_timeout}
+            if args.first_call_timeout is not None
+            else {}
         )
         records = collect_trajectories(
             tasks,
@@ -1349,16 +1409,22 @@ def main(argv: list[str] | None = None) -> int:
             reward_config=reward_cfg,
             logit_processor=constraint,
             prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
+            **collect_extra,
         )
-        saved = (
-            filter_sft_trajectories(
+        if args.timeout_recovery_only:
+            saved = filter_timeout_recovery_trajectories(
+                records,
+                recovery_language=args.retry_language or "c",
+                top_k_per_case=args.top_k_per_case,
+            )
+        elif args.sft_only:
+            saved = filter_sft_trajectories(
                 records,
                 require_tool_call=args.require_tool_call,
                 top_k_per_case=args.top_k_per_case,
             )
-            if args.sft_only
-            else records
-        )
+        else:
+            saved = records
         _write_trajectories_atomic(args.output, saved)
         summary = {
             "output": str(args.output),
@@ -1541,6 +1607,9 @@ def main(argv: list[str] | None = None) -> int:
             ),
             execution_penalty_per_second=(
                 0.0 if args.exec_penalty is None else args.exec_penalty
+            ),
+            execution_grace_seconds=(
+                0.0 if args.exec_grace_seconds is None else args.exec_grace_seconds
             ),
             gate_efficiency_on_correct=args.gate_efficiency_on_correct,
         )

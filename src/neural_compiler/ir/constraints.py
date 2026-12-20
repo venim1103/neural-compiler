@@ -471,6 +471,7 @@ class ToolCallSyntaxConstraint:
         *,
         allowed_languages: Sequence[Language] = ("python",),
         forced_language: Language | None = None,
+        retry_language: Language | None = None,
         start_index: int = 0,
     ) -> None:
         if type(start_index) is not int or start_index < 0:
@@ -480,7 +481,15 @@ class ToolCallSyntaxConstraint:
             raise ValueError(
                 f"forced_language {forced_language!r} must be in allowed_languages {self.allowed_languages}"
             )
+        if retry_language is not None:
+            if forced_language is None:
+                raise ValueError("retry_language requires forced_language")
+            if retry_language not in self.allowed_languages:
+                raise ValueError(
+                    f"retry_language {retry_language!r} must be in allowed_languages {self.allowed_languages}"
+                )
         self.forced_language = forced_language
+        self.retry_language = retry_language
         self.start_index = start_index
         markers: dict[str, int] = {}
         for marker in (
@@ -497,6 +506,7 @@ class ToolCallSyntaxConstraint:
             markers[marker] = ids[0]
         self._start = markers["<tool_call>"]
         self._end = markers["</tool_call>"]
+        self._response_end = markers["</tool_response>"]
         # Any turn or tool-response delimiter resets tool-call state so literal
         # `<tool_call>` tokens inside system/user prompts or tool responses never
         # leak into assistant generation.
@@ -534,12 +544,25 @@ class ToolCallSyntaxConstraint:
         self._call_prefix = tuple(
             tokenizer.encode(prefix_text, add_special_tokens=False)
         )
+        if self.retry_language is not None:
+            retry_prefix_text = (
+                f"\n<function=run>\n<parameter=language>\n{self.retry_language}\n"
+                "</parameter>\n<parameter=code>\n"
+            )
+            self._retry_call_prefix: tuple[int, ...] | None = tuple(
+                tokenizer.encode(retry_prefix_text, add_special_tokens=False)
+            )
+        else:
+            self._retry_call_prefix = None
 
-    def _inside_call_offset(self, tokens: tuple[int, ...]) -> int | None:
+    def _inside_call_state(self, tokens: tuple[int, ...]) -> tuple[int | None, bool]:
         in_call = False
         start_pos = -1
+        seen_response = False
         for idx in range(self.start_index, len(tokens)):
             tid = tokens[idx]
+            if tid == self._response_end:
+                seen_response = True
             if tid == self._start:
                 in_call = True
                 start_pos = idx
@@ -547,13 +570,13 @@ class ToolCallSyntaxConstraint:
                 in_call = False
                 start_pos = -1
         if not in_call:
-            return None
-        return len(tokens) - (start_pos + 1)
+            return None, seen_response
+        return len(tokens) - (start_pos + 1), seen_response
 
     def __call__(
         self, tokens: tuple[int, ...], logits: torch.Tensor
     ) -> torch.Tensor:
-        offset = self._inside_call_offset(tokens)
+        offset, seen_response = self._inside_call_state(tokens)
         vocab = logits.shape[-1]
         if offset is None:
             out = logits.clone()
@@ -562,8 +585,13 @@ class ToolCallSyntaxConstraint:
                     out[:, tid] = float("-inf")
             return out
 
-        if offset < len(self._call_prefix):
-            required = self._call_prefix[offset]
+        active_prefix = (
+            self._retry_call_prefix
+            if seen_response and self._retry_call_prefix is not None
+            else self._call_prefix
+        )
+        if offset < len(active_prefix):
+            required = active_prefix[offset]
             if required < vocab:
                 masked = torch.full_like(logits, float("-inf"))
                 masked[:, required] = logits[:, required]

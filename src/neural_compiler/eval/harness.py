@@ -33,8 +33,13 @@ from neural_compiler.bridge.session import (
 
 Path = Literal["no_tool", "python_tool", "current_best"]
 _PATHS: tuple[Path, ...] = ("no_tool", "python_tool", "current_best")
-PromptMode = Literal["neutral", "compiler", "router"]
-ALL_PROMPT_MODES: tuple[PromptMode, ...] = ("neutral", "compiler", "router")
+PromptMode = Literal["neutral", "compiler", "router", "router_plan"]
+ALL_PROMPT_MODES: tuple[PromptMode, ...] = (
+    "neutral",
+    "compiler",
+    "router",
+    "router_plan",
+)
 Outcome = Literal[
     "correct",
     "wrong_answer",
@@ -404,21 +409,22 @@ def _build_system_prompt(
             "Solve the task concisely. "
             f"End your response with Final answer: {task.answer_format}."
         )
-    if prompt_mode == "router" and len(allowed_languages) > 1:
+    if prompt_mode in ("router", "router_plan") and len(allowed_languages) > 1:
         tier_hints: list[str] = []
         if "dsl" in allowed_languages:
             tier_hints.append(
-                "dsl: short closed-form 64-bit integer expressions using intrinsics "
-                "(gcd, lcm, powmod, mulmod, modinv, isqrt, comb, fibmod) ending with print(...)"
+                "dsl: single-expression 64-bit intrinsics "
+                "(gcd, lcm, powmod, mulmod, modinv, isqrt, comb, fibmod), "
+                "no loops, ending with print(...)"
             )
         if "c" in allowed_languages:
             tier_hints.append(
-                "c: compute-heavy loops/sieves in strict C99 (int64_t, no __int128) "
-                "printing only the result"
+                "c: loops, sieves, or recurrences >= 10^5 steps, or timeout retries "
+                "(C99 int64_t, no __int128), printing only the result"
             )
         if "python" in allowed_languages:
             tier_hints.append(
-                "python: arbitrary-precision integers, fractions.Fraction, or general logic"
+                "python: bigints (>64-bit), fractions.Fraction, or small loops (< 10^5 steps)"
             )
         if "wat" in allowed_languages:
             tier_hints.append("wat: WebAssembly text module exporting solve()->i64")
@@ -427,6 +433,17 @@ def _build_system_prompt(
         if "hex" in allowed_languages:
             tier_hints.append("hex: x86-64 machine code bytes returning result in rax")
         tiers_str = "; ".join(tier_hints)
+        if prompt_mode == "router_plan":
+            return (
+                "Before your first tool call, emit exactly one short complexity line "
+                "`Plan: scale=<N>, work=<O(...)>, fits_i64=<yes|no>` without naming a language, "
+                "then immediately call the run tool with the fastest suitable language from "
+                f"({', '.join(allowed_languages)}). "
+                f"Tier guide: {tiers_str}. "
+                "Do not do arithmetic by hand or write markdown code blocks. "
+                "After receiving the tool result, immediately respond with "
+                f"Final answer: {task.answer_format}."
+            )
         return (
             "Solve the task by immediately calling the run tool with the fastest "
             f"suitable language from ({', '.join(allowed_languages)}). "

@@ -13,6 +13,7 @@ from neural_compiler.bridge import BridgePolicy, ExecutionResult
 from neural_compiler.cli import main
 from neural_compiler.eval import (
     ALL_SYNTHETIC_FAMILIES,
+    COMPUTE_BOUND_DEV_FAMILIES,
     COMPUTE_BOUND_FAMILIES,
     HELD_OUT_FAMILIES,
     SYNTHETIC_FAMILIES,
@@ -1813,6 +1814,136 @@ def test_compute_bound_families_are_exact_disjoint_and_exportable() -> None:
         t
         for family in COMPUTE_BOUND_FAMILIES
         for t in generate_family_tasks(family, count=1, seed=5)
+    )
+    dump_tasks(suite, buf)
+    buf.seek(0)
+    assert load_tasks(buf) == suite
+
+
+def test_compute_bound_dev_families_are_exact_disjoint_and_exportable() -> None:
+    from neural_compiler.eval.families import (
+        _divisor_count_prefix,
+        _mobius_sum,
+        _prime_factor_count_sum,
+        _tribonacci_mod,
+    )
+
+    assert COMPUTE_BOUND_DEV_FAMILIES == (
+        "prime_sum_sieve",
+        "divisor_sum_prefix",
+        "mobius_sum",
+        "divisor_count_prefix",
+        "prime_factor_count_sum",
+        "tribonacci_mod",
+    )
+    assert set(COMPUTE_BOUND_DEV_FAMILIES).isdisjoint(SYNTHETIC_FAMILIES)
+    assert set(COMPUTE_BOUND_DEV_FAMILIES).isdisjoint(HELD_OUT_FAMILIES)
+    assert "totient_sum" not in COMPUTE_BOUND_DEV_FAMILIES
+    assert resolve_family_selection("compute_bound_dev") == COMPUTE_BOUND_DEV_FAMILIES
+    assert (
+        resolve_family_selection("core,compute_bound_dev")
+        == SYNTHETIC_FAMILIES + COMPUTE_BOUND_DEV_FAMILIES
+    )
+
+    def _brute_mobius(k: int) -> int:
+        if k == 1:
+            return 1
+        rem = k
+        factors = 0
+        d = 2
+        while d * d <= rem:
+            if rem % d == 0:
+                rem //= d
+                factors += 1
+                if rem % d == 0:
+                    return 0
+            d += 1
+        if rem > 1:
+            factors += 1
+        return -1 if (factors % 2) else 1
+
+    for n in (0, 1, 2, 3, 10, 37, 120):
+        assert _mobius_sum(n) == sum(_brute_mobius(k) for k in range(1, n + 1))
+        brute_d = sum(
+            sum(1 for d in range(1, k + 1) if k % d == 0) for k in range(1, n + 1)
+        )
+        assert _divisor_count_prefix(n) == brute_d
+
+        brute_omega = 0
+        for k in range(2, n + 1):
+            rem = k
+            d = 2
+            while d * d <= rem:
+                if rem % d == 0:
+                    brute_omega += 1
+                    while rem % d == 0:
+                        rem //= d
+                d += 1
+            if rem > 1:
+                brute_omega += 1
+        assert _prime_factor_count_sum(n) == brute_omega
+
+    # Exercise Dirichlet hyperbola recursion in _mobius_sum (n > 4096).
+    n_hyper = 5000
+    mu_table = [1] * (n_hyper + 1)
+    mu_table[0] = 0
+    is_prime = [True] * (n_hyper + 1)
+    for p in range(2, n_hyper + 1):
+        if is_prime[p]:
+            for mult in range(p, n_hyper + 1, p):
+                is_prime[mult] = False
+                mu_table[mult] = -mu_table[mult]
+            p2 = p * p
+            for mult in range(p2, n_hyper + 1, p2):
+                mu_table[mult] = 0
+    assert _mobius_sum(n_hyper) == sum(mu_table)
+
+    for n, a, b, c, mod in (
+        (0, 2, 3, 5, 1_000_000_007),
+        (1, 2, 3, 5, 1_000_000_007),
+        (2, 2, 3, 5, 1_000_000_007),
+        (3, 2, 3, 5, 1_000_000_007),
+        (25, 4, 1, 6, 998_244_353),
+        (60, 5, 3, 2, 1_000_000_009),
+    ):
+        t0, t1, t2 = 0, 1 % mod, 1 % mod
+        if n == 0:
+            expected_t = t0
+        elif n == 1:
+            expected_t = t1
+        elif n == 2:
+            expected_t = t2
+        else:
+            for _ in range(3, n + 1):
+                t0, t1, t2 = t1, t2, (a * t2 + b * t1 + c * t0) % mod
+            expected_t = t2
+        assert _tribonacci_mod(n, a, b, c, mod) == expected_t
+
+    new_families = (
+        "mobius_sum",
+        "divisor_count_prefix",
+        "prime_factor_count_sum",
+        "tribonacci_mod",
+    )
+    for family in new_families:
+        batch_a = generate_family_tasks(family, count=2, seed=17)
+        batch_b = generate_family_tasks(family, count=2, seed=17)
+        batch_c = generate_family_tasks(family, count=2, seed=41)
+        assert batch_a == batch_b
+        assert [t.prompt for t in batch_a] != [t.prompt for t in batch_c]
+        for task in batch_a:
+            assert task.family == family
+            assert isinstance(task.checker, IntegerChecker)
+            assert task.checker(f"Final answer: {task.checker.expected}").correct
+            assert not task.checker(
+                f"Final answer: {task.checker.expected + 1}"
+            ).correct
+
+    buf = io.StringIO()
+    suite = tuple(
+        t
+        for family in new_families
+        for t in generate_family_tasks(family, count=1, seed=9)
     )
     dump_tasks(suite, buf)
     buf.seek(0)
