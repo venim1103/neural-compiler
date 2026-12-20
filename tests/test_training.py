@@ -1804,16 +1804,23 @@ def test_routing_token_weight_sft_loss_backward_training_and_cli(
             ],
             "--timeout-recovery-only cannot be combined with --sft-only",
         ),
+        (
+            ["--version", "--families", "core"],
+            "--families requires --export-tasks or --collect-trajectories",
+        ),
     ):
         with pytest.raises(SystemExit) as exc:
             main(argv)
         assert exc.value.code == 2
         assert expected in capsys.readouterr().err
 
-    # 6. CLI --collect-trajectories with v6 timeout-recovery + exec-grace + router_plan wiring.
+    # 6. CLI --collect-trajectories with v6 timeout-recovery + exec-grace + router_plan + --families wiring.
     captured_collect_kwargs: dict[str, object] = {}
+    captured_collect_families: list[str] = []
 
     def _fake_recovery_collect(tasks, *args, **kwargs):
+        captured_collect_families.clear()
+        captured_collect_families.extend(t.family for t in tasks)
         captured_collect_kwargs.update(kwargs)
         return ()
 
@@ -1827,6 +1834,8 @@ def test_routing_token_weight_sft_loss_backward_training_and_cli(
             "/fake/qwen",
             "--output",
             str(rec_out),
+            "--families",
+            "modular_exponentiation",
             "--languages",
             "python,c,dsl",
             "--force-language",
@@ -1850,9 +1859,40 @@ def test_routing_token_weight_sft_loss_backward_training_and_cli(
     assert rc_rec == 0
     rec_payload = json.loads(capsys.readouterr().out)
     assert rec_payload["reward_config"]["execution_grace_seconds"] == 0.25
+    assert captured_collect_families == ["modular_exponentiation"] * 3
     assert captured_collect_kwargs["first_call_timeout_seconds"] == 1.5
     assert captured_collect_kwargs["prompt_mode"] == "router_plan"
     assert captured_collect_kwargs["logit_processor"].retry_language == "c"  # type: ignore[union-attr]
+
+    # Zero matching tasks under --families short-circuits cleanly before model loading.
+    def _fail_if_loaded(*args, **kwargs):
+        raise AssertionError("load_local_causal_lm must not run on empty --families subset")
+
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", _fail_if_loaded)
+    empty_out = tmp_path / "empty_family_subset.jsonl"
+    rc_empty = main(
+        [
+            "--collect-trajectories",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(empty_out),
+            "--families",
+            "compute_bound_dev",
+            "--languages",
+            "python,c,dsl",
+            "--path",
+            "current_best",
+        ]
+    )
+    assert rc_empty == 0
+    empty_payload = json.loads(capsys.readouterr().out)
+    assert empty_payload["tasks"] == 0
+    assert empty_payload["collected"] == 0
+    assert empty_payload["saved"] == 0
+    assert empty_out.is_file()
+    assert empty_out.read_text(encoding="utf-8") == ""
 
 
 

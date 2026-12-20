@@ -914,7 +914,9 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--lora" in probe_tokens
 
     # 3e. v6 dry-run: dev-per-family, compute_bound_dev, exec-grace-seconds,
+    #     collect caps, sft-dsl-families, recovery-families, reuse-no-tool-cases,
     #     collect-timeout-recovery, router_plan, and greedy sft_router_probe.
+    reused_no_tool = tmp_path / "prev_no_tool_cases.json"
     v6_dry = subprocess.run(
         [
             bash,
@@ -936,12 +938,22 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
             "router_plan",
             "--sft-languages",
             "dsl,c,python",
+            "--sft-dsl-families",
+            "modular_exponentiation,binomial_coefficient,linear_congruence,recurrence_prefix",
+            "--collect-max-calls",
+            "2",
+            "--collect-timeout",
+            "6",
             "--router-sft",
             "--collect-timeout-recovery",
             "--recovery-first-call-timeout",
             "1.5",
             "--recovery-max-tasks-per-family",
             "3",
+            "--recovery-families",
+            "compute_bound_dev",
+            "--reuse-no-tool-cases",
+            str(reused_no_tool),
             "--routing-token-weight",
             "25.0",
             "--sft-probe-temperature",
@@ -980,6 +992,29 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert v6_eval_toks[v6_eval_toks.index("--families") + 1] == "held_out,totient_sum"
     assert v6_eval_toks[v6_eval_toks.index("--per-family") + 1] == "20"
 
+    v6_dsl_collect_lines = [
+        line
+        for line in v6_dry.stdout.splitlines()
+        if "--collect-trajectories" in line and "collect_sft_dsl.json" in line
+    ]
+    v6_c_collect_lines = [
+        line
+        for line in v6_dry.stdout.splitlines()
+        if "--collect-trajectories" in line and "collect_sft_c.json" in line
+    ]
+    assert len(v6_dsl_collect_lines) == 1 and len(v6_c_collect_lines) == 1, v6_dry.stdout
+    v6_dsl_toks = shlex.split(v6_dsl_collect_lines[0])
+    v6_c_toks = shlex.split(v6_c_collect_lines[0])
+    assert v6_dsl_toks[v6_dsl_toks.index("--max-calls") + 1] == "2"
+    assert v6_dsl_toks[v6_dsl_toks.index("--timeout") + 1] == "6"
+    assert (
+        v6_dsl_toks[v6_dsl_toks.index("--families") + 1]
+        == "modular_exponentiation,binomial_coefficient,linear_congruence,recurrence_prefix"
+    )
+    assert v6_c_toks[v6_c_toks.index("--max-calls") + 1] == "2"
+    assert v6_c_toks[v6_c_toks.index("--timeout") + 1] == "6"
+    assert "--families" not in v6_c_toks
+
     v6_rec_lines = [
         line
         for line in v6_dry.stdout.splitlines()
@@ -988,6 +1023,9 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert len(v6_rec_lines) == 1, v6_dry.stdout
     v6_rec_toks = shlex.split(v6_rec_lines[0])
     assert v6_rec_toks[v6_rec_toks.index("--prompt-mode") + 1] == "router_plan"
+    assert v6_rec_toks[v6_rec_toks.index("--families") + 1] == "compute_bound_dev"
+    assert v6_rec_toks[v6_rec_toks.index("--max-calls") + 1] == "5"
+    assert v6_rec_toks[v6_rec_toks.index("--timeout") + 1] == "20"
     assert v6_rec_toks[v6_rec_toks.index("--force-language") + 1] == "python"
     assert v6_rec_toks[v6_rec_toks.index("--retry-language") + 1] == "c"
     assert v6_rec_toks[v6_rec_toks.index("--first-call-timeout") + 1] == "1.5"
@@ -1012,6 +1050,20 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert v6_probe_toks[v6_probe_toks.index("--temperature") + 1] == "0.0"
     assert v6_probe_toks[v6_probe_toks.index("--exec-grace-seconds") + 1] == "0.25"
     assert v6_probe_toks[v6_probe_toks.index("--prompt-mode") + 1] == "router_plan"
+
+    v6_router_eval_lines = [
+        line
+        for line in v6_dry.stdout.splitlines()
+        if "--run-eval" in line and "router_eval_report.json" in line
+    ]
+    assert len(v6_router_eval_lines) == 1, v6_dry.stdout
+    v6_router_eval_toks = shlex.split(v6_router_eval_lines[0])
+    assert v6_router_eval_toks[v6_router_eval_toks.index("--max-calls") + 1] == "5"
+    assert v6_router_eval_toks[v6_router_eval_toks.index("--timeout") + 1] == "20"
+    assert (
+        v6_router_eval_toks[v6_router_eval_toks.index("--reuse-no-tool-cases") + 1]
+        == str(reused_no_tool)
+    )
 
     # 3d. Offline verification of sft_router_probe per-family logging & --require-multitier-sft gate.
     probe_dir = tmp_path / "probe_gate_run"
@@ -1061,6 +1113,11 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
         "binomial_coefficient": {"dsl": 1},
         "divisor_sum_prefix": {"c": 1},
     }
+    probe_timings = json.loads(
+        (probe_dir / "logs" / "stage_timings.json").read_text(encoding="utf-8")
+    )
+    assert probe_timings["order"] == ["sft_router_probe"]
+    assert probe_timings["stages"]["sft_router_probe"]["status"] == "skipped"
 
     probe_log.write_text(
         json.dumps(
@@ -1091,6 +1148,10 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     )
     assert probe_fail.returncode == 1
     assert "--require-multitier-sft failed" in probe_fail.stderr
+    probe_fail_timings = json.loads(
+        (probe_dir / "logs" / "stage_timings.json").read_text(encoding="utf-8")
+    )
+    assert probe_fail_timings["stages"]["sft_router_probe"]["status"] == "failed"
 
     # 4. Real offline execution of the `cohorts` stage exports disjoint schema-v1 JSON.
     cohort_dir = tmp_path / "cohort_run"
@@ -1152,6 +1213,14 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert v6_eval_log["tasks"] == 12
     assert v6_eval_log["task_overlap"]["overlapping_families"] == []
     assert v6_eval_log["task_overlap"]["overlapping_case_ids"] == []
+    v6_timings = json.loads(
+        (v6_cohort_dir / "logs" / "stage_timings.json").read_text(encoding="utf-8")
+    )
+    assert v6_timings["schema_version"] == 1
+    assert v6_timings["order"] == ["cohorts"]
+    assert v6_timings["stages"]["cohorts"]["status"] == "ok"
+    assert v6_timings["stages"]["cohorts"]["elapsed_seconds"] >= 0
+    assert v6_timings["total_seconds"] == v6_timings["stages"]["cohorts"]["elapsed_seconds"]
 
     # 5. Multi-worker 2xT4 sharding + explicit container sandbox dry-run & guards.
     sharded_dry = subprocess.run(
@@ -1199,6 +1268,10 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
         ["--recovery-first-call-timeout", "0"],
         ["--recovery-max-tasks-per-family", "0"],
         ["--sft-languages", "python", "--collect-timeout-recovery"],
+        ["--collect-max-calls", "0"],
+        ["--collect-timeout", "0"],
+        ["--sft-dsl-families", ",core"],
+        ["--recovery-families", "compute_bound_dev,"],
     ):
         bad_run = subprocess.run(
             [bash, str(script), "--dry-run", *bad_flag],
@@ -1208,6 +1281,25 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
             check=False,
         )
         assert bad_run.returncode == 2
+
+    missing_reuse = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--run-dir",
+            str(tmp_path / "missing_reuse_run"),
+            "--stages",
+            "cohorts",
+            "--reuse-no-tool-cases",
+            str(tmp_path / "does_not_exist.json"),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert missing_reuse.returncode == 2
+    assert "--reuse-no-tool-cases file not found" in missing_reuse.stderr
 
     # 6. Multi-language SFT collect + opt-in sft_eval + adv-std-floor dry-run checks.
     balanced_dry = subprocess.run(
@@ -1300,6 +1392,13 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "COLLECT_TIMEOUT_RECOVERY = False",
         "RECOVERY_FIRST_CALL_TIMEOUT = 2.0",
         "RECOVERY_MAX_TASKS_PER_FAMILY = 4",
+        'RECOVERY_FAMILIES = ""',
+        'SFT_DSL_FAMILIES = ""',
+        "COLLECT_MAX_CALLS = 0",
+        "COLLECT_TIMEOUT = 0.0",
+        'REUSE_NO_TOOL_CASES = ""',
+        'REUSE_NO_TOOL_CASES_FROM_BRANCH = ""',
+        "RESOLVED_REUSE_NO_TOOL_CASES",
         "RUN_SFT_ROUTER_PROBE = False",
         "SFT_PROBE_PER_FAMILY = 4",
         "SFT_PROBE_TEMPERATURE = 0.0",
@@ -1307,12 +1406,18 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "EXEC_GRACE_SECONDS = 0.0",
         "sft_router_probe",
         "--dev-per-family",
+        "--collect-max-calls",
+        "--collect-timeout",
+        "--sft-dsl-families",
+        "--recovery-families",
+        "--reuse-no-tool-cases",
         "--exec-grace-seconds",
         "--sft-probe-temperature",
         "--collect-timeout-recovery",
         "--routing-token-weight",
         "--sft-probe-per-family",
         "--require-multitier-sft",
+        "stage_timings.json",
         "collect_sft_best.json",
         "collect_sft_timeout_recovery.json",
         "route_w=",

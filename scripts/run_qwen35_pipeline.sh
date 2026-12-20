@@ -37,10 +37,13 @@ MAX_GENERATED_TOKENS=1024
 MAX_CALLS=5
 WALL_SECONDS=120
 EXEC_TIMEOUT=20
+COLLECT_MAX_CALLS=""
+COLLECT_TIMEOUT=""
 BASELINE_BEST_LANG="c"
 C_COMPILER="tcc"
 SANDBOX="bwrap"
 PROMPT_MODE="neutral"
+REUSE_NO_TOOL_CASES=""
 NUM_WORKERS=1
 WORKER_STAGGER_SECONDS=15
 
@@ -49,6 +52,7 @@ TEMPERATURE="0.7"
 TOP_P="0.95"
 
 SFT_LANGUAGES="python"
+SFT_DSL_FAMILIES=""
 ROUTER_SFT=0
 SFT_TOP_K_PER_CASE=""
 SFT_EPOCHS=2
@@ -62,6 +66,7 @@ REQUIRE_MULTITIER_SFT=0
 COLLECT_TIMEOUT_RECOVERY=0
 RECOVERY_FIRST_CALL_TIMEOUT="2.0"
 RECOVERY_MAX_TASKS_PER_FAMILY=4
+RECOVERY_FAMILIES=""
 
 GRPO_ITERATIONS=5
 GRPO_TASKS_PER_ITER=8
@@ -128,10 +133,13 @@ Cohort & budget options:
   --max-calls N                 Max serial tool calls per case (default: 5)
   --wall-seconds SEC            Per-case wall-clock budget (default: 120)
   --timeout SEC                 Per-tool execution timeout (default: 20)
+  --collect-max-calls N         Optional override for Stage 3 SFT collect --max-calls (default: inherit --max-calls)
+  --collect-timeout SEC         Optional override for Stage 3 SFT collect --timeout (default: inherit --timeout)
   --baseline-best-lang LANG     current_best language for baseline/eval (default: c)
   --compiler COMPILER           C compiler inside jail: gcc|tcc (default: tcc)
   --sandbox MODE                Sandbox backend: bwrap (default) | container (explicit opt-in)
   --prompt-mode MODE            System prompt style: neutral|compiler|router|router_plan (default: neutral)
+  --reuse-no-tool-cases FILE    Optional pre-validated schema-v1 cases JSON to reuse `no_tool` results in eval stages
   --num-workers N               Data-parallel GPU workers for Stages 2/3/6/7 (default: 1)
   --worker-stagger-seconds SEC  Delay between launching parallel GPU workers (default: 15)
   --constrain-tool-syntax       Enable ToolCallSyntaxConstraint during baseline/collect/grpo/eval
@@ -142,6 +150,7 @@ Training options:
   --temperature FLOAT           Sampling temperature (default: 0.7)
   --top-p FLOAT                 Nucleus top-p (default: 0.95)
   --sft-languages LIST          Comma-separated languages for Stage 3 SFT collect (default: python)
+  --sft-dsl-families LIST       Optional preset/family list restricting Stage 3 DSL SFT collect (skips loop/fraction families)
   --router-sft                  Opt-in: Best-of-Tiers SFT collect under shared multi-tier prompt + --force-language + top-K merge
   --sft-top-k-per-case N        Keep at most top-N highest-reward verified trajectories per task in Stage 3 (default: 1 with --router-sft)
   --sft-epochs N                SFT epochs (default: 2)
@@ -155,6 +164,7 @@ Training options:
   --collect-timeout-recovery    Opt-in: collect masked Turn-1 python timeout -> Turn-2 C recovery SFT trajectories in Stage 3
   --recovery-first-call-timeout SEC  Call-1 timeout cap in seconds for --collect-timeout-recovery (default: 2.0)
   --recovery-max-tasks-per-family N  Max dev tasks per family sampled for --collect-timeout-recovery (default: 4)
+  --recovery-families LIST      Optional preset/family list restricting --collect-timeout-recovery (e.g. compute_bound_dev)
   --grpo-iterations N           Online GRPO outer iterations (default: 5)
   --grpo-tasks-per-iter N       Tasks sampled per GRPO iteration (default: 8)
   --grpo-batch-size N           GRPO microbatch size (default: 4)
@@ -202,16 +212,20 @@ while [[ $# -gt 0 ]]; do
         --max-calls) require_value "$1" "$#"; MAX_CALLS="$2"; shift 2 ;;
         --wall-seconds) require_value "$1" "$#"; WALL_SECONDS="$2"; shift 2 ;;
         --timeout) require_value "$1" "$#"; EXEC_TIMEOUT="$2"; shift 2 ;;
+        --collect-max-calls) require_value "$1" "$#"; COLLECT_MAX_CALLS="$2"; shift 2 ;;
+        --collect-timeout) require_value "$1" "$#"; COLLECT_TIMEOUT="$2"; shift 2 ;;
         --baseline-best-lang) require_value "$1" "$#"; BASELINE_BEST_LANG="$2"; shift 2 ;;
         --compiler) require_value "$1" "$#"; C_COMPILER="$2"; shift 2 ;;
         --sandbox) require_value "$1" "$#"; SANDBOX="$2"; shift 2 ;;
         --prompt-mode) require_value "$1" "$#"; PROMPT_MODE="$2"; shift 2 ;;
+        --reuse-no-tool-cases) require_value "$1" "$#"; REUSE_NO_TOOL_CASES="$2"; shift 2 ;;
         --num-workers) require_value "$1" "$#"; NUM_WORKERS="$2"; shift 2 ;;
         --worker-stagger-seconds) require_value "$1" "$#"; WORKER_STAGGER_SECONDS="$2"; shift 2 ;;
         --num-rollouts) require_value "$1" "$#"; NUM_ROLLOUTS="$2"; shift 2 ;;
         --temperature) require_value "$1" "$#"; TEMPERATURE="$2"; shift 2 ;;
         --top-p) require_value "$1" "$#"; TOP_P="$2"; shift 2 ;;
         --sft-languages) require_value "$1" "$#"; SFT_LANGUAGES="$2"; shift 2 ;;
+        --sft-dsl-families) require_value "$1" "$#"; SFT_DSL_FAMILIES="$2"; shift 2 ;;
         --router-sft) ROUTER_SFT=1; shift ;;
         --sft-top-k-per-case) require_value "$1" "$#"; SFT_TOP_K_PER_CASE="$2"; shift 2 ;;
         --sft-epochs) require_value "$1" "$#"; SFT_EPOCHS="$2"; shift 2 ;;
@@ -225,6 +239,7 @@ while [[ $# -gt 0 ]]; do
         --collect-timeout-recovery) COLLECT_TIMEOUT_RECOVERY=1; shift ;;
         --recovery-first-call-timeout) require_value "$1" "$#"; RECOVERY_FIRST_CALL_TIMEOUT="$2"; shift 2 ;;
         --recovery-max-tasks-per-family) require_value "$1" "$#"; RECOVERY_MAX_TASKS_PER_FAMILY="$2"; shift 2 ;;
+        --recovery-families) require_value "$1" "$#"; RECOVERY_FAMILIES="$2"; shift 2 ;;
         --grpo-iterations) require_value "$1" "$#"; GRPO_ITERATIONS="$2"; shift 2 ;;
         --grpo-tasks-per-iter) require_value "$1" "$#"; GRPO_TASKS_PER_ITER="$2"; shift 2 ;;
         --grpo-batch-size) require_value "$1" "$#"; GRPO_BATCH_SIZE="$2"; shift 2 ;;
@@ -327,6 +342,33 @@ fi
 
 if [[ ! "$RECOVERY_MAX_TASKS_PER_FAMILY" =~ ^[1-9][0-9]*$ ]]; then
     printf 'Error: unsupported --recovery-max-tasks-per-family %s (must be a positive integer)\n' "$RECOVERY_MAX_TASKS_PER_FAMILY" >&2
+    exit 2
+fi
+
+if [[ -n "$COLLECT_MAX_CALLS" && ! "$COLLECT_MAX_CALLS" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Error: unsupported --collect-max-calls %s (must be a positive integer)\n' "$COLLECT_MAX_CALLS" >&2
+    exit 2
+fi
+
+if [[ -n "$COLLECT_TIMEOUT" ]]; then
+    if [[ ! "$COLLECT_TIMEOUT" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]] || ! "$PYTHON_BIN" -c 'import math, sys; v = float(sys.argv[1]); sys.exit(0 if math.isfinite(v) and v > 0.0 else 1)' "$COLLECT_TIMEOUT"; then
+        printf 'Error: unsupported --collect-timeout %s (must be a finite positive number)\n' "$COLLECT_TIMEOUT" >&2
+        exit 2
+    fi
+fi
+
+if [[ -n "$SFT_DSL_FAMILIES" && ( "$SFT_DSL_FAMILIES" == ,* || "$SFT_DSL_FAMILIES" == *, || "$SFT_DSL_FAMILIES" == *,,* ) ]]; then
+    printf 'Error: invalid --sft-dsl-families %s\n' "$SFT_DSL_FAMILIES" >&2
+    exit 2
+fi
+
+if [[ -n "$RECOVERY_FAMILIES" && ( "$RECOVERY_FAMILIES" == ,* || "$RECOVERY_FAMILIES" == *, || "$RECOVERY_FAMILIES" == *,,* ) ]]; then
+    printf 'Error: invalid --recovery-families %s\n' "$RECOVERY_FAMILIES" >&2
+    exit 2
+fi
+
+if [[ "$DRY_RUN" -eq 0 && -n "$REUSE_NO_TOOL_CASES" && ! -f "$REUSE_NO_TOOL_CASES" ]]; then
+    printf 'Error: --reuse-no-tool-cases file not found: %s\n' "$REUSE_NO_TOOL_CASES" >&2
     exit 2
 fi
 
@@ -458,6 +500,83 @@ stage_enabled() {
 
 log_section() {
     printf '\n=== [%s] %s ===\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1"
+}
+
+STAGE_START_EPOCH=0
+STAGE_START_UTC=""
+
+stage_timer_start() {
+    STAGE_START_EPOCH="$(date -u +%s)"
+    STAGE_START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+
+stage_timer_end() {
+    local stage_name="$1"
+    local status="${2:-ok}"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        return 0
+    fi
+    local end_epoch end_utc elapsed
+    end_epoch="$(date -u +%s)"
+    end_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    elapsed=$(( end_epoch - STAGE_START_EPOCH ))
+    if [[ "$elapsed" -lt 0 ]]; then
+        elapsed=0
+    fi
+    "$PYTHON_BIN" - "$STAGE_TIMINGS_FILE" "$stage_name" "$status" "$STAGE_START_UTC" "$end_utc" "$elapsed" <<'PY'
+import json
+import os
+import sys
+
+path, stage, status, start_utc, end_utc, elapsed_s = (
+    sys.argv[1],
+    sys.argv[2],
+    sys.argv[3],
+    sys.argv[4],
+    sys.argv[5],
+    int(sys.argv[6]),
+)
+payload = {
+    "schema_version": 1,
+    "order": [],
+    "stages": {},
+    "total_seconds": 0,
+    "total_minutes": 0.0,
+}
+if os.path.isfile(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict) and isinstance(loaded.get("stages"), dict):
+            payload = loaded
+    except Exception:
+        pass
+stages = payload.setdefault("stages", {})
+order = payload.setdefault("order", [])
+if stage not in order:
+    order.append(stage)
+elapsed_min = round(elapsed_s / 60.0, 2)
+stages[stage] = {
+    "status": status,
+    "started_utc": start_utc,
+    "finished_utc": end_utc,
+    "elapsed_seconds": elapsed_s,
+    "elapsed_minutes": elapsed_min,
+}
+total_s = sum(
+    int(entry.get("elapsed_seconds", 0))
+    for entry in stages.values()
+    if isinstance(entry, dict)
+)
+payload["total_seconds"] = total_s
+payload["total_minutes"] = round(total_s / 60.0, 2)
+tmp_path = f"{path}.tmp"
+with open(tmp_path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+os.replace(tmp_path, path)
+print(f"[timing] stage={stage} status={status} elapsed={elapsed_s}s ({elapsed_min:.2f} min)")
+PY
 }
 
 run_cmd() {
@@ -686,6 +805,22 @@ COMMON_BUDGET_FLAGS=(
     --prompt-mode "$PROMPT_MODE"
 )
 
+EFFECTIVE_COLLECT_MAX_CALLS="${COLLECT_MAX_CALLS:-$MAX_CALLS}"
+EFFECTIVE_COLLECT_TIMEOUT="${COLLECT_TIMEOUT:-$EXEC_TIMEOUT}"
+COLLECT_BUDGET_FLAGS=(
+    --max-generated-tokens "$MAX_GENERATED_TOKENS"
+    --max-calls "$EFFECTIVE_COLLECT_MAX_CALLS"
+    --wall-seconds "$WALL_SECONDS"
+    --timeout "$EFFECTIVE_COLLECT_TIMEOUT"
+    --sandbox "$SANDBOX"
+    --prompt-mode "$PROMPT_MODE"
+)
+
+REUSE_NO_TOOL_FLAGS=()
+if [[ -n "$REUSE_NO_TOOL_CASES" ]]; then
+    REUSE_NO_TOOL_FLAGS+=(--reuse-no-tool-cases "$REUSE_NO_TOOL_CASES")
+fi
+
 CONSTRAIN_FLAGS=()
 if [[ "$CONSTRAIN_TOOL_SYNTAX" -eq 1 ]]; then
     CONSTRAIN_FLAGS+=(--constrain-tool-syntax)
@@ -733,6 +868,7 @@ ROUTER_EVAL_CASES="${RUN_DIR}/router_eval_cases.json"
 ROUTER_EVAL_CHECKPOINT="${RUN_DIR}/router_eval_cases.checkpoint.json"
 ROUTER_EVAL_TRANSCRIPTS="${RUN_DIR}/router_eval_transcripts.json"
 LOG_DIR="${RUN_DIR}/logs"
+STAGE_TIMINGS_FILE="${LOG_DIR}/stage_timings.json"
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
     mkdir -p "$RUN_DIR" "$LOG_DIR"
@@ -754,6 +890,7 @@ if [[ "$SETUP_COLAB" -eq 1 ]]; then
 fi
 
 if stage_enabled preflight; then
+    stage_timer_start
     log_section "Stage 0: Environment & jail preflight"
     MANIFEST_PATH="${RUN_DIR}/run_manifest.json"
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -841,12 +978,16 @@ PY
         cleanup_probe
         trap - EXIT
     fi
+    stage_timer_end preflight ok
 fi
 
 if stage_enabled cohorts; then
+    stage_timer_start
+    STAGE_STATUS="ok"
     log_section "Stage 1: Export disjoint dev (${DEV_FAMILIES}) and eval (${EVAL_FAMILIES}) cohorts"
     if [[ "$RESUME" -eq 1 && -s "$DEV_TASKS" && -s "$EVAL_TASKS" ]]; then
         printf 'Skipping cohorts (--resume): %s and %s already exist.\n' "$DEV_TASKS" "$EVAL_TASKS"
+        STAGE_STATUS="skipped"
     else
         run_cli_logged "${LOG_DIR}/export_dev.json" \
             --export-tasks "$DEV_TASKS" \
@@ -860,12 +1001,16 @@ if stage_enabled cohorts; then
             --seed "$EVAL_SEED" \
             --check-overlap "$DEV_TASKS"
     fi
+    stage_timer_end cohorts "$STAGE_STATUS"
 fi
 
 if stage_enabled baseline; then
+    stage_timer_start
+    STAGE_STATUS="ok"
     log_section "Stage 2: Matched baseline evaluation (no_tool vs python_tool vs ${BASELINE_BEST_LANG})"
     if [[ "$RESUME" -eq 1 && -s "$BASELINE_CASES" ]]; then
         printf 'Skipping baseline (--resume): %s already exists.\n' "$BASELINE_CASES"
+        STAGE_STATUS="skipped"
     else
         run_sharded_eval \
             "${LOG_DIR}/baseline_report.json" \
@@ -876,12 +1021,16 @@ if stage_enabled baseline; then
             "${COMMON_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+            "${REUSE_NO_TOOL_FLAGS[@]+"${REUSE_NO_TOOL_FLAGS[@]}"}" \
             --current-best-lang "$BASELINE_BEST_LANG" \
             --compiler "$C_COMPILER"
     fi
+    stage_timer_end baseline "$STAGE_STATUS"
 fi
 
 if stage_enabled collect; then
+    stage_timer_start
+    STAGE_STATUS="ok"
     if [[ "$ROUTER_SFT" -eq 1 ]]; then
         log_section "Stage 3: Collect Best-of-Tiers router SFT trajectories on dev cohort (${SFT_LANGUAGES})"
     else
@@ -889,11 +1038,15 @@ if stage_enabled collect; then
     fi
     if [[ "$RESUME" -eq 1 && -s "$SFT_TRAJ" ]]; then
         printf 'Skipping collect (--resume): %s already exists.\n' "$SFT_TRAJ"
+        STAGE_STATUS="skipped"
     elif [[ ${#SFT_LANG_LIST[@]} -eq 1 ]]; then
         SFT_SINGLE_LANG="${SFT_LANG_LIST[0]}"
         SFT_COLLECT_LANG_FLAGS=()
         if [[ "$SFT_SINGLE_LANG" != "python" ]]; then
             SFT_COLLECT_LANG_FLAGS+=(--languages "$SFT_SINGLE_LANG" --path current_best)
+        fi
+        if [[ "$SFT_SINGLE_LANG" == "dsl" && -n "$SFT_DSL_FAMILIES" ]]; then
+            SFT_COLLECT_LANG_FLAGS+=(--families "$SFT_DSL_FAMILIES")
         fi
         SFT_TOPK_FLAGS=()
         if [[ -n "$SFT_TOP_K_PER_CASE" ]]; then
@@ -904,7 +1057,7 @@ if stage_enabled collect; then
             "$SFT_TRAJ" \
             --collect-trajectories "$DEV_TASKS" \
             "${COMMON_MODEL_FLAGS[@]}" \
-            "${COMMON_BUDGET_FLAGS[@]}" \
+            "${COLLECT_BUDGET_FLAGS[@]}" \
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
             "${SFT_COLLECT_LANG_FLAGS[@]+"${SFT_COLLECT_LANG_FLAGS[@]}"}" \
             "${SFT_TOPK_FLAGS[@]+"${SFT_TOPK_FLAGS[@]}"}" \
@@ -942,6 +1095,9 @@ if stage_enabled collect; then
                     lang_collect_flags+=(--path current_best)
                 fi
             fi
+            if [[ "$sft_lang" == "dsl" && -n "$SFT_DSL_FAMILIES" ]]; then
+                lang_collect_flags+=(--families "$SFT_DSL_FAMILIES")
+            fi
             if [[ "$RESUME" -eq 1 && "$DRY_RUN" -eq 0 && -s "$lang_out" ]]; then
                 printf 'Skipping collect (%s, --resume): %s already exists.\n' "$sft_lang" "$lang_out"
             else
@@ -953,7 +1109,7 @@ if stage_enabled collect; then
                     "$lang_out" \
                     --collect-trajectories "$DEV_TASKS" \
                     "${COMMON_MODEL_FLAGS[@]}" \
-                    "${COMMON_BUDGET_FLAGS[@]}" \
+                    "${COLLECT_BUDGET_FLAGS[@]}" \
                     "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
                     "${lang_collect_flags[@]}" \
                     --compiler "$C_COMPILER" \
@@ -978,6 +1134,10 @@ if stage_enabled collect; then
         if [[ "$COLLECT_TIMEOUT_RECOVERY" -eq 1 ]]; then
             SFT_BEST_TRAJ="${SFT_TRAJ%.jsonl}.best.jsonl"
             SFT_RECOVERY_TRAJ="${SFT_TRAJ%.jsonl}.timeout_recovery.jsonl"
+            RECOVERY_FAMILY_FLAGS=()
+            if [[ -n "$RECOVERY_FAMILIES" ]]; then
+                RECOVERY_FAMILY_FLAGS+=(--families "$RECOVERY_FAMILIES")
+            fi
             run_cli_logged "${LOG_DIR}/collect_sft_best.json" \
                 --merge-trajectories "${SFT_LANG_OUTS[@]}" \
                 --eval-tasks "$DEV_TASKS" \
@@ -996,6 +1156,7 @@ if stage_enabled collect; then
                     "${COMMON_MODEL_FLAGS[@]}" \
                     "${COMMON_BUDGET_FLAGS[@]}" \
                     "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+                    "${RECOVERY_FAMILY_FLAGS[@]+"${RECOVERY_FAMILY_FLAGS[@]}"}" \
                     --languages "$SFT_LANGUAGES" \
                     --force-language python \
                     --retry-language c \
@@ -1031,12 +1192,16 @@ if stage_enabled collect; then
             fi
         fi
     fi
+    stage_timer_end collect "$STAGE_STATUS"
 fi
 
 if stage_enabled sft; then
+    stage_timer_start
+    STAGE_STATUS="ok"
     log_section "Stage 4: Masked LoRA SFT cold start"
     if [[ "$RESUME" -eq 1 && -s "$SFT_LORA" ]]; then
         printf 'Skipping sft (--resume): %s already exists.\n' "$SFT_LORA"
+        STAGE_STATUS="skipped"
     else
         if [[ "$DRY_RUN" -eq 0 && ! -s "$SFT_TRAJ" ]]; then
             printf 'Error: %s is missing or empty (zero verified SFT trajectories collected).\n' "$SFT_TRAJ" >&2
@@ -1077,12 +1242,16 @@ if stage_enabled sft; then
             --seed "$TRAIN_SEED" \
             --output "$SFT_LORA"
     fi
+    stage_timer_end sft "$STAGE_STATUS"
 fi
 
 if stage_enabled sft_eval; then
+    stage_timer_start
+    STAGE_STATUS="ok"
     log_section "Stage 4b (opt-in): Held-out evaluation of SFT-only LoRA adapter"
     if [[ "$RESUME" -eq 1 && -s "$SFT_EVAL_CASES" ]]; then
         printf 'Skipping sft_eval (--resume): %s already exists.\n' "$SFT_EVAL_CASES"
+        STAGE_STATUS="skipped"
     else
         SFT_EVAL_LORA_PATH="$SFT_LORA"
         if [[ -n "$INIT_LORA" && ! -s "$SFT_LORA" ]]; then
@@ -1097,16 +1266,21 @@ if stage_enabled sft_eval; then
             "${COMMON_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+            "${REUSE_NO_TOOL_FLAGS[@]+"${REUSE_NO_TOOL_FLAGS[@]}"}" \
             --lora "$SFT_EVAL_LORA_PATH" \
             --current-best-lang "$BASELINE_BEST_LANG" \
             --compiler "$C_COMPILER"
     fi
+    stage_timer_end sft_eval "$STAGE_STATUS"
 fi
 
 if stage_enabled sft_router_probe; then
+    stage_timer_start
+    STAGE_STATUS="ok"
     log_section "Stage 4c (opt-in): Post-SFT dev tier-distribution probe (${GRPO_LANGUAGES}, <=${SFT_PROBE_PER_FAMILY}/family, temp=${SFT_PROBE_TEMPERATURE})"
     if [[ "$RESUME" -eq 1 && -s "$SFT_ROUTER_PROBE_TRAJ" && -s "${LOG_DIR}/sft_router_probe.json" ]]; then
         printf 'Skipping sft_router_probe (--resume): %s already exists.\n' "$SFT_ROUTER_PROBE_TRAJ"
+        STAGE_STATUS="skipped"
     else
         SFT_PROBE_LORA_FLAGS=()
         if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$SFT_LORA" ]]; then
@@ -1139,7 +1313,8 @@ if stage_enabled sft_router_probe; then
             --seed "$TRAIN_SEED"
     fi
     if [[ "$DRY_RUN" -eq 0 && -s "${LOG_DIR}/sft_router_probe.json" ]]; then
-        "$PYTHON_BIN" - "${LOG_DIR}/sft_router_probe.json" "$SFT_ROUTER_PROBE_TRAJ" "$REQUIRE_MULTITIER_SFT" <<'PY'
+        PROBE_GATE_RC=0
+        "$PYTHON_BIN" - "${LOG_DIR}/sft_router_probe.json" "$SFT_ROUTER_PROBE_TRAJ" "$REQUIRE_MULTITIER_SFT" <<'PY' || PROBE_GATE_RC=$?
 import json
 import os
 import sys
@@ -1188,13 +1363,21 @@ if require_multi and len(active_tiers) < 2:
     )
     sys.exit(1)
 PY
+        if [[ "$PROBE_GATE_RC" -ne 0 ]]; then
+            stage_timer_end sft_router_probe failed
+            exit "$PROBE_GATE_RC"
+        fi
     fi
+    stage_timer_end sft_router_probe "$STAGE_STATUS"
 fi
 
 if stage_enabled grpo; then
+    stage_timer_start
+    STAGE_STATUS="ok"
     log_section "Stage 5: Iterative online GRPO (zero-copy LoRA KL + gradient checkpointing)"
     if [[ "$RESUME" -eq 1 && -s "$GRPO_LORA" ]]; then
         printf 'Skipping grpo (--resume): %s already exists.\n' "$GRPO_LORA"
+        STAGE_STATUS="skipped"
     else
         GRPO_LORA_FLAGS=()
         if [[ -n "$INIT_LORA" ]]; then
@@ -1236,12 +1419,16 @@ if stage_enabled grpo; then
             --rollout-log "$GRPO_ROLLOUTS" \
             --output "$GRPO_LORA"
     fi
+    stage_timer_end grpo "$STAGE_STATUS"
 fi
 
 if stage_enabled eval; then
+    stage_timer_start
+    STAGE_STATUS="ok"
     log_section "Stage 6: Held-out evaluation of trained GRPO LoRA adapter"
     if [[ "$RESUME" -eq 1 && -s "$GRPO_CASES" ]]; then
         printf 'Skipping eval (--resume): %s already exists.\n' "$GRPO_CASES"
+        STAGE_STATUS="skipped"
     else
         EVAL_LORA_PATH="$GRPO_LORA"
         if [[ -n "$INIT_LORA" && ! -s "$GRPO_LORA" ]]; then
@@ -1256,16 +1443,21 @@ if stage_enabled eval; then
             "${COMMON_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
+            "${REUSE_NO_TOOL_FLAGS[@]+"${REUSE_NO_TOOL_FLAGS[@]}"}" \
             --lora "$EVAL_LORA_PATH" \
             --current-best-lang "$BASELINE_BEST_LANG" \
             --compiler "$C_COMPILER"
     fi
+    stage_timer_end eval "$STAGE_STATUS"
 fi
 
 if stage_enabled dsl_eval; then
+    stage_timer_start
+    STAGE_STATUS="ok"
     log_section "Stage 7: Head-to-head R1 Typed Surface DSL evaluation (--current-best-lang dsl)"
     if [[ "$RESUME" -eq 1 && -s "$DSL_EVAL_CASES" ]]; then
         printf 'Skipping dsl_eval (--resume): %s already exists.\n' "$DSL_EVAL_CASES"
+        STAGE_STATUS="skipped"
     else
         DSL_LORA_FLAGS=()
         if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
@@ -1276,6 +1468,8 @@ if stage_enabled dsl_eval; then
         DSL_REUSE_FLAGS=()
         if [[ -s "$GRPO_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled eval; }; then
             DSL_REUSE_FLAGS+=(--reuse-no-tool-cases "$GRPO_CASES" --reuse-python-cases "$GRPO_CASES")
+        elif [[ -n "$REUSE_NO_TOOL_CASES" ]]; then
+            DSL_REUSE_FLAGS+=(--reuse-no-tool-cases "$REUSE_NO_TOOL_CASES")
         fi
         DSL_GRAMMAR_FLAGS=()
         if [[ "$CONSTRAIN_DSL_GRAMMAR" -eq 1 ]]; then
@@ -1295,12 +1489,16 @@ if stage_enabled dsl_eval; then
             --current-best-lang dsl \
             --constrain-tool-syntax
     fi
+    stage_timer_end dsl_eval "$STAGE_STATUS"
 fi
 
 if stage_enabled dsl_eval_constrained; then
+    stage_timer_start
+    STAGE_STATUS="ok"
     log_section "Stage 7b (opt-in): Grammar-constrained R1 DSL evaluation (--constrain-dsl-grammar)"
     if [[ "$RESUME" -eq 1 && -s "$DSL_CONSTRAINED_CASES" ]]; then
         printf 'Skipping dsl_eval_constrained (--resume): %s already exists.\n' "$DSL_CONSTRAINED_CASES"
+        STAGE_STATUS="skipped"
     else
         DSL_CONSTR_LORA_FLAGS=()
         if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
@@ -1313,6 +1511,8 @@ if stage_enabled dsl_eval_constrained; then
             DSL_CONSTR_REUSE_FLAGS+=(--reuse-no-tool-cases "$GRPO_CASES" --reuse-python-cases "$GRPO_CASES")
         elif [[ -s "$DSL_EVAL_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled dsl_eval; }; then
             DSL_CONSTR_REUSE_FLAGS+=(--reuse-no-tool-cases "$DSL_EVAL_CASES" --reuse-python-cases "$DSL_EVAL_CASES")
+        elif [[ -n "$REUSE_NO_TOOL_CASES" ]]; then
+            DSL_CONSTR_REUSE_FLAGS+=(--reuse-no-tool-cases "$REUSE_NO_TOOL_CASES")
         fi
         run_sharded_eval \
             "${LOG_DIR}/dsl_constrained_report.json" \
@@ -1328,12 +1528,16 @@ if stage_enabled dsl_eval_constrained; then
             --constrain-tool-syntax \
             --constrain-dsl-grammar
     fi
+    stage_timer_end dsl_eval_constrained "$STAGE_STATUS"
 fi
 
 if stage_enabled router_eval; then
+    stage_timer_start
+    STAGE_STATUS="ok"
     log_section "Stage 7c (opt-in): Autonomous multi-tier routing evaluation (--current-best-langs ${ROUTER_LANGUAGES})"
     if [[ "$RESUME" -eq 1 && -s "$ROUTER_EVAL_CASES" ]]; then
         printf 'Skipping router_eval (--resume): %s already exists.\n' "$ROUTER_EVAL_CASES"
+        STAGE_STATUS="skipped"
     else
         ROUTER_LORA_FLAGS=()
         if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
@@ -1346,6 +1550,8 @@ if stage_enabled router_eval; then
             ROUTER_REUSE_FLAGS+=(--reuse-no-tool-cases "$GRPO_CASES" --reuse-python-cases "$GRPO_CASES")
         elif [[ -s "$DSL_EVAL_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled dsl_eval; }; then
             ROUTER_REUSE_FLAGS+=(--reuse-no-tool-cases "$DSL_EVAL_CASES" --reuse-python-cases "$DSL_EVAL_CASES")
+        elif [[ -n "$REUSE_NO_TOOL_CASES" ]]; then
+            ROUTER_REUSE_FLAGS+=(--reuse-no-tool-cases "$REUSE_NO_TOOL_CASES")
         fi
         ROUTER_GRAMMAR_FLAGS=()
         if [[ "$CONSTRAIN_DSL_GRAMMAR" -eq 1 ]]; then
@@ -1366,9 +1572,11 @@ if stage_enabled router_eval; then
             --compiler "$C_COMPILER" \
             --constrain-tool-syntax
     fi
+    stage_timer_end router_eval "$STAGE_STATUS"
 fi
 
 if stage_enabled summary; then
+    stage_timer_start
     log_section "Stage 8: Offline reference-checked report replay"
     SUMMARY_PAIRS=(
         "baseline:${BASELINE_CASES}"
@@ -1394,6 +1602,7 @@ if stage_enabled summary; then
                 --eval-development-tasks "$DEV_TASKS"
         fi
     done
+    stage_timer_end summary ok
 fi
 
 printf '\nPipeline finished. Artifacts saved under: %s\n' "$RUN_DIR"

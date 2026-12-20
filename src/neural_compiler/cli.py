@@ -224,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         "--families",
         type=str,
         default=None,
-        help="Family preset (`core`, `held_out`, `compute_bound`, `compute_bound_dev`, `all`) or comma list for --export-tasks",
+        help="Family preset (`core`, `held_out`, `compute_bound`, `compute_bound_dev`, `all`) or comma list for --export-tasks or --collect-trajectories",
     )
     parser.add_argument(
         "--per-family",
@@ -733,8 +733,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--check-serving-logits requires --serving-report")
     if args.eval_development_tasks is not None and args.eval_tasks is None:
         parser.error("--eval-development-tasks requires --eval-tasks")
+    if args.families is not None and not (
+        args.export_tasks or args.collect_trajectories
+    ):
+        parser.error("--families requires --export-tasks or --collect-trajectories")
     for flag, value in (
-        ("--families", args.families),
         ("--per-family", args.per_family),
         ("--check-overlap", args.check_overlap),
     ):
@@ -1286,6 +1289,7 @@ def main(argv: list[str] | None = None) -> int:
             filter_timeout_recovery_trajectories,
             load_local_causal_lm,
             load_tasks,
+            resolve_family_selection,
             summarize_trajectory_languages,
         )
 
@@ -1354,6 +1358,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         with args.collect_trajectories.open(encoding="utf-8") as source:
             all_tasks = load_tasks(source)
+        if args.families is not None:
+            selected_families = set(resolve_family_selection(args.families))
+            all_tasks = tuple(
+                task for task in all_tasks if task.family in selected_families
+            )
         if args.max_tasks_per_family is not None:
             family_counts: dict[str, int] = {}
             capped_tasks = []
@@ -1363,6 +1372,20 @@ def main(argv: list[str] | None = None) -> int:
                     capped_tasks.append(task)
                     family_counts[task.family] = seen + 1
             all_tasks = tuple(capped_tasks)
+        if not all_tasks:
+            _write_trajectories_atomic(args.output, ())
+            summary = {
+                "output": str(args.output),
+                "tasks": 0,
+                "collected": 0,
+                "saved": 0,
+                "correct": 0,
+                "mean_reward": 0.0,
+                "calls_by_language": {},
+                "reward_config": asdict(reward_cfg),
+            }
+            print(json.dumps(summary, allow_nan=False))
+            return 0
         if args.num_shards is not None:
             if args.num_shards > len(all_tasks):
                 raise ValueError(
