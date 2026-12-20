@@ -1,0 +1,40 @@
+{
+  "output": "/kaggle/working/neural-compiler-runs/qwen35_4b_kaggle_2xt4_v5_router_weighted_sft/sft_router_probe.jsonl",
+  "shards": 2,
+  "tasks": 140,
+  "saved": 28,
+  "correct": 26,
+  "mean_reward": 0.7870771507232117,
+  "calls_by_language": {
+    "python": 22,
+    "c": 7,
+    "dsl": 3
+  },
+  "calls_by_family_language": {
+    "binomial_coefficient": {
+      "python": 4
+    },
+    "divisor_sum_prefix": {
+      "c": 2,
+      "python": 3
+    },
+    "harmonic_partial_sum": {
+      "python": 4
+    },
+    "linear_congruence": {
+      "c": 1,
+      "dsl": 3,
+      "python": 2
+    },
+    "modular_exponentiation": {
+      "python": 4
+    },
+    "prime_sum_sieve": {
+      "python": 4
+    },
+    "recurrence_prefix": {
+      "c": 4,
+      "python": 1
+    }
+  }
+}

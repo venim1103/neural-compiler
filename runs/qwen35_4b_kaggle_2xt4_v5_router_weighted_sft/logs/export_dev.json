@@ -1,0 +1,1 @@
+{"output": "/kaggle/working/neural-compiler-runs/qwen35_4b_kaggle_2xt4_v5_router_weighted_sft/dev_tasks.json", "tasks": 140, "families": ["binomial_coefficient", "divisor_sum_prefix", "harmonic_partial_sum", "linear_congruence", "modular_exponentiation", "prime_sum_sieve", "recurrence_prefix"], "per_family": 20, "seed": 0}
