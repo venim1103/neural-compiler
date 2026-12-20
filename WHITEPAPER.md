@@ -12,7 +12,7 @@ This whitepaper presents a two-part synthesis grounded in empirical measurements
 
 ---
 
-**Implementation status (2026-12-19):** The repository now implements the end-to-end
+**Implementation status (2026-12-20):** The repository now implements the end-to-end
 supervised P0–P4 stack: native `Qwen3.5` `<tool_call>` / `<tool_response>` protocol, live
 KV + Gated DeltaNet continuation and CUDA/CPU hybrid prefix-cache checkpointing, jailed
 out-of-process execution (`bwrap` + `seccomp` + delegated `cgroup2`, plus explicit
@@ -21,17 +21,20 @@ out-of-process execution (`bwrap` + `seccomp` + delegated `cgroup2`, plus explic
 masking for R1 DSL (`DslGrammarConstraint` / `--constrain-dsl-grammar`, with balanced
 close-tag gating and `allow_def=True`), compact `router` prompting, Best-of-Tiers
 forced-language router SFT (`--router-sft`, `--force-language`, `--top-k-per-case`),
+routing-token-weighted SFT (`--routing-token-weight`) with a stratified post-SFT tier
+probe (`sft_router_probe`, `--max-tasks-per-family`, `--require-multitier-sft`),
 multi-tier routing CLI + per-call/per-iteration language telemetry (`--current-best-langs`,
 `CallRecord.language`, `OnlineGRPOIterationMetrics.calls_by_language`), masked LoRA SFT +
 zero-copy online GRPO with correctness-gated efficiency rewards and explicit
 `reward_config` logging, mixed cohort presets including disjoint `compute_bound` families,
-and schema-v1 offline reference-checked replay. Sections 2.5–2.8 record the frozen
+and schema-v1 offline reference-checked replay. Sections 2.5–2.9 record the frozen
 `2026-12-17` `n=100` baseline (`6ebd52a`), the `2026-12-18` architectural ablations
-(`ca7d43d`), the `2026-12-19` `v4` zero-penalty 5-way `n=120` benchmark (`3e716d2`), and
-the `2026-12-19` `v4b` active-penalty routing RL ablation (`fd20b00`). Routing-token SFT
-loss upweighting (`v5`), pre-warmed executor pooling, and production vLLM/SGLang serving
+(`ca7d43d`), the `2026-12-19` `v4` zero-penalty 5-way `n=120` benchmark (`3e716d2`), the
+`2026-12-19` `v4b` active-penalty routing RL ablation (`fd20b00`), and the `2026-12-20`
+`v5` routing-token-weighted SFT + online GRPO run (`84c4541`). Out-of-distribution greedy
+tier transfer (`v6`), pre-warmed executor pooling, and production vLLM/SGLang serving
 integration remain active next milestones. Historical `E1`–`E3b` sections (§2.1–2.4) are
-preserved verbatim for continuity. See [the project direction & dated milestone log](./docs/review/PROJECT_DIRECTION.md#2026-12-19-v4b-active-penalty-routing-rl-ablation-fd20b00-and-v5-routing-token-sft-plan).
+preserved verbatim for continuity. See [the project direction & dated milestone log](./docs/review/PROJECT_DIRECTION.md#2026-12-20-v5-routing-token-weighted-sft-and-online-grpo-results-84c4541).
 
 ## 1. Taxonomy of "In-Weights Compilation" and Precedent Systems
 
@@ -192,7 +195,23 @@ The paired `n=10` serving check under `prompt_mode="router"` again hit **10/10**
 **Root Causes Diagnosed from `v4b` Artifacts (Driving `v5`):**
 1. **Uniform-weight SFT cannot flip a `-4` to `-7` nat routing prior in 18 steps:** In `sft_trajectories.jsonl`, base-model log-probabilities at `<parameter=language>\n` were `-0.003` to `-0.037` (`96–99.7%`) for `python` vs. `-4.05` to `-4.98` for `c` and `-3.58` to `-6.91` for `dsl`. Because the language decision is 1 token out of ~255 (`~0.4%` of SFT cross-entropy loss), 18 steps at `lr = 1e-5` left GRPO Iteration 1 at `100%` Python (`50/50`), with `0` C calls and only `4` DSL calls across all `384` rollouts.
 2. **Token-length penalty (`0.0005/tok`) caused algorithmic shortcuts without fixing tier collapse:** Penalized GRPO accelerated unseen `totient_sum` median wall-clock **$6.0\times$** vs. `python_tool` (`13.27 s` vs. `80.19 s` p50 via first-call $O(N \log \log N)$ sieves) and cut total generated tokens `-38%` (`23,130` vs. `37,257`), while lifting fixed `python_tool` accuracy to a record **`98.3%` (`118/120`)**. However, length pressure also pushed `router_eval` off `fractions.Fraction` onto a shorter buggy manual loop on `continued_fraction`, dropping accuracy from `20/20` (`python_tool`) to `7/20` (`13` wrong answers — `11` from initializing `num, den = 1, 1` instead of `1, 0`).
-3. **Execution penalty (`0.08/s`) was too mild to let C win `prime_sum_sieve`:** Because Python's bytearray sieve ran in `0.40–0.57 s` on $N \in [2\text{M}, 5\text{M}]$, C won `0/20` on `prime_sum_sieve` and only `12/20` on `divisor_sum_prefix` (`13/140` total in Best-of-Tiers SFT). Next milestone (`v5`): upweight `<parameter=language>` tokens during SFT (`--routing-token-weight`), raise `EXEC_PENALTY` while lowering/zeroing `LENGTH_PENALTY`, and gate GRPO behind a fast post-SFT tier-distribution probe.
+3. **Execution penalty (`0.08/s`) was too mild to let C win `prime_sum_sieve`:** Because Python's bytearray sieve ran in `0.40–0.57 s` on $N \in [2\text{M}, 5\text{M}]$, C won `0/20` on `prime_sum_sieve` and only `12/20` on `divisor_sum_prefix` (`13/140` total in Best-of-Tiers SFT).
+
+#### 2.9 Routing-Token-Weighted SFT and Multi-Tier Online GRPO (`v5`, `n=120`, `2026-12-20`)
+Implementing `--routing-token-weight` (`build_routing_token_weights`), stratified post-SFT tier probing (`sft_router_probe`, `--require-multitier-sft`), and recalibrated penalties (`length_penalty_per_token = 0.00025`, `execution_penalty_per_second = 0.15`, `gate_efficiency_on_correct = true`; `qwen35_4b_kaggle_2xt4_v5_router_weighted_sft`, `84c4541`, `0` overlap, `0` protocol or sandbox errors) broke in-training Python collapse decisively. Recalibrated Best-of-Tiers SFT collect (`140/140` correct, `mean_reward = 0.9173`) lifted C's SFT share **$3.5\times$** over `v4b` to `calls_by_language: {"python": 91, "c": 45, "dsl": 7}` (raw per-tier rates: Python `275/280`, C `200/280`, DSL `146/280`). Three epochs of weighted LoRA SFT (`routing_token_weight = 25.0`, `lr = 2e-5`, `27` steps, `62,061` active tokens, `429` routing tokens) drove total loss from `0.1561 → 0.0876` and **routing-token NLL from `1.0237` (step 2 peak `2.0846`) → `0.3225` (step 23 min `0.1524`)**. On the stratified 28-task dev probe (`sft_router_probe`), the SFT checkpoint achieved `26/28` (`92.9%`) with **all three tiers active (`{"python": 22, "c": 7, "dsl": 3}`)** — passing `--require-multitier-sft` (`recurrence_prefix`: `c: 4, python: 1`; `divisor_sum_prefix`: `c: 2, python: 3`; `linear_congruence`: `dsl: 3, python: 2, c: 1`). Across 8 subsequent iterations of online GRPO (`384` rollouts, `372/384` correct, `32` steps, `62,936` active tokens, `mean_reward = 0.8790 → 0.8734`), multi-tier exploration stayed active in **every iteration**, totaling **`285` Python (68.7%), `119` C (28.7%), and `11` DSL (2.7%)** calls and peaking at **`63.6%` C (`35/55` calls)** in Iteration 8 (vs. `0` C and `4` DSL calls across all 8 iterations in `v4b`).
+
+| Unseen Evaluation Path (`n=120`, `v5` Weighted-SFT + GRPO LoRA) | Accuracy (95% CI) | `s / correct` | Gen Tokens | Tool Calls | Total Exec (s) | Key Per-Family Outcomes (`n=20` each) / Tiers |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`no_tool`** | 14.2% [9.0%, 21.5%] | 446.36 | 116,722 | 0 | 0.0 | `15/20` `continued_fraction`, `2/20` `gcd_lcm_pair`, `99` `budget_exh` |
+| **`python_tool`** | **99.2%** [95.4%, 99.9%] | 23.92 | 34,126 | 144 | 594.3 | `20/20` on 5 families; **`19/20` `totient_sum`** (`67.66 s/corr`, `61.36 s` p50, `20.00 s` p50 exec) |
+| **`router_eval` (`py,c,dsl`, `prompt_mode="router"`)** | **92.5%** [86.4%, 96.0%] | **13.91** | **20,431** | 125 | **165.7** | `20/20` `gcd_lcm_pair`/`fibonacci_mod`/`polynomial_eval_mod`; **`19/20` `totient_sum`** (**`15.23 s/corr`**, `1.84 s` p50 exec, **$4.44\times$ faster**, `0` to); `18/20` `divisor_sum`; `14/20` `continued_fraction`; **`python: 125, c: 0, dsl: 0`** |
+
+The paired `n=10` serving benchmark under `prompt_mode="router"` again confirmed bit-exact prefix-cache equivalence: all three modes hit **10/10** accuracy (`2,272` gen tokens, `python: 10`), `prefix_cached_resubmission` (`160.36 s`, `111.9 ms` p50 response, `139.8 MiB` peak checkpoint, `10/10` hits) matched `live_pause_resume` (`160.14 s`, `104.3 ms` p50) to **10/10 exact logit tensors (`max_abs_diff = 0.0`)**, and `full_reprefill_resubmission` (`165.77 s`, `10,636` vs. `4,513` prefill tokens) took `749.8 ms` p50 (**$6.7\text{–}7.2\times$ slower**, `0/10` exact float16 logits, `max_abs_diff = 0.1484`).
+
+**Key `v5` Findings & Remaining Gap (Driving `v6`):**
+1. **Routing-token SFT upweighting breaks in-training Python collapse completely:** Boosting `<parameter=language>` loss weight to `25.0` flipped the base model's routing prior in 27 SFT steps (all 3 tiers active in `sft_router_probe`) and sustained `28.7%` C + `2.7%` DSL exploration throughout all 8 GRPO iterations (`119` C / `11` DSL calls vs. `0` C / `4` DSL in `v4b`).
+2. **Record unseen efficiency and accuracy:** `v5` set new highs across both paths — **`99.2%` (`119/120`, `0` timeouts)** on fixed `python_tool` and **`92.5%` (`111/120`, `13.91 s/corr`, `0` timeouts)** on `router_eval` (**$1.72\times$ faster** than `python_tool` overall with **`-40%` fewer generated tokens**). On unseen `totient_sum`, `router_eval` matched `python_tool`'s `19/20` accuracy while cutting execution time from `554.3 s → 67.4 s` and wall-clock per correct answer **$4.44\times$** (`67.66 → 15.23 s/corr`, `-48.7 s` p50 paired delta). Halving `LENGTH_PENALTY` (`0.0005 → 0.00025`) also doubled `continued_fraction` accuracy (`7/20 → 14/20`).
+3. **Out-of-distribution greedy tier transfer remains open:** Despite `29%` C usage during `temperature = 0.7` dev GRPO (peaking at `63.6%` in Iteration 8), greedy (`temperature = 0.0`) `router_eval` on the 6 unseen eval families still selected `python` on `125/125` calls. Dev probe breakdowns indicate two compounding causes: (a) with only 7 dev family templates, LoRA associated C/DSL with specific seen family cues (`recurrence_prefix`, `divisor_sum_prefix`, `linear_congruence`) rather than general complexity features, and (b) `wasmtime`'s `148 ms` cold-start overhead under `EXEC_PENALTY = 0.15` starved DSL to `7/140` SFT trajectories — motivating broader dev task diversity and pre-warmed DSL execution in `v6`.
 
 ---
 

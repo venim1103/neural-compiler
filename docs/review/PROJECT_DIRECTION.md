@@ -1297,6 +1297,75 @@ across `core,prime_sum_sieve,divisor_sum_prefix` and `120` unseen eval tasks acr
      `LENGTH_PENALTY = 0.0` (or `0.0001`), `EXEC_PENALTY = 0.25`, `SFT_EPOCHS = 4`, `SFT_LR = 3e-5`,
      and `ROUTING_TOKEN_WEIGHT = 15.0`.
 
+### 2026-12-20: `v5` routing-token-weighted SFT and online GRPO results (`84c4541`)
+
+Implemented `v5` routing-token SFT upweighting (`build_routing_token_weights`,
+`--routing-token-weight`, `TrainSummary` routing NLL metrics), stratified post-SFT tier probing
+(`--max-tasks-per-family`, Stage 4c `sft_router_probe`, `--require-multitier-sft` with persisted
+`calls_by_family_language`), and Kaggle Cell 5–7 `PIPELINE_ERROR` partial-upload protection
+(`2d480ae`, `84c4541`). Based on `v4b`'s measured `tier_benchmark.json` latencies (`c_tcc = 8.2 ms`,
+`python = 107.8 ms`, `dsl = 147.6 ms`), recalibrated penalties to `LENGTH_PENALTY = 0.00025` and
+`EXEC_PENALTY = 0.15` (with `SFT_EPOCHS = 3`, `SFT_LR = 2e-5`, `ROUTING_TOKEN_WEIGHT = 25.0`) and
+completed Kaggle `2× T4` run `qwen35_4b_kaggle_2xt4_v5_router_weighted_sft` (all 36 unzipped
+artifacts auto-pushed to `origin/kaggle-results` @ `cce9e3d`, `git_sha: 84c4541`;
+`Qwen/Qwen3.5-4B`, `float16`, `--sandbox container`, `prompt_mode="router"`; `140` dev tasks
+across `core,prime_sum_sieve,divisor_sum_prefix` and `120` unseen eval tasks across
+`held_out,totient_sum`, `0` overlap, `0` protocol or sandbox errors):
+
+- **Training & post-SFT probe summary (in-training Python collapse broken):**
+  - Raw forced-language collect (`280` rollouts/tier): `python` `275/280` (`mean_reward = 0.8553`),
+    `c` `200/280` (`0.8448`), `dsl` `146/280` (`0.9024`).
+  - Best-of-Tiers `top-1` SFT merge (`collect_sft.json`): `140/140` correct, `mean_reward = 0.9173`,
+    `calls_by_language: {"python": 91, "c": 45, "dsl": 7}` (C share rose **$3.5\times$** over `v4b`'s
+    `13`, while `wasmtime`'s `148 ms` cold-start latency under `EXEC_PENALTY = 0.15` reduced DSL from
+    `34 → 7`).
+  - Routing-token-weighted LoRA SFT (`train_sft.json`): `routing_token_weight = 25.0`, `3` epochs,
+    `27` steps, `62,061` active tokens, `429` routing tokens; total loss `0.15615 → 0.08764`,
+    **routing-token NLL `1.0237` (step 2 peak `2.0846`) → `0.3225` (step 23 min `0.1524`)**.
+  - Post-SFT stratified probe (`sft_router_probe.json`, `28` dev tasks, `4`/family): **`26/28`
+    correct (`92.9%`)**, `mean_reward = 0.7871`, **`calls_by_language: {"python": 22, "c": 7,
+    "dsl": 3}`** — passed `--require-multitier-sft` with all 3 tiers active (`recurrence_prefix`:
+    `c: 4, python: 1`; `divisor_sum_prefix`: `c: 2, python: 3`; `linear_congruence`: `dsl: 3,
+    python: 2, c: 1`; remaining 4 dev families: `python: 4` each).
+  - Online GRPO (`train_online_grpo.json`): `8` iterations × `8` tasks × `6` rollouts = `384`
+    rollouts (`372/384` correct, `32` steps, `62,936` active tokens), verified
+    `reward_config: {length_penalty_per_token: 0.00025, execution_penalty_per_second: 0.15,
+    gate_efficiency_on_correct: true}`, `initial_mean_reward = 0.8790`,
+    `final_mean_reward = 0.8734`. Sustained multi-tier routing in **every iteration**:
+    - Per-iteration `(python / c / dsl)` calls: Iter 1 `37/17/0`, Iter 2 `37/15/1`, Iter 3
+      `33/17/3`, Iter 4 `40/10/2`, Iter 5 `41/8/2`, Iter 6 `38/8/3`, Iter 7 `39/9/0`, Iter 8
+      **`20/35/0`** (`63.6%` C).
+    - Totals across 8 iterations: **`285` Python (68.7%), `119` C (28.7%), `11` DSL (2.7%)**
+      (vs. `0` C and `4` DSL in `v4b`).
+- **Unseen eval (`n=120`, offline reference-verified via `replay_router_eval.json`):**
+  - `no_tool`: **14.2%** (`17/120`, `[9.0%, 21.5%]`), `446.36 s/corr`, `116,722` gen tokens, `99`
+    `budget_exhausted`, `4` `wrong_answer`.
+  - `python_tool` (`v5` LoRA): **99.2%** (`119/120`, `[95.4%, 99.9%]`, new repo high), `23.92 s/corr`
+    (`[20.39, 28.26]`), `34,126` gen tokens, `144` calls, `594.33 s` exec, `0` timeouts (`20/20` on
+    all 5 `held_out` families; `19/20` `totient_sum` at `67.66 s/corr`, `61.36 s` p50, `20.00 s` p50
+    exec).
+  - `router_eval` (`python,c,dsl`): **92.5%** (`111/120`, `[86.4%, 96.0%]`), **`13.91 s/corr`**
+    (`[12.63, 15.36]` — **$1.72\times$ faster** than `python_tool`, new repo best), **`20,431` gen
+    tokens** (`-40%` vs. `python_tool`), `165.71 s` total exec, `0` timeouts, `125` calls with
+    **`calls_by_language: {"python": 125}`** (`20/20` `gcd_lcm_pair` [`5.75 s/corr`],
+    `fibonacci_mod` [`17.04 s/corr`, `-10.24 s` p50 vs. `python_tool`], and `polynomial_eval_mod`
+    [`16.73 s/corr`]; **`19/20` `totient_sum`** at **`15.23 s/corr`** and `1.84 s` p50 exec —
+    **$4.44\times$ faster** than `python_tool` with `-48.68 s` p50 paired delta and `0` timeouts;
+    `18/20` `divisor_sum`; `14/20` `continued_fraction`, doubled from `7/20` in `v4b`).
+- **Serving benchmark (`n=10`, `prompt_mode="router"`, `v5` GRPO LoRA, `cuda:0` Tesla T4):**
+  - All three modes hit **10/10** (`2,272` gen tokens, `python: 10`): `live_pause_resume`
+    (`160.14 s`, `104.3 ms` p50), `prefix_cached_resubmission` (`160.36 s`, `111.9 ms` p50,
+    `139.8 MiB` peak checkpoint, `10/10` hits, **10/10 exact logit tensors vs. live with
+    `max_abs_diff = 0.0`**), and `full_reprefill_resubmission` (`165.77 s`, `10,636` vs. `4,513`
+    prefill tokens, `749.8 ms` p50 — $6.7\text{–}7.2\times$ slower, `max_abs_diff = 0.1484`).
+- **Remaining gap & `v6` direction:**
+  - While `v5` eliminated in-training Python collapse and delivered record unseen efficiency
+    (`13.91 s/corr` at `92.5%`, `4.44×` speedup on `totient_sum`), greedy (`temperature = 0.0`)
+    unseen `router_eval` still emitted `python` on `125/125` calls. Next milestones (`v6`):
+    broaden dev task-family diversity (reducing template-name cue memorization so complexity-based
+    C routing generalizes OOD to unseen compute-bound tasks like `totient_sum`) and pre-warm the
+    jailed `wasmtime` DSL executor so DSL is no longer penalized by `148 ms` cold-start overhead.
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints
