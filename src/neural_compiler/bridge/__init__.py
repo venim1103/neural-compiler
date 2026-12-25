@@ -20,6 +20,7 @@ from .native import (
     run_c,
     run_hex,
     run_wat,
+    shutdown_wasm_workers,
 )
 from .protocol import RUN_TOOL, ProtocolError, QwenToolProtocol, ToolCall, build_run_tool
 from .seccomp import (
@@ -77,4 +78,5 @@ __all__ = [
     "run_jailed",
     "run_python",
     "run_wat",
+    "shutdown_wasm_workers",
 ]

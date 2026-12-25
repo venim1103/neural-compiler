@@ -7,21 +7,34 @@ containment qualification before running untrusted workloads.
 
 from __future__ import annotations
 
+import atexit
 import ctypes
+import json
+import os
+import selectors
+import signal
+import socket
+import struct
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Set
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from . import execution as _execution
 from . import runtime
 from .cgroups import CgroupLimits
 from .execution import (
     MAX_OUTPUT_BYTES,
+    MEMORY_BYTES,
     ExecutionResult,
     SandboxMode,
+    _build_bwrap_base_args,
+    _canonicalize_container_stderr,
     _resolve_jailed_executable,
     _sandbox_error,
     _validate_execution_budget,
@@ -325,6 +338,465 @@ def _run_jailed_runtime(
     return result
 
 
+_DEFAULT_RUN_JAILED = run_jailed
+_DISABLE_WASM_WORKER_ENV = "NEURAL_COMPILER_DISABLE_WASM_WORKER"
+_WORKER_RESPONSE_GRACE_SECONDS = 0.25
+_WORKER_READY_MAX_BYTES = 16 * 1024
+
+
+def _send_frame_sock(sock: socket.socket, payload: bytes, deadline: float) -> None:
+    frame = memoryview(struct.pack(">I", len(payload)) + payload)
+    sent = 0
+    with selectors.DefaultSelector() as selector:
+        selector.register(sock, selectors.EVENT_WRITE)
+        while sent < len(frame):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Wall-clock deadline exceeded")
+            events = selector.select(remaining)
+            if not events:
+                raise TimeoutError("Wall-clock deadline exceeded")
+            try:
+                written = sock.send(frame[sent:])
+            except (BlockingIOError, InterruptedError):
+                continue
+            if written <= 0:
+                raise BrokenPipeError("Wasm worker closed control socket")
+            sent += written
+
+
+def _recv_exact_sock(sock: socket.socket, length: int, deadline: float) -> bytes:
+    buf = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(sock, selectors.EVENT_READ)
+        while len(buf) < length:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Wall-clock deadline exceeded")
+            events = selector.select(remaining)
+            if not events:
+                raise TimeoutError("Wall-clock deadline exceeded")
+            try:
+                chunk = sock.recv(length - len(buf))
+            except (BlockingIOError, InterruptedError):
+                continue
+            if not chunk:
+                raise EOFError("Wasm worker closed control socket")
+            buf.extend(chunk)
+    return bytes(buf)
+
+
+def _recv_frame_sock(sock: socket.socket, max_bytes: int, deadline: float) -> bytes:
+    header = _recv_exact_sock(sock, 4, deadline)
+    length = struct.unpack(">I", header)[0]
+    if length == 0 or length > max_bytes:
+        raise ValueError(f"Invalid worker response frame size: {length}")
+    return _recv_exact_sock(sock, length, deadline)
+
+
+class _PrewarmedWasmWorker:
+    """Long-lived jailed Wasmtime zygote that forks a fresh child per request."""
+
+    def __init__(
+        self,
+        sandbox: SandboxMode,
+        *,
+        bwrap_no_proc: bool,
+        executable: str,
+        prefix: str,
+    ) -> None:
+        self.sandbox = sandbox
+        self.bwrap_no_proc = bwrap_no_proc
+        self.executable = executable
+        self.prefix = prefix
+        self._lock = threading.Lock()
+        self._owner_pid = os.getpid()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._sock: socket.socket | None = None
+        self._workdir: tempfile.TemporaryDirectory[str] | None = None
+        self._container_tmp: tempfile.TemporaryDirectory[str] | None = None
+        self.worker_pid: int | None = None
+
+    def _detach_after_fork(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        if self._proc is not None and self._proc.stderr is not None:
+            try:
+                self._proc.stderr.close()
+            except OSError:
+                pass
+        self._sock = None
+        self._proc = None
+        self._workdir = None
+        self._container_tmp = None
+        self.worker_pid = None
+        self._owner_pid = os.getpid()
+
+    def _close_locked(self, *, graceful: bool = True) -> None:
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        proc = self._proc
+        self._proc = None
+        self.worker_pid = None
+        if proc is not None:
+            if proc.poll() is None:
+                if graceful:
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+        if self._workdir is not None:
+            try:
+                self._workdir.cleanup()
+            except OSError:
+                pass
+            self._workdir = None
+        if self._container_tmp is not None:
+            try:
+                self._container_tmp.cleanup()
+            except OSError:
+                pass
+            self._container_tmp = None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._owner_pid != os.getpid():
+                self._detach_after_fork()
+                return
+            self._close_locked(graceful=True)
+
+    def _read_startup_stderr(self) -> tuple[str, int | None]:
+        proc = self._proc
+        if proc is None:
+            return "", None
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+        stderr = ""
+        if proc.stderr is not None:
+            try:
+                stderr = proc.stderr.read().decode("utf-8", errors="replace").strip()
+            except OSError:
+                stderr = ""
+        return stderr, proc.returncode
+
+    def _start_locked(self, deadline: float) -> ExecutionResult | None:
+        runtime_source = Path(runtime.__file__).read_text(encoding="utf-8")
+        workdir = tempfile.TemporaryDirectory(prefix="neural-compiler-wasm-worker-")
+        container_tmp: tempfile.TemporaryDirectory[str] | None = None
+        host_sock: socket.socket | None = None
+        worker_sock: socket.socket | None = None
+        try:
+            work = Path(workdir.name)
+            (work / "runtime.py").write_text(runtime_source, encoding="utf-8")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                workdir.cleanup()
+                return ExecutionResult(
+                    "timeout",
+                    stderr="Wasm worker startup exhausted the wall-clock deadline",
+                )
+            python_exe = _resolve_jailed_executable(self.executable)
+            popen_kwargs: dict[str, object] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.PIPE,
+                "start_new_session": True,
+            }
+            if self.sandbox == "bwrap":
+                bwrap_args = _build_bwrap_base_args(
+                    work,
+                    writable=False,
+                    runtime_prefix=Path(self.prefix),
+                )
+                if bwrap_args is None:
+                    workdir.cleanup()
+                    return ExecutionResult(
+                        "sandbox_error", stderr="bubblewrap (bwrap) is required"
+                    )
+                cmd = [
+                    *bwrap_args,
+                    python_exe,
+                    "-I",
+                    "/work/runtime.py",
+                    "--worker",
+                    str(MEMORY_BYTES),
+                ]
+            else:
+                container_tmp = tempfile.TemporaryDirectory(
+                    prefix="neural-compiler-wasm-tmp-"
+                )
+                cmd = [
+                    python_exe,
+                    "-I",
+                    str(work / "runtime.py"),
+                    "--worker",
+                    str(MEMORY_BYTES),
+                ]
+                popen_kwargs["cwd"] = str(work.resolve())
+                popen_kwargs["env"] = {
+                    "PATH": "/usr/bin:/bin",
+                    "TMPDIR": container_tmp.name,
+                }
+
+            host_sock, worker_sock = socket.socketpair(
+                socket.AF_UNIX, socket.SOCK_STREAM
+            )
+            popen_kwargs["stdin"] = worker_sock.fileno()
+            try:
+                proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[call-overload]
+            finally:
+                worker_sock.close()
+                worker_sock = None
+
+            host_sock.setblocking(False)
+            self._workdir = workdir
+            self._container_tmp = container_tmp
+            self._proc = proc
+            self._sock = host_sock
+            host_sock = None
+            workdir = None  # type: ignore[assignment]
+            container_tmp = None
+
+            try:
+                raw_ready = _recv_frame_sock(
+                    self._sock, _WORKER_READY_MAX_BYTES, deadline
+                )
+            except TimeoutError:
+                self._close_locked(graceful=False)
+                return ExecutionResult(
+                    "timeout",
+                    stderr="Wasm worker startup exhausted the wall-clock deadline",
+                )
+            except (EOFError, OSError, ValueError) as exc:
+                stderr, returncode = self._read_startup_stderr()
+                self._close_locked(graceful=False)
+                detail = stderr or str(exc)
+                return ExecutionResult(
+                    "sandbox_error",
+                    stderr=detail,
+                    returncode=returncode,
+                )
+
+            try:
+                ready_msg = json.loads(raw_ready.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._close_locked(graceful=False)
+                return ExecutionResult(
+                    "sandbox_error", stderr=f"Invalid worker startup message: {exc}"
+                )
+
+            if not isinstance(ready_msg, dict) or not ready_msg.get("ready"):
+                err_text = str(
+                    ready_msg.get("error", "Wasm worker failed to initialize")
+                    if isinstance(ready_msg, dict)
+                    else "Wasm worker failed to initialize"
+                )
+                status_code = (
+                    int(ready_msg["status"])
+                    if isinstance(ready_msg, dict)
+                    and isinstance(ready_msg.get("status"), int)
+                    else 4
+                )
+                self._close_locked(graceful=True)
+                return ExecutionResult(
+                    "sandbox_error", stderr=err_text, returncode=status_code
+                )
+
+            self.worker_pid = (
+                int(ready_msg["pid"])
+                if isinstance(ready_msg.get("pid"), int)
+                else proc.pid
+            )
+            return None
+        except OSError as exc:
+            self._close_locked(graceful=False)
+            return _sandbox_error(exc)
+        finally:
+            if worker_sock is not None:
+                worker_sock.close()
+            if host_sock is not None:
+                host_sock.close()
+            if container_tmp is not None:
+                container_tmp.cleanup()
+            if workdir is not None:
+                workdir.cleanup()
+
+    def execute(
+        self,
+        code: str,
+        fuel: int,
+        deadline: float,
+        output_limit: int,
+    ) -> ExecutionResult:
+        with self._lock:
+            if self._owner_pid != os.getpid():
+                self._detach_after_fork()
+            if self.sandbox == "bwrap" and _execution.shutil.which("bwrap") is None:
+                self._close_locked(graceful=True)
+                return ExecutionResult(
+                    "sandbox_error", stderr="bubblewrap (bwrap) is required"
+                )
+
+            for attempt in range(2):
+                was_warm = (
+                    self._proc is not None
+                    and self._proc.poll() is None
+                    and self._sock is not None
+                )
+                if not was_warm:
+                    self._close_locked(graceful=False)
+                    startup_error = self._start_locked(deadline)
+                    if startup_error is not None:
+                        return startup_error
+
+                assert self._sock is not None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return ExecutionResult(
+                        "timeout",
+                        stderr="Native setup exhausted the wall-clock deadline",
+                    )
+
+                request_payload = json.dumps(
+                    {
+                        "code": code,
+                        "fuel": fuel,
+                        "timeout": remaining,
+                        "output_limit": output_limit,
+                    }
+                ).encode("utf-8")
+                try:
+                    _send_frame_sock(self._sock, request_payload, deadline)
+                    raw_response = _recv_frame_sock(
+                        self._sock,
+                        output_limit * 4 + 16384,
+                        deadline + _WORKER_RESPONSE_GRACE_SECONDS,
+                    )
+                except TimeoutError:
+                    self._close_locked(graceful=False)
+                    return ExecutionResult(
+                        "timeout", stderr="Wall-clock deadline exceeded"
+                    )
+                except (BrokenPipeError, ConnectionResetError, EOFError, OSError) as exc:
+                    self._close_locked(graceful=False)
+                    if was_warm and attempt == 0:
+                        continue
+                    return ExecutionResult(
+                        "sandbox_error", stderr=f"Wasm worker IPC failed: {exc}"
+                    )
+                except ValueError as exc:
+                    self._close_locked(graceful=False)
+                    return ExecutionResult("sandbox_error", stderr=str(exc))
+
+                try:
+                    payload = json.loads(raw_response.decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ValueError("Worker response must be a JSON object")
+                    status = payload["status"]
+                    stdout = str(payload.get("stdout", ""))
+                    stderr = str(payload.get("stderr", ""))
+                    returncode = payload.get("returncode")
+                    if returncode is not None and type(returncode) is not int:
+                        raise ValueError("Invalid worker returncode")
+                    if (
+                        self.sandbox == "container"
+                        and stderr
+                        and self._workdir is not None
+                    ):
+                        stderr = _canonicalize_container_stderr(
+                            stderr,
+                            Path(self._workdir.name),
+                            None
+                            if self._container_tmp is None
+                            else self._container_tmp.name,
+                        )
+                    return ExecutionResult(status, stdout, stderr, returncode)
+                except (KeyError, TypeError, UnicodeDecodeError, ValueError) as exc:
+                    self._close_locked(graceful=False)
+                    return ExecutionResult(
+                        "sandbox_error",
+                        stderr=f"Invalid worker response payload: {exc}",
+                    )
+
+            return ExecutionResult(
+                "sandbox_error", stderr="Wasm worker failed to restart"
+            )
+
+
+_WASM_WORKERS_LOCK = threading.Lock()
+_WASM_WORKERS: dict[tuple[SandboxMode, bool, str, str], _PrewarmedWasmWorker] = {}
+
+
+def _get_wasm_worker(sandbox: SandboxMode) -> _PrewarmedWasmWorker:
+    key = (
+        sandbox,
+        os.environ.get(_execution._BWRAP_NO_PROC_ENV) == "1",
+        sys.executable,
+        sys.prefix,
+    )
+    with _WASM_WORKERS_LOCK:
+        worker = _WASM_WORKERS.get(key)
+        if worker is None:
+            worker = _PrewarmedWasmWorker(
+                sandbox,
+                bwrap_no_proc=key[1],
+                executable=key[2],
+                prefix=key[3],
+            )
+            _WASM_WORKERS[key] = worker
+        return worker
+
+
+def shutdown_wasm_workers() -> None:
+    """Shut down all pre-warmed jailed Wasmtime workers and clean up temp dirs."""
+    with _WASM_WORKERS_LOCK:
+        workers = list(_WASM_WORKERS.values())
+        _WASM_WORKERS.clear()
+    for worker in workers:
+        worker.close()
+
+
+atexit.register(shutdown_wasm_workers)
+
+
+def _should_use_wasm_worker(
+    *,
+    seccomp: SeccompPolicy | None,
+    cgroup: CgroupLimits | None,
+) -> bool:
+    return (
+        seccomp is None
+        and cgroup is None
+        and run_jailed is _DEFAULT_RUN_JAILED
+        and os.environ.get(_DISABLE_WASM_WORKER_ENV) != "1"
+    )
+
+
 def run_wat(
     code: str,
     fuel: int = 20_000_000_000,
@@ -337,9 +809,22 @@ def run_wat(
 ) -> ExecutionResult:
     """Execute WAT (`export "solve" -> i64`) in a jailed Wasmtime worker.
 
+    Uses a pre-warmed jailed Wasmtime fork-per-request worker when no custom
+    per-request seccomp/cgroup policy is supplied, avoiding repeated Python +
+    Wasmtime cold starts while isolating each request in a fresh forked child
+    with per-request `RLIMIT_CPU`, fuel, and memory limits.
+
     Fuel must be a positive integer representable by an unsigned 64-bit counter.
     Missing/unloadable runtime imports are sandbox_error, not guest errors.
     """
+    sandbox_mode = _validate_sandbox_mode(sandbox)
+    validate_code(code)
+    _validate_runtime_budget("wat", fuel, "fuel")
+    deadline = _request_deadline(timeout, output_limit)
+    if _should_use_wasm_worker(seccomp=seccomp, cgroup=cgroup):
+        return _get_wasm_worker(sandbox_mode).execute(
+            code, fuel, deadline, output_limit
+        )
     return _run_jailed_runtime(
         "wat",
         code,
@@ -348,7 +833,7 @@ def run_wat(
         output_limit=output_limit,
         seccomp=seccomp,
         cgroup=cgroup,
-        sandbox=sandbox,
+        sandbox=sandbox_mode,
     )
 
 

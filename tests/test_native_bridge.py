@@ -644,3 +644,188 @@ def test_real_jail_ubsan_and_tcc_compile_seccomp() -> None:
         )
         tcc_res = execute_program("c", clean_c, tcc_policy)
         assert tcc_res.status == "ok" and tcc_res.stdout.strip() == "42", tcc_res
+
+
+def test_prewarmed_wasm_worker_fails_closed_when_bwrap_missing(monkeypatch) -> None:
+    from neural_compiler.bridge import execution, shutdown_wasm_workers
+
+    shutdown_wasm_workers()
+    monkeypatch.setattr(execution.shutil, "which", lambda _: None)
+    res = run_wat('(module (func (export "solve") (result i64) i64.const 42))')
+    assert res.status == "sandbox_error"
+    assert "bwrap" in res.stderr
+
+
+@pytest.mark.parametrize("sandbox_mode", ["bwrap", "container"])
+def test_prewarmed_wasm_worker_parity_isolation_and_recovery(
+    sandbox_mode: str,
+) -> None:
+    import os
+    import signal
+    from neural_compiler.bridge import native, shutdown_wasm_workers
+    from neural_compiler.ir import run_dsl
+
+    if importlib.util.find_spec("wasmtime") is None:
+        pytest.skip("wasmtime unavailable; no unjailed fallback")
+    if sandbox_mode == "bwrap":
+        probe = run_python("print(0)", timeout=3, output_limit=1024)
+        if probe.status == "sandbox_error":
+            pytest.skip(f"bubblewrap namespaces unavailable: {probe.stderr}")
+
+    shutdown_wasm_workers()
+    try:
+        # 1. Warm up and verify basic i64, multi-value i64, and DSL solve_list.
+        ok = run_wat(
+            '(module (func (export "solve") (result i64) i64.const 42))',
+            timeout=10,
+            sandbox=sandbox_mode,  # type: ignore[arg-type]
+        )
+        assert ok.status == "ok" and ok.stdout == "42\n", ok
+
+        worker = native._get_wasm_worker(sandbox_mode)  # type: ignore[arg-type]
+        assert worker._proc is not None and worker._proc.poll() is None
+        zygote_pid = worker._proc.pid
+
+        multi = run_wat(
+            '(module (func (export "solve") (result i64 i64) i64.const 6 i64.const 144))',
+            timeout=5,
+            sandbox=sandbox_mode,  # type: ignore[arg-type]
+        )
+        assert multi.status == "ok" and multi.stdout == "6 144\n", multi
+
+        dsl_ok = run_dsl(
+            "powmod(2, 10, 1000)\n",
+            timeout=5,
+            sandbox=sandbox_mode,  # type: ignore[arg-type]
+        )
+        assert dsl_ok.status == "ok" and dsl_ok.stdout == "24\n", dsl_ok
+
+        # 2. Error / containment paths keep the zygote alive via fork-per-request isolation.
+        bad_wat = run_wat(
+            "not valid wat",
+            timeout=5,
+            sandbox=sandbox_mode,  # type: ignore[arg-type]
+        )
+        assert bad_wat.status == "compile_error" and bad_wat.returncode == 2, bad_wat
+
+        mem_oob = run_wat(
+            '(module (memory 1025) (func (export "solve") (result i64) i64.const 1))',
+            timeout=5,
+            sandbox=sandbox_mode,  # type: ignore[arg-type]
+        )
+        assert mem_oob.status == "runtime_error", mem_oob
+
+        fuel_out = run_wat(
+            '(module (func (export "solve") (result i64) (loop $l (br $l)) i64.const 0))',
+            fuel=1_000,
+            timeout=5,
+            sandbox=sandbox_mode,  # type: ignore[arg-type]
+        )
+        assert fuel_out.status == "timeout" and fuel_out.returncode == 3, fuel_out
+        assert "fuel" in fuel_out.stderr.lower()
+
+        wall_out = run_wat(
+            '(module (func (export "solve") (result i64) (loop $l (br $l)) i64.const 0))',
+            fuel=(1 << 63) - 1,
+            timeout=0.35,
+            sandbox=sandbox_mode,  # type: ignore[arg-type]
+        )
+        assert wall_out.status == "timeout", wall_out
+
+        # Output limit enforced per forked child without breaking the zygote.
+        list_prog = (
+            "def solve():\n"
+            "    out = []\n"
+            "    i = 0\n"
+            "    while i < 200:\n"
+            "        out.append(i + 100000)\n"
+            "        i += 1\n"
+            "    return out\n"
+        )
+        out_cap = run_dsl(
+            list_prog,
+            timeout=5,
+            output_limit=64,
+            sandbox=sandbox_mode,  # type: ignore[arg-type]
+        )
+        assert out_cap.status == "output_limit", out_cap
+        assert len(out_cap.stdout.encode("utf-8")) <= 64
+
+        # State isolation: a trapping module after memory/global mutation leaves next call clean.
+        mutate_and_trap = (
+            "(module (memory 1) (global $g (mut i64) (i64.const 0)) "
+            '(func (export "solve") (result i64) '
+            "i64.const 999 global.set $g "
+            "i32.const 0 i64.const 12345 i64.store "
+            "unreachable))"
+        )
+        trapped = run_wat(
+            mutate_and_trap,
+            timeout=5,
+            sandbox=sandbox_mode,  # type: ignore[arg-type]
+        )
+        assert trapped.status == "runtime_error", trapped
+
+        after = run_wat(
+            '(module (memory 1) (func (export "solve") (result i64) i32.const 0 i64.load))',
+            timeout=5,
+            sandbox=sandbox_mode,  # type: ignore[arg-type]
+        )
+        assert after.status == "ok" and after.stdout == "0\n", after
+        assert worker._proc is not None and worker._proc.pid == zygote_pid
+
+        # 3. Transparent recovery if the cached zygote dies externally between requests.
+        os.kill(zygote_pid, signal.SIGKILL)
+        worker._proc.wait(timeout=2)
+        recovered = run_wat(
+            '(module (func (export "solve") (result i64) i64.const 77))',
+            timeout=10,
+            sandbox=sandbox_mode,  # type: ignore[arg-type]
+        )
+        assert recovered.status == "ok" and recovered.stdout == "77\n", recovered
+        assert worker._proc is not None and worker._proc.pid != zygote_pid
+    finally:
+        shutdown_wasm_workers()
+
+
+def test_prewarmed_wasm_worker_eliminates_cold_start_latency(monkeypatch) -> None:
+    import statistics
+    import time
+    from neural_compiler.bridge import native, shutdown_wasm_workers
+    from neural_compiler.ir import run_dsl
+
+    if importlib.util.find_spec("wasmtime") is None:
+        pytest.skip("wasmtime unavailable; no unjailed fallback")
+    probe = run_python("print(0)", timeout=3, output_limit=1024)
+    if probe.status == "sandbox_error":
+        pytest.skip(f"bubblewrap namespaces unavailable: {probe.stderr}")
+
+    shutdown_wasm_workers()
+    try:
+        # Warm up the jailed Wasmtime zygote once.
+        warm_probe = run_dsl("powmod(2, 10, 1000)\n", timeout=10)
+        assert warm_probe.status == "ok" and warm_probe.stdout == "24\n", warm_probe
+
+        warm_ms: list[float] = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            res = run_dsl("powmod(2, 10, 1000)\n", timeout=5)
+            warm_ms.append((time.perf_counter() - t0) * 1e3)
+            assert res.status == "ok" and res.stdout == "24\n", res
+
+        monkeypatch.setenv(native._DISABLE_WASM_WORKER_ENV, "1")
+        cold_ms: list[float] = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            res = run_dsl("powmod(2, 10, 1000)\n", timeout=5)
+            cold_ms.append((time.perf_counter() - t0) * 1e3)
+            assert res.status == "ok" and res.stdout == "24\n", res
+
+        warm_med = statistics.median(warm_ms)
+        cold_med = statistics.median(cold_ms)
+        assert warm_med < 50.0, f"Expected warm DSL median < 50 ms, got {warm_med:.2f} ms"
+        assert warm_med < cold_med / 3.0, (
+            f"Expected >=3x speedup over cold start: warm={warm_med:.2f} ms, cold={cold_med:.2f} ms"
+        )
+    finally:
+        shutdown_wasm_workers()

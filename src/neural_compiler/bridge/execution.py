@@ -320,6 +320,58 @@ def _canonicalize_container_stderr(
     return normalized
 
 
+def _build_bwrap_base_args(
+    workdir: Path,
+    *,
+    writable: bool = False,
+    runtime_prefix: Path | None = None,
+) -> list[str] | None:
+    """Build the common bubblewrap isolation prefix, or None if bwrap is absent."""
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        return None
+    resolved_workdir = workdir.resolve()
+    args = [
+        bwrap,
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+    ]
+    if os.environ.get(_BWRAP_NO_PROC_ENV) != "1":
+        args += ["--proc", "/proc"]
+    args += [
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--unshare-all",
+        "--die-with-parent",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+    ]
+    if runtime_prefix is not None and runtime_prefix != Path("/usr"):
+        args += ["--ro-bind", str(runtime_prefix), str(runtime_prefix)]
+    args += [
+        "--bind" if writable else "--ro-bind",
+        str(resolved_workdir),
+        "/work",
+        "--chdir",
+        "/work",
+    ]
+    return args
+
+
 def run_jailed(
     command: list[str],
     workdir: Path,
@@ -351,49 +403,16 @@ def run_jailed(
     resolved_workdir = workdir.resolve()
     args: list[str] = []
     if sandbox_mode == "bwrap":
-        bwrap = shutil.which("bwrap")
-        if bwrap is None:
+        bwrap_args = _build_bwrap_base_args(
+            resolved_workdir,
+            writable=writable,
+            runtime_prefix=runtime_prefix,
+        )
+        if bwrap_args is None:
             return ExecutionResult(
                 "sandbox_error", stderr="bubblewrap (bwrap) is required"
             )
-        args = [
-            bwrap,
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--symlink",
-            "usr/lib",
-            "/lib",
-            "--symlink",
-            "usr/lib64",
-            "/lib64",
-            "--symlink",
-            "usr/bin",
-            "/bin",
-        ]
-        if os.environ.get(_BWRAP_NO_PROC_ENV) != "1":
-            args += ["--proc", "/proc"]
-        args += [
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--unshare-all",
-            "--die-with-parent",
-            "--clearenv",
-            "--setenv",
-            "PATH",
-            "/usr/bin:/bin",
-        ]
-        if runtime_prefix is not None and runtime_prefix != Path("/usr"):
-            args += ["--ro-bind", str(runtime_prefix), str(runtime_prefix)]
-        args += [
-            "--bind" if writable else "--ro-bind",
-            str(resolved_workdir),
-            "/work",
-            "--chdir",
-            "/work",
-        ]
+        args = bwrap_args
     result: ExecutionResult | None = None
     try:
         startup_reader, startup_writer = socket.socketpair(
