@@ -436,6 +436,7 @@ def run_matched_model(
     | None = None,
     prompt_mode: PromptMode = "neutral",
     transcript_sink: Callable[[dict[str, object]], None] | None = None,
+    loop_breaker: bool = False,
     reuse_no_tool_cases: Sequence[CaseResult] | None = None,
     reuse_python_cases: Sequence[CaseResult] | None = None,
     resume_cases: Sequence[CaseResult] | None = None,
@@ -469,6 +470,8 @@ def run_matched_model(
         raise ValueError("transcript_sink must be callable or None")
     if on_result is not None and not callable(on_result):
         raise ValueError("on_result must be callable or None")
+    if type(loop_breaker) is not bool:
+        raise ValueError("loop_breaker must be a boolean")
     resolved_prompt_mode = _validate_prompt_mode(prompt_mode)
     reused_no_tool_index = (
         None
@@ -562,6 +565,7 @@ def run_matched_model(
             executor=py_exec,
             prompt_mode=resolved_prompt_mode,
             transcript_sink=transcript_sink,
+            loop_breaker=loop_breaker,
         )
     )
     runners: dict[EvalPath, EvaluationHarness] = {
@@ -578,6 +582,7 @@ def run_matched_model(
             language_executor=best_lang_exec,  # type: ignore[arg-type]
             prompt_mode=resolved_prompt_mode,
             transcript_sink=transcript_sink,
+            loop_breaker=loop_breaker,
         ),
     }
     if resumed_index:

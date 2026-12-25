@@ -90,6 +90,7 @@ INIT_LORA=""
 GRADIENT_CHECKPOINTING=1
 CONSTRAIN_TOOL_SYNTAX=0
 CONSTRAIN_DSL_GRAMMAR=0
+LOOP_BREAKER=0
 ALLOW_DOWNLOAD=0
 SETUP_COLAB=0
 DRY_RUN=0
@@ -144,6 +145,7 @@ Cohort & budget options:
   --worker-stagger-seconds SEC  Delay between launching parallel GPU workers (default: 15)
   --constrain-tool-syntax       Enable ToolCallSyntaxConstraint during baseline/collect/grpo/eval
   --constrain-dsl-grammar       Enable DslGrammarConstraint during dsl collect/grpo/eval stages
+  --loop-breaker                Opt-in: inject loop-breaker hints on duplicate tool calls/failures (default: off)
 
 Training options:
   --num-rollouts N              Rollouts per task for collect & online GRPO (default: 4)
@@ -261,6 +263,7 @@ while [[ $# -gt 0 ]]; do
         --allow-download) ALLOW_DOWNLOAD=1; shift ;;
         --constrain-tool-syntax) CONSTRAIN_TOOL_SYNTAX=1; shift ;;
         --constrain-dsl-grammar) CONSTRAIN_DSL_GRAMMAR=1; shift ;;
+        --loop-breaker) LOOP_BREAKER=1; shift ;;
         --no-gradient-checkpointing) GRADIENT_CHECKPOINTING=0; shift ;;
         --setup-colab) SETUP_COLAB=1; shift ;;
         --resume) RESUME=1; shift ;;
@@ -815,6 +818,10 @@ COLLECT_BUDGET_FLAGS=(
     --sandbox "$SANDBOX"
     --prompt-mode "$PROMPT_MODE"
 )
+if [[ "$LOOP_BREAKER" -eq 1 ]]; then
+    COMMON_BUDGET_FLAGS+=(--loop-breaker)
+    COLLECT_BUDGET_FLAGS+=(--loop-breaker)
+fi
 
 REUSE_NO_TOOL_FLAGS=()
 if [[ -n "$REUSE_NO_TOOL_CASES" ]]; then

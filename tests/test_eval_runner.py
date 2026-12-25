@@ -2191,6 +2191,202 @@ def test_mixed_preset_family_selection_and_cli_merge_top_k_per_case(
     ]
 
 
+def test_cli_loop_breaker_flag_guard_default_off_and_forwarding(
+    tmp_path: Path, tokenizer, hybrid_model, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.eval.runner as runner_mod
+    import neural_compiler.eval.trajectories as traj_mod
+    import neural_compiler.train as train_pkg
+    from neural_compiler.eval.harness import EvaluationHarness
+    from neural_compiler.train import OnlineGRPOConfig, OnlineGRPOSummary
+
+    # 1. CLI guards reject invalid combinations cleanly.
+    with pytest.raises(SystemExit) as exc:
+        main(["--version", "--loop-breaker"])
+    assert exc.value.code == 2
+    assert "--loop-breaker requires" in capsys.readouterr().err
+
+    tasks_file = tmp_path / "tasks.json"
+    export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=1)
+
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "--collect-trajectories",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(tmp_path / "no_tool.jsonl"),
+                "--path",
+                "no_tool",
+                "--loop-breaker",
+            ]
+        )
+    assert exc.value.code == 2
+    assert "--loop-breaker cannot be combined with --path no_tool" in capsys.readouterr().err
+
+    # 2. Strict boolean validation across runner, trajectories, and OnlineGRPOConfig.
+    with tasks_file.open(encoding="utf-8") as handle:
+        loaded_tasks = load_tasks(handle)
+    with pytest.raises(ValueError, match="loop_breaker must be a boolean"):
+        runner_mod.run_matched_model(
+            loaded_tasks,
+            tokenizer,
+            hybrid_model,
+            loop_breaker=1,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="loop_breaker must be a boolean"):
+        traj_mod.collect_trajectories(
+            loaded_tasks,
+            tokenizer,
+            hybrid_model,
+            loop_breaker=1,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="loop_breaker must be a boolean"):
+        OnlineGRPOConfig(loop_breaker=1)  # type: ignore[arg-type]
+
+    # 3. --run-eval defaults to loop_breaker=False and forwards --loop-breaker to EvaluationHarness.
+    fake_loader = lambda ref, **kw: (tokenizer, hybrid_model)  # noqa: E731
+    monkeypatch.setattr(eval_pkg, "load_local_causal_lm", fake_loader)
+    monkeypatch.setattr(runner_mod, "load_local_causal_lm", fake_loader)
+
+    seen_harness_flags: list[bool] = []
+    orig_harness_init = EvaluationHarness.__init__
+
+    def spy_harness_init(self, *args, **kwargs):
+        orig_harness_init(self, *args, **kwargs)
+        seen_harness_flags.append(self._loop_breaker)
+
+    monkeypatch.setattr(EvaluationHarness, "__init__", spy_harness_init)
+
+    out_default = tmp_path / "eval_default.json"
+    rc = main(
+        [
+            "--run-eval",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(out_default),
+            "--max-generated-tokens",
+            "4",
+            "--max-calls",
+            "1",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc == 0
+    assert seen_harness_flags == [False, False, False]
+    capsys.readouterr()
+
+    seen_harness_flags.clear()
+    out_enabled = tmp_path / "eval_breaker.json"
+    rc = main(
+        [
+            "--run-eval",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(out_enabled),
+            "--loop-breaker",
+            "--max-generated-tokens",
+            "4",
+            "--max-calls",
+            "1",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc == 0
+    # no_tool stays False; python_tool and current_best receive loop_breaker=True.
+    assert seen_harness_flags == [False, True, True]
+    capsys.readouterr()
+
+    # 4. --collect-trajectories defaults to False and forwards True to EvaluationHarness.
+    seen_harness_flags.clear()
+    rc = main(
+        [
+            "--collect-trajectories",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(tmp_path / "collect_default.jsonl"),
+            "--max-generated-tokens",
+            "4",
+            "--max-calls",
+            "1",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc == 0
+    assert seen_harness_flags == [False]
+    capsys.readouterr()
+
+    seen_harness_flags.clear()
+    rc = main(
+        [
+            "--collect-trajectories",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(tmp_path / "collect_breaker.jsonl"),
+            "--loop-breaker",
+            "--max-generated-tokens",
+            "4",
+            "--max-calls",
+            "1",
+            "--wall-seconds",
+            "30",
+        ]
+    )
+    assert rc == 0
+    assert seen_harness_flags == [True]
+    capsys.readouterr()
+
+    # 5. --train-online-grpo defaults to False and forwards True into OnlineGRPOConfig.
+    seen_grpo_flags: list[bool] = []
+
+    def spy_online_grpo(tasks, tok, model, config, **kwargs):
+        seen_grpo_flags.append(config.loop_breaker)
+        return OnlineGRPOSummary(
+            iterations=1,
+            total_rollouts=0,
+            total_steps=0,
+            total_active_tokens=0,
+            trainable_params=0,
+            total_params=0,
+            initial_mean_reward=0.0,
+            final_mean_reward=0.0,
+            lora_modules=(),
+            history=(),
+        )
+
+    monkeypatch.setattr(train_pkg, "run_online_grpo", spy_online_grpo)
+    for extra_flags in ([], ["--loop-breaker"]):
+        rc = main(
+            [
+                "--train-online-grpo",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(tmp_path / "grpo.safetensors"),
+                *extra_flags,
+            ]
+        )
+        assert rc == 0
+        capsys.readouterr()
+    assert seen_grpo_flags == [False, True]
+
+
+
 
 
 

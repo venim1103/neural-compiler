@@ -364,6 +364,11 @@ def main(argv: list[str] | None = None) -> int:
         help="System prompt style for --run-eval, --collect-trajectories, or --train-online-grpo (default: neutral)",
     )
     parser.add_argument(
+        "--loop-breaker",
+        action="store_true",
+        help="Opt-in: inject a loop-breaker hint into tool responses on duplicate calls or repeated identical failures during --run-eval, --collect-trajectories, or --train-online-grpo (default: off)",
+    )
+    parser.add_argument(
         "--force-language",
         choices=("python", "c", "asm", "wat", "hex", "dsl"),
         default=None,
@@ -848,6 +853,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--prompt-mode requires --run-eval, --collect-trajectories, or --train-online-grpo"
         )
+    if args.loop_breaker and not (args.run_eval or rollout_action):
+        parser.error(
+            "--loop-breaker requires --run-eval, --collect-trajectories, or --train-online-grpo"
+        )
+    if args.loop_breaker and args.path == "no_tool":
+        parser.error("--loop-breaker cannot be combined with --path no_tool")
     for flag, value in (
         ("--num-rollouts", args.num_rollouts),
         ("--temperature", args.temperature),
@@ -1267,6 +1278,7 @@ def main(argv: list[str] | None = None) -> int:
                 current_best_logit_processor=best_constraint,
                 prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
                 transcript_sink=transcript_sink,
+                loop_breaker=args.loop_breaker,
                 reuse_no_tool_cases=reused_no_tool_cases,
                 reuse_python_cases=reused_python_cases,
                 resume_cases=resumed_cases,
@@ -1432,6 +1444,7 @@ def main(argv: list[str] | None = None) -> int:
             reward_config=reward_cfg,
             logit_processor=constraint,
             prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
+            loop_breaker=args.loop_breaker,
             **collect_extra,
         )
         if args.timeout_recovery_only:
@@ -1647,6 +1660,7 @@ def main(argv: list[str] | None = None) -> int:
             train=train_cfg,
             grpo=grpo_cfg,
             prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
+            loop_breaker=args.loop_breaker,
         )
         from neural_compiler.bridge.protocol import _validate_allowed_languages
 

@@ -58,6 +58,7 @@ class OnlineGRPOConfig:
     train: TrainConfig = TrainConfig()
     grpo: GRPOConfig = GRPOConfig()
     prompt_mode: PromptMode = "neutral"
+    loop_breaker: bool = False
 
     def __post_init__(self) -> None:
         if type(self.iterations) is not int or self.iterations <= 0:
@@ -81,6 +82,8 @@ class OnlineGRPOConfig:
         if not isinstance(self.grpo, GRPOConfig):
             raise TypeError("grpo must be a GRPOConfig instance")
         _validate_prompt_mode(self.prompt_mode)
+        if type(self.loop_breaker) is not bool:
+            raise ValueError("loop_breaker must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -241,6 +244,7 @@ def run_online_grpo(
                 reward_config=config.reward,
                 logit_processor=logit_processor,  # type: ignore[arg-type]
                 prompt_mode=config.prompt_mode,
+                loop_breaker=config.loop_breaker,
                 synchronize=synchronize,
             )
             if log_dest is not None:

@@ -526,6 +526,7 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert help_proc.returncode == 0, help_proc.stderr
     assert "--stages" in help_proc.stdout
     assert "--gradient-checkpointing" in help_proc.stdout
+    assert "--loop-breaker" in help_proc.stdout
 
     # 2. --dry-run prints all expected CLI stages and stays offline by default.
     run_dir = tmp_path / "dry_run"
@@ -587,6 +588,7 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--lr 5e-5" in out
     assert "--eval-report" in out
     assert "--allow-download" not in out
+    assert "--loop-breaker" not in out
     assert not run_dir.exists()
 
     # 3. Unknown stage or option fails cleanly with exit code 2.
@@ -1333,6 +1335,37 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
         "replay_sft_eval.json",
     ):
         assert token in balanced_dry.stdout, f"Missing {token!r} in balanced dry-run"
+
+    # 7. Opt-in --loop-breaker forwards cleanly to eval, collect, probe, and GRPO stages.
+    breaker_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--loop-breaker",
+            "--sft-languages",
+            "python,c",
+            "--collect-timeout-recovery",
+            "--stages",
+            "baseline,collect,sft_router_probe,grpo,eval,dsl_eval,router_eval",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert breaker_dry.returncode == 0, breaker_dry.stderr
+    cli_stage_lines = [
+        line
+        for line in breaker_dry.stdout.splitlines()
+        if any(
+            flag in line
+            for flag in ("--run-eval", "--collect-trajectories", "--train-online-grpo")
+        )
+    ]
+    assert len(cli_stage_lines) >= 7
+    for line in cli_stage_lines:
+        assert "--loop-breaker" in line, f"Missing --loop-breaker in: {line}"
 
 
 def test_kaggle_notebook_structure_syntax_and_script_references() -> None:

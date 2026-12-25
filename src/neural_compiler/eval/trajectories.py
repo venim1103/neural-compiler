@@ -226,6 +226,7 @@ def collect_trajectories(
     logit_processor: Callable[[tuple[int, ...], object], object] | None = None,
     prompt_mode: PromptMode = "neutral",
     first_call_timeout_seconds: float | None = None,
+    loop_breaker: bool = False,
     synchronize: Callable[[], None] | None = None,
 ) -> tuple[TrajectoryRecord, ...]:
     """Collect verified masked trajectories across tasks and rollouts."""
@@ -247,6 +248,8 @@ def collect_trajectories(
         raise ValueError("record_logprobs must be a boolean")
     if logit_processor is not None and not callable(logit_processor):
         raise ValueError("logit_processor must be callable or None")
+    if type(loop_breaker) is not bool:
+        raise ValueError("loop_breaker must be a boolean")
     if first_call_timeout_seconds is not None and (
         isinstance(first_call_timeout_seconds, bool)
         or not isinstance(first_call_timeout_seconds, (int, float))
@@ -353,6 +356,7 @@ def collect_trajectories(
                 allowed_languages=languages,
                 language_executor=rollout_lang_exec,
                 prompt_mode=resolved_prompt_mode,
+                loop_breaker=loop_breaker,
             )
             case = harness.run(task, path)
             reward = compute_execution_reward(case, reward_config)
