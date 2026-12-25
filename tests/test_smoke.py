@@ -1469,11 +1469,14 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "RUN_ROUTER_EVAL = False",
         'ROUTER_LANGUAGES = "python,c,dsl"',
         "CONSTRAIN_DSL_GRAMMAR = False",
+        "LOOP_BREAKER = False",
+        "loop_breaker={LOOP_BREAKER}",
         'PIPELINE_STAGES = ""',
         "dsl_eval_constrained",
         "router_eval",
         "--router-languages",
         "--constrain-dsl-grammar",
+        "--loop-breaker",
         "--gate-efficiency-on-correct",
         "replay_dsl_constrained.json",
         "replay_router_eval.json",
@@ -1596,6 +1599,8 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         "RUN_ROUTER_EVAL = False",
         'ROUTER_LANGUAGES = "python,c,dsl"',
         "CONSTRAIN_DSL_GRAMMAR = False",
+        "LOOP_BREAKER = False",
+        "loop_breaker={LOOP_BREAKER}",
         'PIPELINE_STAGES = ""',
         "--dev-families",
         "--eval-families",
@@ -1621,6 +1626,7 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         "--exec-grace-seconds",
         "--gate-efficiency-on-correct",
         "--constrain-dsl-grammar",
+        "--loop-breaker",
         "sft_router_probe",
         "dsl_eval_constrained",
         "router_eval",
@@ -1685,5 +1691,84 @@ def test_benchmark_serving_dry_run_accepts_router_prompt_mode() -> None:
         plan = json.loads(result.stdout)
         assert plan["dry_run"] is True
         assert plan["environment"]["prompt_mode"] == mode
+
+
+@pytest.mark.parametrize(
+    "notebook_name",
+    ("colab_qwen35_runner.ipynb", "kaggle_qwen35_runner.ipynb"),
+)
+def test_notebooks_default_loop_breaker_off_and_forward_flag_when_enabled(
+    notebook_name: str,
+) -> None:
+    import ast
+
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / notebook_name
+    notebook = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = [
+        "".join(cell["source"])
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "code"
+    ]
+
+    # Cell 1 (config) must define LOOP_BREAKER = False by default.
+    config_tree = ast.parse(code_cells[0], filename=f"{notebook_name}#config")
+    loop_breaker_assigns = [
+        node.value
+        for node in config_tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "LOOP_BREAKER"
+            for target in node.targets
+        )
+    ]
+    assert len(loop_breaker_assigns) == 1
+    assert isinstance(loop_breaker_assigns[0], ast.Constant)
+    assert loop_breaker_assigns[0].value is False
+
+    # Pipeline runner cell must NOT include "--loop-breaker" unconditionally and must
+    # append "--loop-breaker" to pipeline_cmd inside `if LOOP_BREAKER:`.
+    pipeline_cells = [src for src in code_cells if "pipeline_cmd = [" in src]
+    assert len(pipeline_cells) == 1
+    pipeline_tree = ast.parse(pipeline_cells[0], filename=f"{notebook_name}#pipeline")
+
+    init_assigns = [
+        node
+        for node in pipeline_tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "pipeline_cmd"
+            for target in node.targets
+        )
+    ]
+    assert len(init_assigns) == 1
+    assert isinstance(init_assigns[0].value, ast.List)
+    unconditional_args = [
+        elt.value
+        for elt in init_assigns[0].value.elts
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+    ]
+    assert "--loop-breaker" not in unconditional_args
+
+    gated_forwards = [
+        node
+        for node in pipeline_tree.body
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and node.test.id == "LOOP_BREAKER"
+        and any(
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Attribute)
+            and isinstance(stmt.value.func.value, ast.Name)
+            and stmt.value.func.value.id == "pipeline_cmd"
+            and stmt.value.func.attr == "append"
+            and len(stmt.value.args) == 1
+            and isinstance(stmt.value.args[0], ast.Constant)
+            and stmt.value.args[0].value == "--loop-breaker"
+            for stmt in node.body
+        )
+    ]
+    assert len(gated_forwards) == 1
+
 
 
