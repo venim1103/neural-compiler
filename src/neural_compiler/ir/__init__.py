@@ -14,6 +14,11 @@ from .dsl import (
     compile_dsl_to_wat,
     run_dsl,
 )
+from .gbnf import (
+    export_dsl_gbnf,
+    export_tool_call_gbnf,
+    validate_gbnf_syntax,
+)
 
 __all__ = [
     "AllowedTokenSetConstraint",
@@ -25,5 +30,8 @@ __all__ = [
     "ToolCallSyntaxConstraint",
     "WatLexicalConstraint",
     "compile_dsl_to_wat",
+    "export_dsl_gbnf",
+    "export_tool_call_gbnf",
     "run_dsl",
+    "validate_gbnf_syntax",
 ]
