@@ -639,3 +639,46 @@ def test_non_cpu_logits_are_rejected_without_writing():
     with pytest.raises(ValueError, match="detached dense CPU"):
         dump_serving_results([row], stream)
     assert stream.getvalue() == ""
+
+
+def test_call_loop_telemetry_round_trip_legacy_omission_and_validation():
+    row = replace(
+        case_rows()[2],
+        calls=(
+            CallRecord(
+                "runtime_error",
+                0.25,
+                2,
+                0.5,
+                language="python",
+                duplicate_call=True,
+                duplicate_failure=True,
+                loop_breaker_triggered=False,
+            ),
+        ),
+    )
+    stream = io.StringIO()
+    dump_case_results([row], stream)
+    stream.seek(0)
+    restored = load_case_results(stream)[0]
+    assert restored == row
+    assert restored.calls[0].duplicate_call is True
+    assert restored.calls[0].duplicate_failure is True
+    assert restored.calls[0].loop_breaker_triggered is False
+
+    # Legacy schema-v1 call records omitting loop telemetry keep None (no default imputation).
+    legacy_doc = json.loads(stream.getvalue())
+    for field in ("duplicate_call", "duplicate_failure", "loop_breaker_triggered"):
+        del legacy_doc["cases"][0]["calls"][0][field]
+    legacy_restored = load_case_results(io.StringIO(json.dumps(legacy_doc)))[0]
+    assert legacy_restored.calls[0].duplicate_call is None
+    assert legacy_restored.calls[0].duplicate_failure is None
+    assert legacy_restored.calls[0].loop_breaker_triggered is None
+
+    # Non-boolean values are rejected strictly (including int 1/0).
+    for field in ("duplicate_call", "duplicate_failure", "loop_breaker_triggered"):
+        bad_doc = json.loads(stream.getvalue())
+        bad_doc["cases"][0]["calls"][0][field] = 1
+        with pytest.raises(ValueError, match=f"{field} must be a boolean"):
+            load_case_results(io.StringIO(json.dumps(bad_doc)))
+

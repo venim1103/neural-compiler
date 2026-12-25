@@ -82,6 +82,12 @@ def _integer(value: object, label: str) -> int:
     return value
 
 
+def _boolean(value: object, label: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(f"{label} must be a boolean")
+    return value
+
+
 def _number(value: object, label: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{label} must be a finite number")
@@ -128,7 +134,13 @@ def _call(value: object) -> CallRecord:
         value,
         "call",
         {"status", "execution_seconds", "response_tokens"},
-        ("response_seconds", "language"),
+        (
+            "response_seconds",
+            "language",
+            "duplicate_call",
+            "duplicate_failure",
+            "loop_breaker_triggered",
+        ),
     )
     response_seconds = data.get("response_seconds")
     raw_language = data.get("language")
@@ -140,6 +152,9 @@ def _call(value: object) -> CallRecord:
         )
         if resolved_language is None:
             raise ValueError(f"Unsupported execution language: {lang_str!r}")
+    duplicate_call = data.get("duplicate_call")
+    duplicate_failure = data.get("duplicate_failure")
+    loop_breaker_triggered = data.get("loop_breaker_triggered")
     return CallRecord(
         status=_string(data["status"], "status"),
         execution_seconds=_number(data["execution_seconds"], "execution_seconds"),
@@ -148,6 +163,15 @@ def _call(value: object) -> CallRecord:
         if response_seconds is None
         else _number(response_seconds, "response_seconds"),
         language=resolved_language,
+        duplicate_call=None
+        if duplicate_call is None
+        else _boolean(duplicate_call, "duplicate_call"),
+        duplicate_failure=None
+        if duplicate_failure is None
+        else _boolean(duplicate_failure, "duplicate_failure"),
+        loop_breaker_triggered=None
+        if loop_breaker_triggered is None
+        else _boolean(loop_breaker_triggered, "loop_breaker_triggered"),
     )
 
 

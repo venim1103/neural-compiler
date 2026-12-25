@@ -9,7 +9,12 @@ from fractions import Fraction
 import pytest
 
 from neural_compiler.bridge import ExecutionResult, run_python
-from neural_compiler.bridge.protocol import RUN_TOOL, ProtocolError, QwenToolProtocol
+from neural_compiler.bridge.protocol import (
+    RUN_TOOL,
+    ProtocolError,
+    QwenToolProtocol,
+    ToolCall,
+)
 from neural_compiler.bridge.session import (
     CheckpointBudgetError,
     DecodeResult,
@@ -32,6 +37,7 @@ from neural_compiler.eval.harness import (
     IntegerSequenceChecker,
     RationalChecker,
     Task,
+    _build_system_prompt,
     matched_report,
     run_matched,
     summarize,
@@ -1885,4 +1891,284 @@ def test_compiler_prompt_mode_guides_tool_paths_and_validates_mode(
             lambda: None,
             prompt_mode="bogus",  # type: ignore[arg-type]
         )
+
+
+def _lang_call_text(language: str, code: str) -> str:
+    return (
+        "<tool_call>\n<function=run>\n"
+        f"<parameter=language>\n{language}\n</parameter>\n"
+        f"<parameter=code>\n{code}\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+
+
+def test_duplicate_loop_telemetry_is_non_invasive_by_default(
+    tokenizer, hybrid_model, monkeypatch
+):
+    task = Task("dup-default", "unit", "Compute 6*7.", IntegerChecker(42))
+    script = (
+        call_text("print(1/0)")
+        + call_text("\nprint(1/0)   \n")
+        + call_text("print(2/0)")
+        + call_text("print(42)")
+        + call_text("print(42)  ")
+        + "Final answer: 42<|im_end|>"
+    )
+    seen_responses: list[str] = []
+    transcripts: list[dict[str, object]] = []
+
+    orig_inject = LiveSession.inject
+
+    def spy_inject(self, response_ids):
+        seen_responses.append(tokenizer.decode(response_ids, skip_special_tokens=False))
+        return orig_inject(self, response_ids)
+
+    monkeypatch.setattr(LiveSession, "inject", spy_inject)
+
+    def fake_exec(code: str, timeout: float = 20) -> ExecutionResult:
+        if "/0" in code:
+            return ExecutionResult("runtime_error", "", "ZeroDivisionError: division by zero\n", 1)
+        return ExecutionResult("ok", "42\n", "", 0)
+
+    runner = harness_for(
+        tokenizer,
+        hybrid_model,
+        monkeypatch,
+        script,
+        budgets=replace(Budgets(), calls=6),
+        executor=fake_exec,
+        transcript_sink=transcripts.append,
+    )
+    res = runner.run(task, "python_tool")
+    assert res.outcome == "correct"
+    assert len(res.calls) == 5
+    # Call 1: first failing call
+    assert (
+        res.calls[0].duplicate_call,
+        res.calls[0].duplicate_failure,
+        res.calls[0].loop_breaker_triggered,
+    ) == (False, False, False)
+    # Call 2: whitespace-normalized duplicate code AND identical failure signature
+    assert (
+        res.calls[1].duplicate_call,
+        res.calls[1].duplicate_failure,
+        res.calls[1].loop_breaker_triggered,
+    ) == (True, True, False)
+    # Call 3: different code, identical failure signature
+    assert (
+        res.calls[2].duplicate_call,
+        res.calls[2].duplicate_failure,
+        res.calls[2].loop_breaker_triggered,
+    ) == (False, True, False)
+    # Call 4: new ok call
+    assert (
+        res.calls[3].duplicate_call,
+        res.calls[3].duplicate_failure,
+        res.calls[3].loop_breaker_triggered,
+    ) == (False, False, False)
+    # Call 5: duplicate ok call (not a failure)
+    assert (
+        res.calls[4].duplicate_call,
+        res.calls[4].duplicate_failure,
+        res.calls[4].loop_breaker_triggered,
+    ) == (True, False, False)
+
+    # Default loop_breaker=False must never alter injected tool responses.
+    assert len(seen_responses) == 5
+    assert all("Loop warning:" not in text for text in seen_responses)
+    assert seen_responses[0] == seen_responses[1] == seen_responses[2]
+    assert seen_responses[3] == seen_responses[4]
+
+    # Transcript mirrors per-call loop flags.
+    assert len(transcripts) == 1
+    t_calls = transcripts[0]["calls"]
+    assert isinstance(t_calls, list) and len(t_calls) == 5
+    assert [c["duplicate_call"] for c in t_calls] == [False, True, False, False, True]
+    assert [c["duplicate_failure"] for c in t_calls] == [
+        False,
+        True,
+        True,
+        False,
+        False,
+    ]
+    assert [c["loop_breaker_triggered"] for c in t_calls] == [False] * 5
+
+
+def test_opt_in_loop_breaker_injects_hint_and_respects_language_and_budget(
+    tokenizer, hybrid_model, monkeypatch
+):
+    task = Task("dup-breaker", "unit", "Compute 6*7.", IntegerChecker(42))
+    script = (
+        _lang_call_text("python", "while True: pass")
+        + _lang_call_text("c", "while True: pass")
+        + _lang_call_text("python", "while True: pass")
+        + _lang_call_text("python", "for _ in range(10**9): pass")
+        + "Final answer: 42<|im_end|>"
+    )
+    seen_responses: list[str] = []
+    transcripts: list[dict[str, object]] = []
+    orig_inject = LiveSession.inject
+
+    def spy_inject(self, response_ids):
+        seen_responses.append(tokenizer.decode(response_ids, skip_special_tokens=False))
+        return orig_inject(self, response_ids)
+
+    monkeypatch.setattr(LiveSession, "inject", spy_inject)
+
+    def fake_lang_exec(lang: str, code: str, timeout: float) -> ExecutionResult:
+        if lang == "c":
+            return ExecutionResult("compile_error", "", "syntax error", 1)
+        return ExecutionResult("timeout", "", "Wall-clock deadline exceeded", 124)
+
+    runner = harness_for(
+        tokenizer,
+        hybrid_model,
+        monkeypatch,
+        script,
+        budgets=replace(Budgets(), calls=5),
+        allowed_languages=("python", "c"),
+        language_executor=fake_lang_exec,
+        transcript_sink=transcripts.append,
+        loop_breaker=True,
+    )
+    res = runner.run(task, "current_best")
+    assert res.outcome == "correct"
+    assert len(res.calls) == 4
+    # Call 1 (python timeout): first occurrence -> no loop warning, protocol timeout hint only
+    assert res.calls[0].loop_breaker_triggered is False
+    assert "Loop warning:" not in seen_responses[0]
+    assert "retry with language='c'" in seen_responses[0]
+    # Call 2 (c compile_error): different language -> NOT duplicate of python call
+    assert (
+        res.calls[1].duplicate_call,
+        res.calls[1].duplicate_failure,
+        res.calls[1].loop_breaker_triggered,
+    ) == (False, False, False)
+    assert "Loop warning:" not in seen_responses[1]
+    # Call 3 (same python code + same timeout): duplicate_call & duplicate_failure -> loop hint
+    assert (
+        res.calls[2].duplicate_call,
+        res.calls[2].duplicate_failure,
+        res.calls[2].loop_breaker_triggered,
+    ) == (True, True, True)
+    assert "Loop warning: duplicate failing python tool call (timeout)" in seen_responses[2]
+    assert "switch language to one of (c)" in seen_responses[2]
+    assert "retry with language='c'" in seen_responses[2]
+    # Call 4 (different python code + same timeout stderr): duplicate_failure -> loop hint
+    assert (
+        res.calls[3].duplicate_call,
+        res.calls[3].duplicate_failure,
+        res.calls[3].loop_breaker_triggered,
+    ) == (False, True, True)
+    assert "Loop warning: repeated identical python failure (timeout)" in seen_responses[3]
+    assert transcripts[0]["calls"][2]["loop_breaker_triggered"] is True  # type: ignore[index]
+    assert transcripts[0]["calls"][3]["loop_breaker_triggered"] is True  # type: ignore[index]
+
+    # When context budget rejects the loop-breaker response, loop_breaker_triggered stays False.
+    tight_script = call_text("print(1/0)") + call_text("print(1/0)") + "Final answer: 42<|im_end|>"
+    prompt_len = len(
+        tokenizer.apply_chat_template(
+            [
+                {
+                    "role": "system",
+                    "content": _build_system_prompt(
+                        task, "python_tool", "neutral", ("python",)
+                    ),
+                },
+                {"role": "user", "content": task.prompt},
+            ],
+            tools=[RUN_TOOL],
+            tokenize=True,
+            return_dict=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+    )
+    first_call_ids = tokenizer.encode(call_text("print(1/0)"), add_special_tokens=False)
+    # Give room for call 1 + response 1 + call 2, but not response 2 with the loop warning.
+    first_resp_ids = QwenToolProtocol(tokenizer, 4096, 2048).response_ids(
+        ToolCall("print(1/0)", "python"),
+        ExecutionResult("runtime_error", "", "boom", 1),
+    )
+    tight_ctx = prompt_len + len(first_call_ids) + len(first_resp_ids) + len(first_call_ids) + 5
+    tight_runner = harness_for(
+        tokenizer,
+        hybrid_model,
+        monkeypatch,
+        tight_script,
+        budgets=replace(Budgets(), context_tokens=tight_ctx, calls=3),
+        executor=lambda code, timeout: ExecutionResult("runtime_error", "", "boom", 1),
+        loop_breaker=True,
+    )
+    tight_res = tight_runner.run(task, "python_tool")
+    assert tight_res.outcome == "budget_exhausted"
+    assert len(tight_res.calls) == 2
+    assert tight_res.calls[1].duplicate_call is True
+    assert tight_res.calls[1].duplicate_failure is True
+    assert tight_res.calls[1].loop_breaker_triggered is False
+
+    with pytest.raises(ValueError, match="loop_breaker must be a boolean"):
+        EvaluationHarness(
+            tokenizer,
+            lambda ids: pytest.fail("Must not prefill"),
+            lambda: None,
+            loop_breaker=1,  # type: ignore[arg-type]
+        )
+
+
+def test_summarize_aggregates_duplicate_loop_telemetry_without_imputing_legacy():
+    legacy = CaseResult(
+        "c-legacy",
+        "arithmetic",
+        "python_tool",
+        "correct",
+        "",
+        "Final answer: 1",
+        1.0,
+        5,
+        2,
+        (CallRecord("ok", 0.1, 2, 0.05, language="python"),),
+    )
+    looped = CaseResult(
+        "c-looped",
+        "arithmetic",
+        "python_tool",
+        "wrong_answer",
+        "mismatch",
+        "Final answer: 0",
+        2.0,
+        10,
+        6,
+        (
+            CallRecord(
+                "runtime_error",
+                0.2,
+                2,
+                0.05,
+                language="python",
+                duplicate_call=False,
+                duplicate_failure=False,
+                loop_breaker_triggered=False,
+            ),
+            CallRecord(
+                "runtime_error",
+                0.2,
+                4,
+                0.06,
+                language="python",
+                duplicate_call=True,
+                duplicate_failure=True,
+                loop_breaker_triggered=True,
+            ),
+        ),
+    )
+    summary = summarize([looped, legacy])
+    assert summary["tool_calls"] == 3
+    assert summary["duplicate_call_samples"] == 2
+    assert summary["duplicate_calls"] == 1
+    assert summary["duplicate_failure_samples"] == 2
+    assert summary["duplicate_failures"] == 1
+    assert summary["cases_with_duplicate_loops"] == 1
+    assert summary["loop_breaker_triggers"] == 1
+
 

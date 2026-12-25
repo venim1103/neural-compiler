@@ -9,7 +9,7 @@ import random
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Literal, Protocol
 
@@ -294,6 +294,9 @@ class CallRecord:
     response_tokens: int
     response_seconds: float | None = None
     language: Language | None = None
+    duplicate_call: bool | None = None
+    duplicate_failure: bool | None = None
+    loop_breaker_triggered: bool | None = None
 
     def __post_init__(self) -> None:
         _validate_execution_status(self.status)
@@ -313,6 +316,10 @@ class CallRecord:
             raise ValueError("Call response time must be finite and nonnegative")
         if self.language is not None and self.language not in ALL_LANGUAGES:
             raise ValueError(f"Unsupported execution language: {self.language!r}")
+        for name in ("duplicate_call", "duplicate_failure", "loop_breaker_triggered"):
+            value = getattr(self, name)
+            if value is not None and type(value) is not bool:
+                raise ValueError(f"{name} must be a boolean or None")
 
 
 @dataclass(frozen=True)
@@ -514,6 +521,46 @@ def _build_system_prompt(
     )
 
 
+def _normalize_tool_code(code: str) -> str:
+    lines = [line.rstrip() for line in code.replace("\r\n", "\n").splitlines()]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _normalize_stderr_signature(stderr: str) -> str:
+    return " ".join(stderr.strip().split())
+
+
+def _build_loop_breaker_hint(
+    call: ToolCall,
+    result: ExecutionResult,
+    allowed_languages: tuple[Language, ...],
+    *,
+    is_duplicate_call: bool,
+    is_duplicate_failure: bool,
+) -> str:
+    alternatives = [lang for lang in allowed_languages if lang != call.language]
+    if alternatives:
+        alt_clause = (
+            "change the algorithm/program or switch language to one of "
+            f"({', '.join(alternatives)})"
+        )
+    else:
+        alt_clause = (
+            "change the algorithm or program instead of retrying the same code"
+        )
+    if is_duplicate_call and is_duplicate_failure:
+        reason = f"duplicate failing {call.language} tool call ({result.status})"
+    elif is_duplicate_call:
+        reason = f"duplicate {call.language} tool call"
+    else:
+        reason = f"repeated identical {call.language} failure ({result.status})"
+    return f"Loop warning: {reason} detected; {alt_clause}."
+
+
 class EvaluationHarness:
     """Same tasks, prompts, checker and budgets across caller-labelled paths.
 
@@ -542,12 +589,16 @@ class EvaluationHarness:
         | None = None,
         prompt_mode: PromptMode = "neutral",
         transcript_sink: Callable[[dict[str, object]], None] | None = None,
+        loop_breaker: bool = False,
     ):
         _validate_tool_description(tool_description)
         self._prompt_mode: PromptMode = _validate_prompt_mode(prompt_mode)
         if transcript_sink is not None and not callable(transcript_sink):
             raise ValueError("transcript_sink must be callable or None")
+        if type(loop_breaker) is not bool:
+            raise ValueError("loop_breaker must be a boolean")
         self._transcript_sink = transcript_sink
+        self._loop_breaker = loop_breaker
         self._allowed_languages = _validate_allowed_languages(allowed_languages)
         if len(self._allowed_languages) > 1 and language_executor is None:
             raise ValueError(
@@ -570,6 +621,8 @@ class EvaluationHarness:
         started = time.perf_counter()
         calls: list[CallRecord] = []
         transcript_calls: list[dict[str, object]] = []
+        seen_code_keys: set[tuple[Language, str]] = set()
+        seen_failure_keys: set[tuple[Language, str, str]] = set()
         generated = injected = 0
         prompt_count = 0
         prompt_tokens: int | None = None
@@ -725,8 +778,32 @@ class EvaluationHarness:
                 else:
                     result = self.executor(call.code, timeout=call_timeout)
                 execution_time = time.perf_counter() - exec_start
+                code_key = (call.language, _normalize_tool_code(call.code))
+                is_duplicate_call = code_key in seen_code_keys
+                seen_code_keys.add(code_key)
+
+                is_duplicate_failure = False
+                if result.status != "ok":
+                    failure_key = (
+                        call.language,
+                        result.status,
+                        _normalize_stderr_signature(result.stderr),
+                    )
+                    is_duplicate_failure = failure_key in seen_failure_keys
+                    seen_failure_keys.add(failure_key)
+
+                loop_detected = is_duplicate_call or is_duplicate_failure
+                loop_breaker_triggered = False
                 calls.append(
-                    CallRecord(result.status, execution_time, 0, language=call.language)
+                    CallRecord(
+                        result.status,
+                        execution_time,
+                        0,
+                        language=call.language,
+                        duplicate_call=is_duplicate_call,
+                        duplicate_failure=is_duplicate_failure,
+                        loop_breaker_triggered=False,
+                    )
                 )
                 if self._transcript_sink is not None:
                     transcript_calls.append(
@@ -738,15 +815,33 @@ class EvaluationHarness:
                             "stderr": result.stderr,
                             "returncode": result.returncode,
                             "execution_seconds": execution_time,
+                            "duplicate_call": is_duplicate_call,
+                            "duplicate_failure": is_duplicate_failure,
+                            "loop_breaker_triggered": False,
                         }
                     )
                 remaining_time()
                 if result.status == "sandbox_error":
                     raise _RunFailure("sandbox_error", result.stderr)
+                response_result = result
+                inject_loop_hint = self._loop_breaker and loop_detected
+                if inject_loop_hint:
+                    hint = _build_loop_breaker_hint(
+                        call,
+                        result,
+                        self._allowed_languages,
+                        is_duplicate_call=is_duplicate_call,
+                        is_duplicate_failure=is_duplicate_failure,
+                    )
+                    existing_stderr = result.stderr.strip()
+                    merged_stderr = (
+                        f"{existing_stderr}\n{hint}" if existing_stderr else hint
+                    )
+                    response_result = replace(result, stderr=merged_stderr)
                 response_start = time.perf_counter()
                 response_count = 0
                 try:
-                    response = protocol.response_ids(call, result)
+                    response = protocol.response_ids(call, response_result)
                     reply_capacity = context_remaining - len(observed_tokens)
                     if len(response) > reply_capacity:
                         raise _RunFailure(
@@ -762,6 +857,8 @@ class EvaluationHarness:
                     session.inject(response)
                     response_count = len(response)
                     injected += response_count
+                    if inject_loop_hint:
+                        loop_breaker_triggered = True
                 finally:
                     self.synchronize()
                     calls[-1] = CallRecord(
@@ -770,7 +867,14 @@ class EvaluationHarness:
                         response_count,
                         time.perf_counter() - response_start,
                         language=call.language,
+                        duplicate_call=is_duplicate_call,
+                        duplicate_failure=is_duplicate_failure,
+                        loop_breaker_triggered=loop_breaker_triggered,
                     )
+                    if self._transcript_sink is not None:
+                        transcript_calls[-1]["loop_breaker_triggered"] = (
+                            loop_breaker_triggered
+                        )
             else:
                 raise _RunFailure(
                     "budget_exhausted", "Total generation-token budget exhausted"
@@ -913,6 +1017,32 @@ def summarize(results: Sequence[CaseResult]) -> dict[str, object]:
         for call in result.calls
         if call.response_seconds is not None
     ]
+    duplicate_call_samples = sum(
+        call.duplicate_call is not None for result in results for call in result.calls
+    )
+    duplicate_calls = sum(
+        call.duplicate_call is True for result in results for call in result.calls
+    )
+    duplicate_failure_samples = sum(
+        call.duplicate_failure is not None
+        for result in results
+        for call in result.calls
+    )
+    duplicate_failures = sum(
+        call.duplicate_failure is True for result in results for call in result.calls
+    )
+    cases_with_duplicate_loops = sum(
+        any(
+            call.duplicate_call is True or call.duplicate_failure is True
+            for call in result.calls
+        )
+        for result in results
+    )
+    loop_breaker_triggers = sum(
+        call.loop_breaker_triggered is True
+        for result in results
+        for call in result.calls
+    )
     outcomes = {
         outcome: sum(result.outcome == outcome for result in results)
         for outcome in ALL_OUTCOMES
@@ -955,6 +1085,12 @@ def summarize(results: Sequence[CaseResult]) -> dict[str, object]:
         "total_tokens": generated_tokens + injected_tokens,
         "tool_calls": tool_calls,
         "calls_by_language": calls_by_language,
+        "duplicate_call_samples": duplicate_call_samples,
+        "duplicate_calls": duplicate_calls,
+        "duplicate_failure_samples": duplicate_failure_samples,
+        "duplicate_failures": duplicate_failures,
+        "cases_with_duplicate_loops": cases_with_duplicate_loops,
+        "loop_breaker_triggers": loop_breaker_triggers,
         "outcomes": outcomes,
     }
 
