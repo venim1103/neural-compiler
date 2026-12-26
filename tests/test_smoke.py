@@ -1939,6 +1939,13 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         'LLAMA_SERVER_GRAMMAR = ""',
         "llama_server=",
         'PIPELINE_STAGES = ""',
+        "MAX_WALL_HOURS = 0.0",
+        "NOTEBOOK_START_EPOCH",
+        "NEURAL_COMPILER_PIPELINE_START_EPOCH",
+        "max_wall={MAX_WALL_HOURS}h",
+        "--max-wall-hours",
+        "wall_clock_stop.json",
+        "[wall-stop]",
         "--dev-families",
         "--eval-families",
         "--dev-per-family",
@@ -2207,14 +2214,20 @@ def test_notebooks_default_llama_server_empty_and_forward_flags_when_set(
         assert len(gated_forwards) == 1, f"Missing gated forward for {flag}"
 
 
-def test_kaggle_notebook_defaults_max_wall_hours_11_5_and_wires_clean_stop() -> None:
+@pytest.mark.parametrize(
+    ("notebook_name", "expected_default"),
+    (
+        ("kaggle_qwen35_runner.ipynb", 11.5),
+        ("colab_qwen35_runner.ipynb", 0.0),
+    ),
+)
+def test_notebooks_default_max_wall_hours_and_wire_clean_stop(
+    notebook_name: str,
+    expected_default: float,
+) -> None:
     import ast
 
-    nb_path = (
-        Path(__file__).resolve().parents[1]
-        / "notebooks"
-        / "kaggle_qwen35_runner.ipynb"
-    )
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / notebook_name
     notebook = json.loads(nb_path.read_text(encoding="utf-8"))
     code_cells = [
         "".join(cell["source"])
@@ -2222,8 +2235,8 @@ def test_kaggle_notebook_defaults_max_wall_hours_11_5_and_wires_clean_stop() -> 
         if cell["cell_type"] == "code"
     ]
 
-    # Cell 1 (config) must define MAX_WALL_HOURS = 11.5 and NOTEBOOK_START_EPOCH.
-    config_tree = ast.parse(code_cells[0], filename="kaggle#config")
+    # Cell 1 (config) must define MAX_WALL_HOURS and NOTEBOOK_START_EPOCH.
+    config_tree = ast.parse(code_cells[0], filename=f"{notebook_name}#config")
     assigns = [
         node.value
         for node in config_tree.body
@@ -2235,14 +2248,34 @@ def test_kaggle_notebook_defaults_max_wall_hours_11_5_and_wires_clean_stop() -> 
     ]
     assert len(assigns) == 1
     assert isinstance(assigns[0], ast.Constant)
-    assert assigns[0].value == pytest.approx(11.5)
+    assert assigns[0].value == pytest.approx(expected_default)
     assert "NOTEBOOK_START_EPOCH" in code_cells[0]
     assert "NEURAL_COMPILER_PIPELINE_START_EPOCH" in code_cells[0]
 
-    # Cell 5 (pipeline) must gate --max-wall-hours behind `if MAX_WALL_HOURS > 0.0:`.
+    # Cell 5 (pipeline) must omit --max-wall-hours from the unconditional list and
+    # gate it behind `if MAX_WALL_HOURS > 0.0:`.
     pipeline_cells = [src for src in code_cells if "pipeline_cmd = [" in src]
     assert len(pipeline_cells) == 1
-    pipeline_tree = ast.parse(pipeline_cells[0], filename="kaggle#pipeline")
+    pipeline_tree = ast.parse(pipeline_cells[0], filename=f"{notebook_name}#pipeline")
+
+    init_assigns = [
+        node
+        for node in pipeline_tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "pipeline_cmd"
+            for target in node.targets
+        )
+    ]
+    assert len(init_assigns) == 1
+    assert isinstance(init_assigns[0].value, ast.List)
+    unconditional_args = [
+        elt.value
+        for elt in init_assigns[0].value.elts
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+    ]
+    assert "--max-wall-hours" not in unconditional_args
+
     gated = [
         node
         for node in pipeline_tree.body
@@ -2279,9 +2312,11 @@ def test_kaggle_notebook_defaults_max_wall_hours_11_5_and_wires_clean_stop() -> 
     assert "Skipping serving benchmark because Cell 5 stopped cleanly" in serving_cells[0]
     assert "NOTEBOOK_START_EPOCH" in serving_cells[0]
 
-    # Cell 7 (artifacts/push) must report wall_clock_stop.json and tag [wall-stop] without failing.
+    # Cell 7 (artifacts/push) must report wall_clock_stop.json, GRPO stop fields, and tag [wall-stop].
     artifact_cells = [src for src in code_cells if "push_results_to_github" in src]
     assert len(artifact_cells) == 1
     assert "wall_clock_stop.json" in artifact_cells[0]
+    assert '"stopped_early"' in artifact_cells[0]
+    assert '"stop_reason"' in artifact_cells[0]
     assert "[wall-stop]" in artifact_cells[0]
 
