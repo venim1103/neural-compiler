@@ -1574,6 +1574,121 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert timings_data["stages"]["eval"]["status"] == "stopped_wall_limit"
     assert timings_data["stages"]["summary"]["status"] == "ok"
 
+    # 10. GRPO completion sentinel under --resume: distinguishes complete vs partial/crashed/legacy.
+    def _run_grpo_resume_probe(
+        name: str,
+        *,
+        grpo_iters: int = 4,
+        state_payload: dict[str, object] | None = None,
+        legacy_log_payload: dict[str, object] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+        probe_dir = tmp_path / f"grpo_resume_{name}"
+        (probe_dir / "logs").mkdir(parents=True, exist_ok=True)
+        (probe_dir / "grpo_lora.safetensors").write_bytes(b"fake-safetensors-bytes")
+        if state_payload is not None:
+            (probe_dir / "grpo_lora.safetensors.state.json").write_text(
+                json.dumps(state_payload), encoding="utf-8"
+            )
+        if legacy_log_payload is not None:
+            (probe_dir / "logs" / "train_online_grpo.json").write_text(
+                json.dumps(legacy_log_payload), encoding="utf-8"
+            )
+        probe_env = dict(env)
+        probe_env["NEURAL_COMPILER_PIPELINE_START_EPOCH"] = f"{time.time() - 120.0:.6f}"
+        proc = subprocess.run(
+            [
+                bash,
+                str(script),
+                "--run-dir",
+                str(probe_dir),
+                "--model",
+                "/nonexistent/local/model",
+                "--grpo-iterations",
+                str(grpo_iters),
+                "--max-wall-hours",
+                "0.01",
+                "--resume",
+                "--stages",
+                "grpo",
+            ],
+            capture_output=True,
+            text=True,
+            env=probe_env,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        timings = json.loads(
+            (probe_dir / "logs" / "stage_timings.json").read_text(encoding="utf-8")
+        )
+        return proc, timings
+
+    # 10a. Completed sentinel matching target iterations -> skipped.
+    proc_done, timings_done = _run_grpo_resume_probe(
+        "complete",
+        grpo_iters=4,
+        state_payload={
+            "schema_version": 1,
+            "completed": True,
+            "completed_iterations": 4,
+            "target_iterations": 4,
+            "stopped_early": False,
+            "stop_reason": None,
+        },
+    )
+    assert "Skipping grpo (--resume)" in proc_done.stdout
+    assert "4/4 iterations" in proc_done.stdout
+    assert timings_done["stages"]["grpo"]["status"] == "skipped"
+
+    # 10b. Partial wall-stopped sentinel -> NOT skipped (re-runs Stage 5, hitting wall guard cleanly).
+    proc_partial, timings_partial = _run_grpo_resume_probe(
+        "partial_wall",
+        grpo_iters=4,
+        state_payload={
+            "schema_version": 1,
+            "completed": False,
+            "completed_iterations": 2,
+            "target_iterations": 4,
+            "stopped_early": True,
+            "stop_reason": "max_wall_hours (11.5h) reached after iteration 2/4",
+        },
+    )
+    assert "Resuming grpo (--resume)" in proc_partial.stdout
+    assert "partial (2/4 iterations;" in proc_partial.stdout
+    assert timings_partial["stages"]["grpo"]["status"] == "stopped_wall_limit"
+
+    # 10c. Completed sentinel with fewer iterations than newly requested target -> NOT skipped.
+    proc_short, timings_short = _run_grpo_resume_probe(
+        "fewer_iters",
+        grpo_iters=4,
+        state_payload={
+            "schema_version": 1,
+            "completed": True,
+            "completed_iterations": 2,
+            "target_iterations": 2,
+            "stopped_early": False,
+            "stop_reason": None,
+        },
+    )
+    assert "Resuming grpo (--resume)" in proc_short.stdout
+    assert "requested --grpo-iterations 4" in proc_short.stdout
+    assert timings_short["stages"]["grpo"]["status"] == "stopped_wall_limit"
+
+    # 10d. Legacy pre-sentinel completed train_online_grpo.json -> skipped.
+    proc_legacy, timings_legacy = _run_grpo_resume_probe(
+        "legacy_complete",
+        grpo_iters=4,
+        legacy_log_payload={"iterations": 4, "stopped_early": False},
+    )
+    assert "Skipping grpo (--resume)" in proc_legacy.stdout
+    assert "legacy log: 4 iterations" in proc_legacy.stdout
+    assert timings_legacy["stages"]["grpo"]["status"] == "skipped"
+
+    # 10e. Orphan/crashed adapter without sentinel or completed log -> NOT skipped.
+    proc_orphan, timings_orphan = _run_grpo_resume_probe("orphan_crashed", grpo_iters=4)
+    assert "Resuming grpo (--resume)" in proc_orphan.stdout
+    assert "missing GRPO completion sentinel" in proc_orphan.stdout
+    assert timings_orphan["stages"]["grpo"]["status"] == "stopped_wall_limit"
+
 
 def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
     import ast

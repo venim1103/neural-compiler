@@ -985,6 +985,7 @@ SFT_EVAL_TRANSCRIPTS="${RUN_DIR}/sft_eval_transcripts.json"
 SFT_ROUTER_PROBE_TRAJ="${RUN_DIR}/sft_router_probe.jsonl"
 GRPO_ROLLOUTS="${RUN_DIR}/grpo_rollouts.jsonl"
 GRPO_LORA="${RUN_DIR}/grpo_lora.safetensors"
+GRPO_STATE="${GRPO_LORA}.state.json"
 GRPO_CASES="${RUN_DIR}/grpo_cases.json"
 GRPO_CHECKPOINT="${RUN_DIR}/grpo_cases.checkpoint.json"
 GRPO_TRANSCRIPTS="${RUN_DIR}/grpo_transcripts.json"
@@ -1550,17 +1551,103 @@ PY
     stage_timer_end sft_router_probe "$STAGE_STATUS"
 fi
 
+grpo_checkpoint_status() {
+    "$PYTHON_BIN" - "$GRPO_STATE" "${LOG_DIR}/train_online_grpo.json" "$GRPO_ITERATIONS" <<'PY'
+import json
+import os
+import sys
+
+state_path, log_path, target_iters_raw = sys.argv[1:4]
+target_iters = int(target_iters_raw)
+
+if os.path.isfile(state_path):
+    try:
+        with open(state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except Exception as exc:
+        print(f"partial (unreadable GRPO state sentinel {state_path}: {exc})")
+        sys.exit(1)
+    if not isinstance(state, dict):
+        print(f"partial (invalid GRPO state sentinel {state_path})")
+        sys.exit(1)
+    completed = state.get("completed") is True
+    done_iters = state.get("completed_iterations")
+    state_target = state.get("target_iterations")
+    stopped_early = bool(state.get("stopped_early"))
+    stop_reason = state.get("stop_reason")
+    if (
+        completed
+        and not stopped_early
+        and type(done_iters) is int
+        and type(state_target) is int
+    ):
+        if done_iters >= state_target and done_iters >= target_iters:
+            print(f"{done_iters}/{state_target} iterations")
+            sys.exit(0)
+        if done_iters >= state_target and done_iters < target_iters:
+            print(
+                f"incomplete for requested --grpo-iterations {target_iters} "
+                f"(checkpoint completed {done_iters}/{state_target})"
+            )
+            sys.exit(1)
+    detail = f"{done_iters}/{state_target} iterations"
+    if stop_reason:
+        detail = f"{detail}; {stop_reason}"
+    print(f"partial ({detail})")
+    sys.exit(1)
+
+# Legacy pre-sentinel fallback: skip only if logs/train_online_grpo.json parses cleanly,
+# did not stop early, and completed at least target_iters iterations.
+if os.path.isfile(log_path) and os.path.getsize(log_path) > 0:
+    try:
+        with open(log_path, encoding="utf-8") as fh:
+            log_data = json.load(fh)
+    except Exception:
+        log_data = None
+    if isinstance(log_data, dict):
+        log_iters = log_data.get("iterations")
+        if (
+            not log_data.get("stopped_early")
+            and type(log_iters) is int
+            and log_iters >= target_iters
+        ):
+            print(f"legacy log: {log_iters} iterations")
+            sys.exit(0)
+        if log_data.get("stopped_early"):
+            reason = log_data.get("stop_reason") or "stopped_early=true"
+            print(
+                f"partial (legacy log: {log_iters}/{target_iters} iterations; {reason})"
+            )
+            sys.exit(1)
+
+print("partial (missing GRPO completion sentinel and completed train_online_grpo.json)")
+sys.exit(1)
+PY
+}
+
 if stage_enabled grpo; then
     stage_timer_start
     STAGE_STATUS="ok"
     log_section "Stage 5: Iterative online GRPO (zero-copy LoRA KL + gradient checkpointing)"
+    GRPO_SKIP=0
     if [[ "$RESUME" -eq 1 && -s "$GRPO_LORA" ]]; then
-        printf 'Skipping grpo (--resume): %s already exists.\n' "$GRPO_LORA"
-        STAGE_STATUS="skipped"
+        if GRPO_RESUME_STATUS="$(grpo_checkpoint_status)"; then
+            printf 'Skipping grpo (--resume): %s already complete (%s).\n' "$GRPO_LORA" "$GRPO_RESUME_STATUS"
+            STAGE_STATUS="skipped"
+            GRPO_SKIP=1
+        else
+            printf 'Resuming grpo (--resume): %s is %s; re-running Stage 5 from SFT/init anchor.\n' "$GRPO_LORA" "$GRPO_RESUME_STATUS"
+        fi
+    fi
+    if [[ "$GRPO_SKIP" -eq 1 ]]; then
+        :
     elif ! check_wall_budget grpo; then
         printf 'Skipping grpo (--max-wall-hours): wall-clock budget reached.\n'
         STAGE_STATUS="stopped_wall_limit"
     else
+        if [[ "$DRY_RUN" -eq 0 ]]; then
+            rm -f "${LOG_DIR}/train_online_grpo.json"
+        fi
         GRPO_LORA_FLAGS=()
         if [[ -n "$INIT_LORA" ]]; then
             GRPO_LORA_FLAGS+=(--lora "$INIT_LORA")

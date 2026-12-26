@@ -29,6 +29,7 @@ from neural_compiler.train import (
     compute_group_advantages,
     count_trainable_parameters,
     grpo_backward,
+    grpo_checkpoint_state_path,
     grpo_loss,
     inject_lora,
     load_lora_weights,
@@ -1007,6 +1008,15 @@ def test_run_online_grpo_max_wall_hours_clean_stop_and_cli_passthrough(
     assert "1/3" in summary.stop_reason
     assert not model.training
     assert out_adapter.is_file()
+    state_file = grpo_checkpoint_state_path(out_adapter)
+    assert state_file.is_file()
+    state_payload = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state_payload["schema_version"] == 1
+    assert state_payload["completed"] is False
+    assert state_payload["completed_iterations"] == 1
+    assert state_payload["target_iterations"] == 3
+    assert state_payload["stopped_early"] is True
+    assert state_payload["stop_reason"] == summary.stop_reason
     assert rollout_log.is_file()
     with rollout_log.open(encoding="utf-8") as handle:
         assert len(load_trajectories(handle)) == 2
@@ -1058,6 +1068,118 @@ def test_run_online_grpo_max_wall_hours_clean_stop_and_cli_passthrough(
     assert payload["stopped_early"] is True
     assert payload["stop_reason"] is not None
     assert cli_adapter.is_file()
+    cli_state = json.loads(
+        grpo_checkpoint_state_path(cli_adapter).read_text(encoding="utf-8")
+    )
+    assert cli_state["completed"] is False
+    assert cli_state["completed_iterations"] == 1
+    assert cli_state["target_iterations"] == 3
+    assert cli_state["stopped_early"] is True
+
+
+def test_run_online_grpo_completion_sentinel_full_crash_and_stale_cleanup(
+    tokenizer, hybrid_model, tmp_path: Path
+):
+    from neural_compiler.bridge import ExecutionResult, SamplingConfig
+    from neural_compiler.eval import Budgets, generate_family_tasks
+
+    tasks = generate_family_tasks("gcd_lcm_pair", count=2, seed=7)
+    base_cfg = OnlineGRPOConfig(
+        iterations=2,
+        tasks_per_iter=1,
+        num_rollouts=2,
+        sampling=SamplingConfig(temperature=0.8, top_p=0.95, top_k=16, seed=11),
+        budgets=Budgets(
+            generated_tokens=4,
+            turn_tokens=4,
+            calls=1,
+            wall_seconds=30.0,
+            execution_seconds=5.0,
+        ),
+        train=TrainConfig(
+            epochs=1,
+            batch_size=2,
+            grad_accum_steps=1,
+            learning_rate=1e-2,
+            seed=5,
+            lora=LoRAConfig(rank=4, alpha=8.0),
+        ),
+        grpo=GRPOConfig(clip_eps=0.2, kl_beta=0.0),
+    )
+
+    # 1. Full 2-iteration run writes completed=True sentinel.
+    full_adapter = tmp_path / "full_grpo.safetensors"
+    full_summary = run_online_grpo(
+        tasks,
+        tokenizer,
+        copy.deepcopy(hybrid_model).eval(),
+        base_cfg,
+        executor=lambda code, timeout=20: ExecutionResult("ok", "42\n", "", 0),
+        output_path=full_adapter,
+    )
+    assert full_summary.iterations == 2
+    assert full_summary.stopped_early is False
+    full_state_path = grpo_checkpoint_state_path(full_adapter)
+    assert full_state_path.name == "full_grpo.safetensors.state.json"
+    full_state = json.loads(full_state_path.read_text(encoding="utf-8"))
+    assert full_state == {
+        "schema_version": 1,
+        "completed": True,
+        "completed_iterations": 2,
+        "target_iterations": 2,
+        "stopped_early": False,
+        "stop_reason": None,
+    }
+
+    # 2. Mid-run crash on iteration 2 leaves partial sentinel (completed=False, 1/2).
+    crash_adapter = tmp_path / "crash_iter2.safetensors"
+
+    def _ok_exec(code: str, timeout: float = 20.0) -> ExecutionResult:
+        return ExecutionResult("ok", "42\n", "", 0)
+
+    def _crash_on_iter2_sync() -> None:
+        # Wait until iteration 1 has written its sentinel before simulating an iter-2 crash.
+        if grpo_checkpoint_state_path(crash_adapter).is_file():
+            raise RuntimeError("simulated iter-2 crash")
+
+    with pytest.raises(RuntimeError, match="simulated iter-2 crash"):
+        run_online_grpo(
+            tasks,
+            tokenizer,
+            copy.deepcopy(hybrid_model).eval(),
+            base_cfg,
+            executor=_ok_exec,
+            output_path=crash_adapter,
+            synchronize=_crash_on_iter2_sync,
+        )
+    assert crash_adapter.is_file()
+    crash_state = json.loads(
+        grpo_checkpoint_state_path(crash_adapter).read_text(encoding="utf-8")
+    )
+    assert crash_state == {
+        "schema_version": 1,
+        "completed": False,
+        "completed_iterations": 1,
+        "target_iterations": 2,
+        "stopped_early": False,
+        "stop_reason": None,
+    }
+
+    # 3. Re-running over a previously completed output removes stale sentinel before iter 1.
+    def _crash_immediately() -> None:
+        raise RuntimeError("simulated iter-1 crash")
+
+    with pytest.raises(RuntimeError, match="simulated iter-1 crash"):
+        run_online_grpo(
+            tasks,
+            tokenizer,
+            copy.deepcopy(hybrid_model).eval(),
+            base_cfg,
+            executor=_ok_exec,
+            output_path=full_adapter,
+            synchronize=_crash_immediately,
+        )
+    assert not full_state_path.exists()
 
 
 def test_lora_trains_in_float32_over_bfloat16_base_and_merges_cleanly(hybrid_model):

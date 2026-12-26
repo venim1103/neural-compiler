@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import random
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import torch
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
@@ -151,6 +153,25 @@ def _select_iteration_tasks(
     return tuple(tasks[idx] for idx in indices[:tasks_per_iter])
 
 
+def grpo_checkpoint_state_path(output_path: Path | str) -> Path:
+    """Return the sibling JSON completion sentinel path for a GRPO adapter."""
+    dest = Path(output_path)
+    return dest.with_name(f"{dest.name}.state.json")
+
+
+def _save_json_atomic(destination: Path, payload: Mapping[str, Any]) -> None:
+    tmp_dest = destination.with_name(f".{destination.name}.tmp.{os.getpid()}")
+    try:
+        with tmp_dest.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True, allow_nan=False)
+            handle.write("\n")
+            handle.flush()
+        os.replace(tmp_dest, destination)
+    except BaseException:
+        tmp_dest.unlink(missing_ok=True)
+        raise
+
+
 def _save_lora_atomic(
     model: PreTrainedModel,
     destination: Path,
@@ -199,6 +220,9 @@ def run_online_grpo(
     languages = _validate_allowed_languages(allowed_languages)
 
     adapter_dest = _preflight_output(output_path)
+    state_dest = (
+        grpo_checkpoint_state_path(adapter_dest) if adapter_dest is not None else None
+    )
     log_dest = _preflight_output(rollout_log_path)
 
     params, active_lora_cfg, lora_names = _prepare_trainable_model(
@@ -235,6 +259,8 @@ def run_online_grpo(
     )
     stopped_early = False
     stop_reason: str | None = None
+    if state_dest is not None:
+        state_dest.unlink(missing_ok=True)
 
     try:
         if resolved_ref is not None:
@@ -362,24 +388,39 @@ def run_online_grpo(
                 )
             )
             model.eval()
+            completed_iters = iteration + 1
+            is_final_iter = completed_iters == config.iterations
             if adapter_dest is not None and active_lora_cfg is not None:
                 _save_lora_atomic(model, adapter_dest, active_lora_cfg)
                 saved_adapter = str(adapter_dest)
-            if max_wall_seconds is not None and iteration + 1 < config.iterations:
+            if max_wall_seconds is not None and not is_final_iter:
                 elapsed_wall = max(0.0, float(clock()) - start_wall)
                 if elapsed_wall >= max_wall_seconds:
                     stopped_early = True
                     stop_reason = (
                         f"max_wall_hours ({config.max_wall_hours:g}h) reached after "
-                        f"iteration {iteration + 1}/{config.iterations} "
+                        f"iteration {completed_iters}/{config.iterations} "
                         f"({elapsed_wall / 3600.0:.2f}h elapsed)"
                     )
-                    print(
-                        f"[wall-guard] Stopping online GRPO cleanly: {stop_reason}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    break
+            if state_dest is not None and active_lora_cfg is not None:
+                _save_json_atomic(
+                    state_dest,
+                    {
+                        "schema_version": 1,
+                        "completed": is_final_iter,
+                        "completed_iterations": completed_iters,
+                        "target_iterations": config.iterations,
+                        "stopped_early": stopped_early,
+                        "stop_reason": stop_reason,
+                    },
+                )
+            if stopped_early:
+                print(
+                    f"[wall-guard] Stopping online GRPO cleanly: {stop_reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                break
     finally:
         model.eval()
 
@@ -406,5 +447,6 @@ __all__ = [
     "OnlineGRPOConfig",
     "OnlineGRPOIterationMetrics",
     "OnlineGRPOSummary",
+    "grpo_checkpoint_state_path",
     "run_online_grpo",
 ]

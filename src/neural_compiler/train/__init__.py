@@ -37,6 +37,7 @@ from .online import (
     OnlineGRPOConfig,
     OnlineGRPOIterationMetrics,
     OnlineGRPOSummary,
+    grpo_checkpoint_state_path,
     run_online_grpo,
 )
 
@@ -59,6 +60,7 @@ __all__ = [
     "compute_group_advantages",
     "count_trainable_parameters",
     "grpo_backward",
+    "grpo_checkpoint_state_path",
     "grpo_loss",
     "inject_lora",
     "load_lora_weights",
