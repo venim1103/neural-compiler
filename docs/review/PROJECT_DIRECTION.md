@@ -1442,7 +1442,10 @@ Whitepaper Numerical Audit, Offline Smoke, and zero-skip Linux `cgroup2` contain
     `dsl_eval_constrained`, `router_eval`), automatically omitting `--dtype`, `--device-map`, and
     `--lora` on those stages while recording the server settings in `run_manifest.json`. Both
     runner notebooks expose opt-in `LLAMA_SERVER_URL = ""` and `LLAMA_SERVER_GRAMMAR = ""`
-    configuration toggles.
+    configuration toggles; when `LLAMA_SERVER_URL` is set, Cell 6 forwards `--llama-server-url`,
+    `--llama-cases-out` (`llama_serving_cases.json`), and non-`dsl` `--llama-server-grammar` to
+    `scripts/benchmark_serving.py`, and Cell 7 displays `llama_server` (`summary`, `timings`,
+    `paired_vs_pytorch`) while guarding nullable `serving_summary`.
 - **LoRA-to-HF merge & GGUF handoff ([merge_lora_for_gguf.py][p5-merge-script], [test_merge_lora_for_gguf.py][p5-merge-tests]):**
   - `scripts/merge_lora_for_gguf.py` merges a trained `neural_compiler` safetensors LoRA adapter
     into a standalone HuggingFace checkpoint directory ready for `llama.cpp`

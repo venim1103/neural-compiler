@@ -1811,6 +1811,9 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "--loop-breaker",
         "--llama-server-url",
         "--llama-server-grammar",
+        "--llama-cases-out",
+        "llama_serving_cases.json",
+        "paired_vs_pytorch",
         "--gate-efficiency-on-correct",
         "replay_dsl_constrained.json",
         "replay_router_eval.json",
@@ -1973,6 +1976,9 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         "--loop-breaker",
         "--llama-server-url",
         "--llama-server-grammar",
+        "--llama-cases-out",
+        "llama_serving_cases.json",
+        "paired_vs_pytorch",
         "sft_router_probe",
         "dsl_eval_constrained",
         "router_eval",
@@ -2319,4 +2325,156 @@ def test_notebooks_default_max_wall_hours_and_wire_clean_stop(
     assert '"stopped_early"' in artifact_cells[0]
     assert '"stop_reason"' in artifact_cells[0]
     assert "[wall-stop]" in artifact_cells[0]
+
+
+@pytest.mark.parametrize(
+    "notebook_name",
+    ("colab_qwen35_runner.ipynb", "kaggle_qwen35_runner.ipynb"),
+)
+def test_notebooks_serving_and_artifact_cells_wire_llama_server(
+    notebook_name: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import time
+    import zipfile
+
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / notebook_name
+    notebook = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = [
+        "".join(cell["source"])
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "code"
+    ]
+    serving_cells = [src for src in code_cells if "benchmark_serving.py" in src]
+    artifact_cells = [src for src in code_cells if "push_results_to_github" in src]
+    assert len(serving_cells) == 1
+    assert len(artifact_cells) == 1
+    serving_src = serving_cells[0]
+    artifact_src = artifact_cells[0]
+
+    def _run_cell6(llama_url: str, llama_grammar: str) -> tuple[list[list[str]], str]:
+        recorded: list[list[str]] = []
+        run_dir = tmp_path / f"cell6_{len(recorded)}_{abs(hash((llama_url, llama_grammar)))}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        ns: dict[str, object] = {
+            "RUN_DIR": run_dir,
+            "NOTEBOOK_START_EPOCH": time.time(),
+            "PIPELINE_ERROR": None,
+            "DRY_RUN": True,
+            "MAX_WALL_HOURS": 0.0,
+            "MODEL_ID": "Qwen/Qwen3.5-4B",
+            "RESOLVED_DTYPE": "bfloat16",
+            "DEVICE_MAP": "cuda:0",
+            "SANDBOX": "bwrap",
+            "SERVING_PER_FAMILY": 2,
+            "PROMPT_MODE": "router_plan",
+            "ALLOW_DOWNLOAD": False,
+            "OMIT_SERVING_LOGITS": True,
+            "LLAMA_SERVER_URL": llama_url,
+            "LLAMA_SERVER_GRAMMAR": llama_grammar,
+            "run_streamed": lambda cmd: recorded.append(list(cmd)),
+        }
+        exec(compile(serving_src, f"{notebook_name}#serving", "exec"), ns)
+        return recorded, capsys.readouterr().out
+
+    # 1. Empty URL omits all llama-server flags even if grammar is accidentally set.
+    for grammar in ("", "auto"):
+        cmds, _ = _run_cell6("", grammar)
+        assert len(cmds) == 1
+        assert "--llama-server-url" not in cmds[0]
+        assert "--llama-server-grammar" not in cmds[0]
+        assert "--llama-cases-out" not in cmds[0]
+
+    # 2. URL + 'auto' grammar forwards url, grammar, and --llama-cases-out.
+    cmds_auto, _ = _run_cell6(" http://127.0.0.1:8081 ", " auto ")
+    assert len(cmds_auto) == 1
+    cmd = cmds_auto[0]
+    assert cmd[cmd.index("--llama-server-url") + 1] == "http://127.0.0.1:8081"
+    assert cmd[cmd.index("--llama-server-grammar") + 1] == "auto"
+    assert cmd[cmd.index("--llama-cases-out") + 1].endswith("llama_serving_cases.json")
+
+    # 3. URL + 'dsl' grammar forwards url and cases-out, omits incompatible 'dsl' grammar, and notes why.
+    cmds_dsl, out_dsl = _run_cell6("http://127.0.0.1:8081", "dsl")
+    assert len(cmds_dsl) == 1
+    assert "--llama-server-url" in cmds_dsl[0]
+    assert "--llama-cases-out" in cmds_dsl[0]
+    assert "--llama-server-grammar" not in cmds_dsl[0]
+    assert "omitting LLAMA_SERVER_GRAMMAR='dsl'" in out_dsl
+
+    # 4. Cell 7 displays side-by-side serving_summary + llama_server telemetry and bundles llama_serving_cases.json.
+    side_dir = tmp_path / "cell7_side_by_side"
+    side_dir.mkdir()
+    (side_dir / "llama_serving_cases.json").write_text('{"schema_version": 1, "cases": []}\n', encoding="utf-8")
+    (side_dir / "serving_summary.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "serving_summary": {"by_mode": {"live_pause_resume": {"cases": 2, "correct": 2}}},
+                "logit_diagnostics": {"live_vs_prefix": {"max_abs_logit_diff": 0.0}},
+                "llama_server": {
+                    "url": "http://127.0.0.1:8081",
+                    "grammar_spec": "auto",
+                    "cases_path": str(side_dir / "llama_serving_cases.json"),
+                    "summary": {"cases": 2, "correct": 2},
+                    "timings": {"turns": 4, "total_prompt_ms": 42.5, "cache_hit_turns": 2},
+                    "paired_vs_pytorch": {"llama_server_vs_live_pause_resume": {"speedup_ratio": 2.4}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ns_side: dict[str, object] = {
+        "Path": Path,
+        "RUN_DIR": side_dir,
+        "RUN_NAME": "smoke_side",
+        "DRY_RUN": False,
+        "PUSH_RESULTS_TO_GITHUB": False,
+        "PIPELINE_ERROR": None,
+    }
+    exec(compile(artifact_src, f"{notebook_name}#artifacts_side", "exec"), ns_side)
+    side_out = capsys.readouterr().out
+    assert "live_pause_resume" in side_out
+    assert "live_vs_prefix" in side_out
+    assert "total_prompt_ms" in side_out
+    assert "42.5" in side_out
+    assert "llama_server_vs_live_pause_resume" in side_out
+    with zipfile.ZipFile(side_dir / "results_no_weights.zip") as zf:
+        assert "smoke_side/llama_serving_cases.json" in zf.namelist()
+        assert "smoke_side/serving_summary.json" in zf.namelist()
+
+    # 5. Cell 7 handles --llama-server-only summary (serving_summary=None) without crashing.
+    only_dir = tmp_path / "cell7_llama_only"
+    only_dir.mkdir()
+    (only_dir / "serving_summary.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "serving_summary": None,
+                "logit_diagnostics": {},
+                "llama_server": {
+                    "url": "http://127.0.0.1:8081",
+                    "grammar_spec": "auto",
+                    "cases_path": None,
+                    "summary": {"cases": 1, "correct": 1},
+                    "timings": {"turns": 2, "total_prompt_ms": None, "cache_hit_turns": 1},
+                    "paired_vs_pytorch": {},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ns_only: dict[str, object] = {
+        "Path": Path,
+        "RUN_DIR": only_dir,
+        "RUN_NAME": "smoke_only",
+        "DRY_RUN": False,
+        "PUSH_RESULTS_TO_GITHUB": False,
+        "PIPELINE_ERROR": None,
+    }
+    exec(compile(artifact_src, f"{notebook_name}#artifacts_only", "exec"), ns_only)
+    only_out = capsys.readouterr().out
+    assert "http://127.0.0.1:8081" in only_out
+    assert '"total_prompt_ms": null' in only_out
+
 
