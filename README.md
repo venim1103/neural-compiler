@@ -340,11 +340,34 @@ python scripts/benchmark_serving.py \
 # Replay the saved schema-v1 serving evidence offline via the CLI
 neural-compiler --serving-report .runs/serving_cases.json \
   --eval-tasks .runs/serving_tasks.json
+
+# Optional: compare PyTorch modes side-by-side against a running P5 llama-server
+python scripts/benchmark_serving.py \
+  --model Qwen/Qwen3.5-4B --dtype bfloat16 --device-map cuda \
+  --families held_out --per-family 2 --seed 1 \
+  --llama-server-url http://127.0.0.1:8081 \
+  --llama-server-grammar auto \
+  --tasks-out .runs/serving_tasks.json \
+  --output .runs/serving_cases.json \
+  --llama-cases-out .runs/llama_serving_cases.json \
+  --summary-out .runs/serving_summary.json
+
+# Or benchmark llama-server standalone (tokenizer-only, no PyTorch weights loaded)
+python scripts/benchmark_serving.py \
+  --model Qwen/Qwen3.5-4B \
+  --families held_out --per-family 2 --seed 1 \
+  --llama-server-url http://127.0.0.1:8081 \
+  --llama-server-grammar auto \
+  --llama-server-only \
+  --llama-cases-out .runs/llama_serving_cases.json \
+  --summary-out .runs/llama_serving_summary.json
 ```
+
+When `--llama-server-url` is passed to `scripts/benchmark_serving.py`, `--llama-server-grammar` accepts `auto`, `tool_call`, or a validated `.gbnf` file path (`dsl` is rejected because serving benchmarks run the `python_tool` path), `--llama-cases-out` saves schema-v1 `CaseResult` rows for the `llama-server` leg, and `--llama-server-only` skips PyTorch model loading (`--output`, `--check-logits`, `--omit-logits`, `--lora`, and `--no-merge-lora` cannot be combined with `--llama-server-only`). Both table and JSON reports include `timings.prompt_ms` / `cache_n` telemetry (`llama_server.timings`) and, in side-by-side runs, matched `llama_server_vs_<mode>` latency, speedup, accuracy, and exact token-history agreement deltas (`llama_server.paired_vs_pytorch`).
 
 ### P5 `llama-server` Serving & GBNF Export Workflow
 
-For `llama.cpp` serving integration, [`bridge/llama_server.py`][llama-server-module], [`ir/gbnf.py`][gbnf-module], and [`scripts/merge_lora_for_gguf.py`][merge-lora-script] provide an offline LoRA-to-HF merge helper for GGUF conversion, an OpenAI-compatible client/session adapter (`repeat_penalty=1.0`, `min_p=0.0`, `cache_prompt=True`, `id_slot=0`, and `timings.prompt_ms` / `cache_n` telemetry), and offline-validated GBNF grammar export.
+For `llama.cpp` serving integration, [`bridge/llama_server.py`][llama-server-module], [`ir/gbnf.py`][gbnf-module], [`scripts/merge_lora_for_gguf.py`][merge-lora-script], and [`scripts/benchmark_serving.py`][benchmark-serving-script] provide an offline LoRA-to-HF merge helper for GGUF conversion, an OpenAI-compatible client/session adapter (`repeat_penalty=1.0`, `min_p=0.0`, `cache_prompt=True`, `id_slot=0`, and `timings.prompt_ms` / `cache_n` telemetry), offline-validated GBNF grammar export, and side-by-side or standalone serving benchmarks.
 
 **1. Merge a trained LoRA adapter for GGUF conversion (`scripts/merge_lora_for_gguf.py`):**
 
@@ -428,10 +451,11 @@ bash scripts/run_qwen35_pipeline.sh \
   --stages baseline,router_eval,summary
 ```
 
-Both [`notebooks/colab_qwen35_runner.ipynb`][colab-nb] and [`notebooks/kaggle_qwen35_runner.ipynb`][kaggle-nb] also expose optional `LLAMA_SERVER_URL` and `LLAMA_SERVER_GRAMMAR` config toggles (empty by default). This backend is offline-tested against a local HTTP mock; live GPU `llama-server` qualification on `Qwen/Qwen3.5-4B` GGUF remains an open hardware gate.
+Both [`notebooks/colab_qwen35_runner.ipynb`][colab-nb] and [`notebooks/kaggle_qwen35_runner.ipynb`][kaggle-nb] also expose optional `LLAMA_SERVER_URL` and `LLAMA_SERVER_GRAMMAR` config toggles (empty by default). To benchmark `llama-server` throughput and `timings.prompt_ms` against PyTorch serving modes (or standalone via `--llama-server-only`), pass `--llama-server-url`, `--llama-server-grammar`, and optional `--llama-cases-out` to [`scripts/benchmark_serving.py`][benchmark-serving-script] as shown above. This backend is offline-tested against a local HTTP mock; live GPU `llama-server` qualification on `Qwen/Qwen3.5-4B` GGUF remains an open hardware gate.
 
 [llama-server-module]: ./src/neural_compiler/bridge/llama_server.py
 [gbnf-module]: ./src/neural_compiler/ir/gbnf.py
 [merge-lora-script]: ./scripts/merge_lora_for_gguf.py
+[benchmark-serving-script]: ./scripts/benchmark_serving.py
 [colab-nb]: ./notebooks/colab_qwen35_runner.ipynb
 [kaggle-nb]: ./notebooks/kaggle_qwen35_runner.ipynb

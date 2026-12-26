@@ -1369,12 +1369,13 @@ across `core,prime_sum_sieve,divisor_sum_prefix` and `120` unseen eval tasks acr
 ### 2026-12-26: P5 `llama-server` serving backend, GBNF exporter, and evaluation workflow
 
 Implemented the offline-verified P5 `llama.cpp` (`llama-server`) OpenAI-compatible serving backend,
-GBNF grammar exporter, CLI/pipeline passthrough, runner-notebook toggles, and LoRA-to-HF GGUF
-merge helper (`84ef28f`, `9fc4eba`, `d4f1362`, `329930d`, `0a7fabc`; verified green across Python
-3.10/3.12 Ruff, Pytest, Shellcheck, Whitepaper Numerical Audit, Offline Smoke, and zero-skip Linux
-`cgroup2` containment CI in Runs [`#51865325642`][ci-p5-backend-2026-12-26],
-[`#51872856447`][ci-p5-cli-2026-12-26], [`#51874155075`][ci-p5-pipeline-2026-12-26],
-[`#51875229942`][ci-p5-notebooks-2026-12-26], and [`#51876671204`][ci-p5-merge-2026-12-26]):
+GBNF grammar exporter, CLI/pipeline passthrough, runner-notebook toggles, LoRA-to-HF GGUF merge
+helper, and `benchmark_serving.py` comparison/standalone modes (`84ef28f`, `9fc4eba`, `d4f1362`,
+`329930d`, `0a7fabc`, `8543fb6`; verified green across Python 3.10/3.12 Ruff, Pytest, Shellcheck,
+Whitepaper Numerical Audit, Offline Smoke, and zero-skip Linux `cgroup2` containment CI in Runs
+[`#51865325642`][ci-p5-backend-2026-12-26], [`#51872856447`][ci-p5-cli-2026-12-26],
+[`#51874155075`][ci-p5-pipeline-2026-12-26], [`#51875229942`][ci-p5-notebooks-2026-12-26],
+[`#51876671204`][ci-p5-merge-2026-12-26], and [`#51880227537`][ci-p5-bench-2026-12-26]):
 
 - **Server launch & Colab port-8081 safety ([llama_server.py][p5-llama-server]):**
   - `DEFAULT_LLAMA_SERVER_HOST = "127.0.0.1"`, `DEFAULT_LLAMA_SERVER_PORT = 8081`, and
@@ -1460,9 +1461,27 @@ merge helper (`84ef28f`, `9fc4eba`, `d4f1362`, `329930d`, `0a7fabc`; verified gr
   - `build_gguf_handoff()` prints and persists the exact `convert_hf_to_gguf.py` vector
     (`--gguf-outtype` default `bf16`, `--gguf-outfile` default `<output-dir>.gguf`) and the
     port-`8081` `build_llama_server_command()` launch vector.
-- **Evidence limit:** All P5 serving, GBNF, CLI, pipeline, notebook, and LoRA-merge contracts are
-  verified offline via an in-process HTTP mock ([test_llama_server.py][p5-tests]) and tiny-model
-  checkpoint round-trip ([test_merge_lora_for_gguf.py][p5-merge-tests]). Live GPU `llama-server`
+- **Serving benchmark comparison & standalone mode ([benchmark_serving.py][p5-bench-script], [test_benchmark_serving.py][p5-bench-tests]):**
+  - `scripts/benchmark_serving.py` accepts optional `--llama-server-url`, `--llama-server-grammar`
+    (`auto`, `tool_call`, or a validated `.gbnf` file; rejects `dsl` on `python_tool` sweeps),
+    `--llama-server-only`, and `--llama-cases-out`. Validation (including Colab port-`8080`
+    rejection and grammar checks) runs before `--dry-run` exits.
+  - Side-by-side runs preserve strict schema-v1 `serving_cases` (`--output`, replayable via
+    `neural-compiler --serving-report`), isolate untimed `--warmup-cases` from timed server
+    telemetry, optionally save schema-v1 `CaseResult` rows via `--llama-cases-out`, and append
+    `report["llama_server"]` with `summary`, `by_family`, non-imputing `timings`
+    (`total_prompt_ms`, `median_prompt_ms`, `prompt_ms_samples`, `total_predicted_ms`,
+    `total_prompt_n`, `total_cache_n`, `cache_hit_turns`, `total_wall_ms`),
+    `reference_validation`, and `paired_vs_pytorch` (`llama_server_vs_<mode>` elapsed deltas,
+    `speedup_ratio`, `accuracy_delta`, and `exact_token_history_matches`).
+  - `--llama-server-only` skips `load_local_causal_lm` and PyTorch serving modes, loads only the
+    local tokenizer (`load_local_tokenizer`), rejects PyTorch-only flags (`--output`,
+    `--check-logits`, `--omit-logits`, `--lora`, `--no-merge-lora`), and formats standalone
+    `=== P5 llama-server Serving Telemetry ===` output in `format_serving_table()`.
+- **Evidence limit:** All P5 serving, GBNF, CLI, pipeline, notebook, LoRA-merge, and serving
+  benchmark contracts are verified offline via in-process HTTP mocks
+  ([test_llama_server.py][p5-tests], [test_benchmark_serving.py][p5-bench-tests]) and tiny-model
+  checkpoint round-trips ([test_merge_lora_for_gguf.py][p5-merge-tests]). Live GPU `llama-server`
   throughput, prefix-cache hit rate, and accuracy parity on `Qwen/Qwen3.5-4B` GGUF remain an open
   hardware qualification gate.
 
@@ -1471,6 +1490,7 @@ merge helper (`84ef28f`, `9fc4eba`, `d4f1362`, `329930d`, `0a7fabc`; verified gr
 [ci-p5-pipeline-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51874155075
 [ci-p5-notebooks-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51875229942
 [ci-p5-merge-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51876671204
+[ci-p5-bench-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51880227537
 [p5-llama-server]: ../../src/neural_compiler/bridge/llama_server.py
 [p5-gbnf]: ../../src/neural_compiler/ir/gbnf.py
 [p5-runner]: ../../src/neural_compiler/eval/runner.py
@@ -1479,8 +1499,10 @@ merge helper (`84ef28f`, `9fc4eba`, `d4f1362`, `329930d`, `0a7fabc`; verified gr
 [p5-colab-nb]: ../../notebooks/colab_qwen35_runner.ipynb
 [p5-kaggle-nb]: ../../notebooks/kaggle_qwen35_runner.ipynb
 [p5-merge-script]: ../../scripts/merge_lora_for_gguf.py
+[p5-bench-script]: ../../scripts/benchmark_serving.py
 [p5-tests]: ../../tests/test_llama_server.py
 [p5-merge-tests]: ../../tests/test_merge_lora_for_gguf.py
+[p5-bench-tests]: ../../tests/test_benchmark_serving.py
 
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
