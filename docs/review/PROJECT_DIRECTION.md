@@ -1369,11 +1369,12 @@ across `core,prime_sum_sieve,divisor_sum_prefix` and `120` unseen eval tasks acr
 ### 2026-12-26: P5 `llama-server` serving backend, GBNF exporter, and evaluation workflow
 
 Implemented the offline-verified P5 `llama.cpp` (`llama-server`) OpenAI-compatible serving backend,
-GBNF grammar exporter, CLI/pipeline passthrough, and runner-notebook toggles (`84ef28f`, `9fc4eba`,
-`d4f1362`, `329930d`; verified green across Python 3.10/3.12 Ruff, Pytest, Shellcheck, Whitepaper
-Numerical Audit, Offline Smoke, and zero-skip Linux `cgroup2` containment CI in Runs
-[`#51865325642`][ci-p5-backend-2026-12-26], [`#51872856447`][ci-p5-cli-2026-12-26],
-[`#51874155075`][ci-p5-pipeline-2026-12-26], and [`#51875229942`][ci-p5-notebooks-2026-12-26]):
+GBNF grammar exporter, CLI/pipeline passthrough, runner-notebook toggles, and LoRA-to-HF GGUF
+merge helper (`84ef28f`, `9fc4eba`, `d4f1362`, `329930d`, `0a7fabc`; verified green across Python
+3.10/3.12 Ruff, Pytest, Shellcheck, Whitepaper Numerical Audit, Offline Smoke, and zero-skip Linux
+`cgroup2` containment CI in Runs [`#51865325642`][ci-p5-backend-2026-12-26],
+[`#51872856447`][ci-p5-cli-2026-12-26], [`#51874155075`][ci-p5-pipeline-2026-12-26],
+[`#51875229942`][ci-p5-notebooks-2026-12-26], and [`#51876671204`][ci-p5-merge-2026-12-26]):
 
 - **Server launch & Colab port-8081 safety ([llama_server.py][p5-llama-server]):**
   - `DEFAULT_LLAMA_SERVER_HOST = "127.0.0.1"`, `DEFAULT_LLAMA_SERVER_PORT = 8081`, and
@@ -1441,8 +1442,27 @@ Numerical Audit, Offline Smoke, and zero-skip Linux `cgroup2` containment CI in 
     `--lora` on those stages while recording the server settings in `run_manifest.json`. Both
     runner notebooks expose opt-in `LLAMA_SERVER_URL = ""` and `LLAMA_SERVER_GRAMMAR = ""`
     configuration toggles.
-- **Evidence limit:** All P5 serving, GBNF, CLI, pipeline, and notebook contracts are verified
-  offline via an in-process HTTP mock ([test_llama_server.py][p5-tests]). Live GPU `llama-server`
+- **LoRA-to-HF merge & GGUF handoff ([merge_lora_for_gguf.py][p5-merge-script], [test_merge_lora_for_gguf.py][p5-merge-tests]):**
+  - `scripts/merge_lora_for_gguf.py` merges a trained `neural_compiler` safetensors LoRA adapter
+    into a standalone HuggingFace checkpoint directory ready for `llama.cpp`
+    `convert_hf_to_gguf.py` without PEFT. Defaults stay offline-safe (`local_files_only=True`,
+    `trust_remote_code=False`, CPU `device_map=None`, `--dtype auto`, `--max-shard-size 5GB`),
+    and non-empty `--output-dir` targets fail closed unless `--overwrite` is supplied.
+  - `--dry-run` inspects the safetensors header via `inspect_lora_file()` (`neural_compiler_lora_config`
+    metadata, paired `.lora_a`/`.lora_b` tensors, SHA-256), validates `--output-dir`, and checks
+    Colab port-8080 safety without loading base weights or writing files.
+  - Live execution folds adapters via `load_local_causal_lm` + `load_lora_weights(..., inject_if_needed=True)`
+    + `merge_lora()` (asserting zero remaining `LoRALinear` submodules) and saves safetensors +
+    tokenizer alongside an atomic `merge_manifest.json`. Passing `--verify` measures pre- vs.
+    post-merge `torch.inference_mode()` logit parity on `--verify-prompt` (default
+    `"Compute 6 * 7."`), recording `max_abs_logit_diff` and `mean_abs_logit_diff` without
+    imputation.
+  - `build_gguf_handoff()` prints and persists the exact `convert_hf_to_gguf.py` vector
+    (`--gguf-outtype` default `bf16`, `--gguf-outfile` default `<output-dir>.gguf`) and the
+    port-`8081` `build_llama_server_command()` launch vector.
+- **Evidence limit:** All P5 serving, GBNF, CLI, pipeline, notebook, and LoRA-merge contracts are
+  verified offline via an in-process HTTP mock ([test_llama_server.py][p5-tests]) and tiny-model
+  checkpoint round-trip ([test_merge_lora_for_gguf.py][p5-merge-tests]). Live GPU `llama-server`
   throughput, prefix-cache hit rate, and accuracy parity on `Qwen/Qwen3.5-4B` GGUF remain an open
   hardware qualification gate.
 
@@ -1450,6 +1470,7 @@ Numerical Audit, Offline Smoke, and zero-skip Linux `cgroup2` containment CI in 
 [ci-p5-cli-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51872856447
 [ci-p5-pipeline-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51874155075
 [ci-p5-notebooks-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51875229942
+[ci-p5-merge-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51876671204
 [p5-llama-server]: ../../src/neural_compiler/bridge/llama_server.py
 [p5-gbnf]: ../../src/neural_compiler/ir/gbnf.py
 [p5-runner]: ../../src/neural_compiler/eval/runner.py
@@ -1457,7 +1478,9 @@ Numerical Audit, Offline Smoke, and zero-skip Linux `cgroup2` containment CI in 
 [p5-pipeline]: ../../scripts/run_qwen35_pipeline.sh
 [p5-colab-nb]: ../../notebooks/colab_qwen35_runner.ipynb
 [p5-kaggle-nb]: ../../notebooks/kaggle_qwen35_runner.ipynb
+[p5-merge-script]: ../../scripts/merge_lora_for_gguf.py
 [p5-tests]: ../../tests/test_llama_server.py
+[p5-merge-tests]: ../../tests/test_merge_lora_for_gguf.py
 
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites

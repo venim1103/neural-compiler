@@ -344,15 +344,45 @@ neural-compiler --serving-report .runs/serving_cases.json \
 
 ### P5 `llama-server` Serving & GBNF Export Workflow
 
-For `llama.cpp` serving integration, [`bridge/llama_server.py`][llama-server-module] and [`ir/gbnf.py`][gbnf-module] provide an OpenAI-compatible client/session adapter (`repeat_penalty=1.0`, `min_p=0.0`, `cache_prompt=True`, `id_slot=0`, and `timings.prompt_ms` / `cache_n` telemetry) plus offline-validated GBNF grammar export.
+For `llama.cpp` serving integration, [`bridge/llama_server.py`][llama-server-module], [`ir/gbnf.py`][gbnf-module], and [`scripts/merge_lora_for_gguf.py`][merge-lora-script] provide an offline LoRA-to-HF merge helper for GGUF conversion, an OpenAI-compatible client/session adapter (`repeat_penalty=1.0`, `min_p=0.0`, `cache_prompt=True`, `id_slot=0`, and `timings.prompt_ms` / `cache_n` telemetry), and offline-validated GBNF grammar export.
 
-**1. Launch `llama-server` on port `8081`:**
+**1. Merge a trained LoRA adapter for GGUF conversion (`scripts/merge_lora_for_gguf.py`):**
 
-Bind loopback port `8081` rather than `8080` so Google Colab runs do not collide with Colab's internal proxy (the client and `build_llama_server_command` fail closed on loopback port `8080` under Colab unless explicitly overridden). Merge any LoRA adapter into the GGUF model before serving:
+Because `--llama-server-url` serves a standalone GGUF model (PyTorch-only flags like `--lora` are rejected), fold any trained `neural_compiler` safetensors LoRA adapter into a standard HuggingFace checkpoint first. The helper is offline-by-default (`local_files_only=True`, `trust_remote_code=False`, CPU `device_map=None`) and refuses to write into a non-empty `--output-dir` unless `--overwrite` is passed:
+
+```bash
+# Dry run: validate LoRA safetensors header, output path, and handoff commands without loading weights
+python scripts/merge_lora_for_gguf.py \
+  --model Qwen/Qwen3.5-4B \
+  --lora .runs/qwen35_4b/grpo_lora.safetensors \
+  --output-dir .runs/qwen35_4b_merged \
+  --dry-run
+
+# Merge, verify pre- vs. post-merge logit parity, and write standalone HF checkpoint + merge_manifest.json
+python scripts/merge_lora_for_gguf.py \
+  --model Qwen/Qwen3.5-4B \
+  --lora .runs/qwen35_4b/grpo_lora.safetensors \
+  --output-dir .runs/qwen35_4b_merged \
+  --dtype bfloat16 \
+  --verify
+```
+
+`--verify` compares pre- vs. post-merge logits on `--verify-prompt` (default `"Compute 6 * 7."`) and records `max_abs_logit_diff` and `mean_abs_logit_diff` in `.runs/qwen35_4b_merged/merge_manifest.json` alongside the exact `handoff.convert_command` and port-`8081` `handoff.llama_server_command` (configurable via `--gguf-outtype`, `--gguf-outfile`, `--convert-script`, and `--llama-server-port`):
+
+```bash
+# Convert the merged HuggingFace directory to GGUF using llama.cpp
+python3 convert_hf_to_gguf.py .runs/qwen35_4b_merged \
+  --outfile .runs/qwen35_4b_merged.gguf \
+  --outtype bf16
+```
+
+**2. Launch `llama-server` on port `8081`:**
+
+Bind loopback port `8081` rather than `8080` so Google Colab runs do not collide with Colab's internal proxy (the client, `build_llama_server_command`, and `merge_lora_for_gguf.py` handoff all fail closed on loopback port `8080` under Colab unless explicitly overridden):
 
 ```bash
 llama-server \
-  --model /path/to/qwen35-4b-merged.gguf \
+  --model .runs/qwen35_4b_merged.gguf \
   --host 127.0.0.1 \
   --port 8081 \
   --ctx-size 8192 \
@@ -360,7 +390,7 @@ llama-server \
   --parallel 1
 ```
 
-**2. Export and validate GBNF grammars (`--export-gbnf`):**
+**3. Export and validate GBNF grammars (`--export-gbnf`):**
 
 ```bash
 # Standalone R1 typed surface DSL grammar (writes GBNF to stdout)
@@ -376,7 +406,7 @@ neural-compiler --export-gbnf tool_call \
 
 For `tool_call` exports, optional `--force-language` restricts emission to a single declared language. Passing `--output FILE` writes the validated grammar atomically and prints a JSON summary (`kind`, `output`, `rules`, `bytes`).
 
-**3. Evaluate against `llama-server` (`--llama-server-url`):**
+**4. Evaluate against `llama-server` (`--llama-server-url`):**
 
 `--run-eval` with `--llama-server-url` loads only the local tokenizer (no PyTorch model weights), leaves `no_tool` unconstrained, applies `--llama-server-grammar` (`auto`, `tool_call`, `dsl`, or a `.gbnf` file path) to tool-enabled paths only, and appends `llama_server_timings` to the stdout JSON report:
 
@@ -402,5 +432,6 @@ Both [`notebooks/colab_qwen35_runner.ipynb`][colab-nb] and [`notebooks/kaggle_qw
 
 [llama-server-module]: ./src/neural_compiler/bridge/llama_server.py
 [gbnf-module]: ./src/neural_compiler/ir/gbnf.py
+[merge-lora-script]: ./scripts/merge_lora_for_gguf.py
 [colab-nb]: ./notebooks/colab_qwen35_runner.ipynb
 [kaggle-nb]: ./notebooks/kaggle_qwen35_runner.ipynb
