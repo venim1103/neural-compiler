@@ -234,9 +234,9 @@ execution status, result-token/prefill costs, prompt prefill, and end-to-end inf
 Malformed calls and exhausted call budgets are explicit failures. Model loading happens only
 when the script is run; importing it or requesting `--help` does not load/download weights.
 
-### GPU / Colab P2–P4 End-to-End Pipeline
+### GPU / Colab / Kaggle P2–P4 End-to-End Pipeline
 
-Once a local `Qwen/Qwen3.5-4B` checkpoint is cached (or with `--allow-download` on an authorized GPU/Colab host), you can run the full cohort-export, matched baseline, SFT cold-start, online GRPO (`--gradient-checkpointing` + zero-copy LoRA KL), and R1 DSL evaluation pipeline using the ready-to-upload Colab notebook [`notebooks/colab_qwen35_runner.ipynb`](notebooks/colab_qwen35_runner.ipynb) (mounts Google Drive for `.runs/` persistence and runs all three scripts) or directly via the reproducible runner script:
+Once a local `Qwen/Qwen3.5-4B` checkpoint is cached (or with `--allow-download` on an authorized GPU host), you can run the full cohort-export, matched baseline, SFT cold-start, online GRPO (`--gradient-checkpointing` + zero-copy LoRA KL), and R1 DSL evaluation pipeline using either [`notebooks/colab_qwen35_runner.ipynb`][colab-nb] (Google Drive `.runs/` persistence, optional `MAX_WALL_HOURS = 0.0`), [`notebooks/kaggle_qwen35_runner.ipynb`][kaggle-nb] (cross-commit `RESUME_FROM_INPUT_DIR` resume, `MAX_WALL_HOURS = 11.5` default for Kaggle's 12-hour **Save & Run All** limit), or directly via the reproducible runner script:
 
 ```bash
 # Inspect all commands first without running inference or downloads
@@ -251,13 +251,19 @@ bash scripts/run_qwen35_pipeline.sh \
   --device-map cuda \
   --run-dir .runs/qwen35_4b
 
-# Resume after a disconnect, or run specific stages only
+# Resume with a clean wall-clock stop guard (e.g. 11.5h under a 12h Kaggle limit)
 bash scripts/run_qwen35_pipeline.sh \
   --allow-download \
   --resume \
+  --max-wall-hours 11.5 \
   --stages grpo,eval,dsl_eval,summary \
   --run-dir .runs/qwen35_4b
 ```
+
+**Long-run wall-clock guard (`--max-wall-hours`) and GRPO resume sentinel:**
+
+- **Clean wall-clock stop (`--max-wall-hours HOURS`):** Supported by both `scripts/run_qwen35_pipeline.sh` and `neural-compiler --train-online-grpo`. The pipeline honors optional `NEURAL_COMPILER_PIPELINE_START_EPOCH` (exported from `NOTEBOOK_START_EPOCH` in both runner notebooks so setup/download time counts against the budget), stops cleanly before any uncompleted heavy stage or after a completed GRPO iteration once the budget is reached, records `logs/wall_clock_stop.json` and `stopped_wall_limit` entries in `logs/stage_timings.json`, still runs offline `summary`, and exits with code `0`. When triggered (or once notebook elapsed time reaches `MAX_WALL_HOURS`), both runner notebooks skip Cell 6 (`scripts/benchmark_serving.py`) and proceed directly to Cell 7 (`push_results_to_github`, tagged `[wall-stop]`), keeping Kaggle **Save & Run All** versions succeeded instead of timing out at 12 hours (`MAX_WALL_HOURS = 11.5` by default in `kaggle_qwen35_runner.ipynb`; `MAX_WALL_HOURS = 0.0` disabled by default in `colab_qwen35_runner.ipynb`).
+- **GRPO completion sentinel (`grpo_lora.safetensors.state.json`):** `run_online_grpo()` unlinks any stale `<output>.state.json` before iteration 1 and atomically updates `<output>.state.json` (`completed`, `completed_iterations`, `target_iterations`, `stopped_early`, `stop_reason`) after every completed iteration's checkpoint save. Under `--resume`, Stage 5 skips only when `grpo_lora.safetensors.state.json` reports `completed: true` with `completed_iterations >= --grpo-iterations` (or a legacy pre-sentinel `logs/train_online_grpo.json` confirms full completion); partial wall-stopped or crashed adapters are logged and Stage 5 re-runs cleanly from the SFT/init anchor rather than being silently skipped.
 
 Each stage invokes the underlying `neural-compiler` CLI directly and writes schema-v1 artifacts and JSON logs under `.runs/qwen35_4b/`:
 

@@ -1504,6 +1504,69 @@ Whitepaper Numerical Audit, Offline Smoke, and zero-skip Linux `cgroup2` contain
 [p5-merge-tests]: ../../tests/test_merge_lora_for_gguf.py
 [p5-bench-tests]: ../../tests/test_benchmark_serving.py
 
+### 2026-12-26: Long-run wall-clock guard (`--max-wall-hours`) and GRPO completion sentinel
+
+Hardened multi-hour Kaggle (`Save & Run All`, 12-hour timeout) and Colab training runs so pipelines
+stop cleanly with exit code `0` before platform timeouts and never mistake a partial per-iteration
+GRPO checkpoint for a finished Stage 5 run (`2810dba`, `6484eb1`, `e615bfd`; verified green across
+Python 3.10/3.12 Ruff, Pytest, Shellcheck, Whitepaper Numerical Audit, Offline Smoke, and zero-skip
+Linux `cgroup2` containment CI in Runs [`#51939591425`][ci-wall-guard-2026-12-26],
+[`#51953287134`][ci-grpo-sentinel-2026-12-26], and [`#51977613619`][ci-colab-wall-2026-12-26]):
+
+- **Online GRPO & CLI wall-clock guard ([online.py][resilience-online], [cli.py][p5-cli]):**
+  - `OnlineGRPOConfig` accepts optional `max_wall_hours: float | None = None` (validated finite
+    positive); `OnlineGRPOSummary` records actual `iterations`, `stopped_early`, and `stop_reason`.
+  - `run_online_grpo()` accepts an injectable `clock` (default `time.monotonic`) and checks elapsed
+    wall time after atomically saving `grpo_lora.safetensors` at the end of each completed
+    iteration, breaking cleanly once `elapsed_wall >= max_wall_hours * 3600.0`.
+  - `neural-compiler --train-online-grpo` exposes `--max-wall-hours HOURS` (rejected when used
+    without `--train-online-grpo` or with non-finite / `<= 0` values).
+- **Pipeline wall-clock stop & runner notebooks ([run_qwen35_pipeline.sh][p5-pipeline], [kaggle_qwen35_runner.ipynb][p5-kaggle-nb], [colab_qwen35_runner.ipynb][p5-colab-nb]):**
+  - `scripts/run_qwen35_pipeline.sh` adds optional `--max-wall-hours HOURS` (recorded in
+    `run_manifest.json`) and honors optional `NEURAL_COMPILER_PIPELINE_START_EPOCH` (validated
+    `0 < epoch <= now`) so notebook setup and download time count against the budget.
+  - Before every uncompleted heavy stage (`baseline`, `collect` including per-language and
+    timeout-recovery sub-steps without deleting completed shards, `sft`, `sft_eval`,
+    `sft_router_probe`, `grpo`, `eval`, `dsl_eval`, `dsl_eval_constrained`, `router_eval`),
+    `check_wall_budget` atomically writes `logs/wall_clock_stop.json` and records
+    `stopped_wall_limit` in `logs/stage_timings.json`. Stage 5 forwards remaining wall hours to
+    `--train-online-grpo` (raw `$MAX_WALL_HOURS` in `--dry-run`) and propagates `stopped_early`
+    from `logs/train_online_grpo.json`. Offline Stage 8 (`summary`) still runs and the script
+    exits with code `0`.
+  - `notebooks/kaggle_qwen35_runner.ipynb` defaults to **`MAX_WALL_HOURS = 11.5`** (`0.0`
+    disables), while `notebooks/colab_qwen35_runner.ipynb` exposes optional
+    **`MAX_WALL_HOURS = 0.0`** parity. Both capture `NOTEBOOK_START_EPOCH`, export
+    `NEURAL_COMPILER_PIPELINE_START_EPOCH` in `run_streamed()`, gate `--max-wall-hours` behind
+    `if MAX_WALL_HOURS > 0.0:`, skip Cell 6 (`benchmark_serving.py`) cleanly when
+    `logs/wall_clock_stop.json` exists or notebook elapsed time reaches `MAX_WALL_HOURS`, and let
+    Cell 7 print `logs/wall_clock_stop.json` + GRPO `stopped_early`/`stop_reason` and push
+    artifacts to `origin/kaggle-results` tagged `[wall-stop]`.
+- **Atomic GRPO completion sentinel ([online.py][resilience-online], [run_qwen35_pipeline.sh][p5-pipeline]):**
+  - Added and exported `grpo_checkpoint_state_path(output_path)` (`<output>.state.json`, i.e.,
+    `grpo_lora.safetensors.state.json`). `run_online_grpo()` unlinks any stale sentinel before
+    iteration 1 and atomically writes `{schema_version, completed, completed_iterations,
+    target_iterations, stopped_early, stop_reason}` after each completed iteration's
+    `_save_lora_atomic()`.
+  - Under `--resume`, `grpo_checkpoint_status()` skips Stage 5 only when `grpo_lora.safetensors`
+    has either a valid `.state.json` with `completed == true`, `not stopped_early`, and
+    `completed_iterations >= max(target_iterations, --grpo-iterations)` or a legacy pre-sentinel
+    `logs/train_online_grpo.json` confirming `not stopped_early` and `iterations >=
+    --grpo-iterations`. Partial wall-stopped, fewer-iteration, or crashed/orphan checkpoints log
+    the exact status and re-run Stage 5 cleanly from the SFT/init anchor (preserving zero-copy
+    KL anchoring to SFT weights).
+- **Evidence limit:** Verified offline via deterministic clock/crash unit tests
+  ([test_training.py][resilience-train-tests]), backdated-epoch live CPU pipeline probes, a 5-case
+  `--resume` sentinel matrix, and parametrized Kaggle/Colab notebook AST checks
+  ([test_smoke.py][resilience-smoke-tests]). Live 11.5h Kaggle 2×T4 wall-stop and resumed
+  `v6` Stage 5 completion remain to be observed on hardware.
+
+[ci-wall-guard-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51939591425
+[ci-grpo-sentinel-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51953287134
+[ci-colab-wall-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51977613619
+[resilience-online]: ../../src/neural_compiler/train/online.py
+[resilience-train-tests]: ../../tests/test_training.py
+[resilience-smoke-tests]: ../../tests/test_smoke.py
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints
