@@ -39,7 +39,9 @@ from .records import (
 from .runner import (
     export_task_cohort,
     load_local_causal_lm,
+    load_local_tokenizer,
     make_device_synchronizer,
+    run_matched_llama_server,
     run_matched_model,
 )
 from .serving import (
@@ -107,6 +109,7 @@ __all__ = [
     "inspect_task_overlap",
     "load_case_results",
     "load_local_causal_lm",
+    "load_local_tokenizer",
     "load_serving_results",
     "load_tasks",
     "load_trajectories",
@@ -115,6 +118,7 @@ __all__ = [
     "matched_report",
     "resolve_family_selection",
     "run_matched",
+    "run_matched_llama_server",
     "run_matched_model",
     "run_serving_comparison",
     "summarize",

@@ -466,3 +466,285 @@ def test_timings_summary_does_not_impute_missing_prompt_ms() -> None:
     assert summary["total_prompt_ms"] is None
     assert summary["median_prompt_ms"] is None
     assert summary["total_wall_ms"] == pytest.approx(12.0)
+
+
+def test_cli_export_gbnf_stdout_file_and_argument_guards(tmp_path, capsys) -> None:
+    from neural_compiler.cli import main
+
+    # 1. --export-gbnf dsl writes raw GBNF to stdout.
+    rc = main(["--export-gbnf", "dsl"])
+    assert rc == 0
+    stdout_gbnf = capsys.readouterr().out
+    rules = validate_gbnf_syntax(stdout_gbnf)
+    assert "dsl-program" in rules and "tool-call" not in rules
+
+    # 2. --export-gbnf tool_call with --output writes file atomically and prints JSON summary.
+    out_gbnf = tmp_path / "router.gbnf"
+    rc = main(
+        [
+            "--export-gbnf",
+            "tool_call",
+            "--languages",
+            "python,c,dsl",
+            "--constrain-dsl-grammar",
+            "--prompt-mode",
+            "router_plan",
+            "--output",
+            str(out_gbnf),
+        ]
+    )
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["kind"] == "tool_call"
+    assert summary["output"] == str(out_gbnf)
+    written = out_gbnf.read_text(encoding="utf-8")
+    written_rules = validate_gbnf_syntax(written)
+    assert summary["rules"] == len(written_rules)
+    assert "plan-line" in written_rules
+    assert "dsl-program" in written_rules
+
+    # 3. --export-gbnf tool_call supports --force-language.
+    rc = main(
+        [
+            "--export-gbnf",
+            "tool_call",
+            "--languages",
+            "python,c,dsl",
+            "--force-language",
+            "dsl",
+            "--constrain-dsl-grammar",
+        ]
+    )
+    assert rc == 0
+    forced_gbnf = capsys.readouterr().out
+    forced_rules = validate_gbnf_syntax(forced_gbnf)
+    assert "dsl-program" in forced_rules
+    assert "generic-params" not in forced_rules
+
+    # 4. Invalid CLI combinations fail with exit code 2.
+    for bad_argv in (
+        ["--export-gbnf", "dsl", "--languages", "python"],
+        ["--export-gbnf", "dsl", "--constrain-dsl-grammar"],
+        ["--export-gbnf", "dsl", "--force-language", "dsl"],
+        ["--export-gbnf", "dsl", "--prompt-mode", "router_plan"],
+        ["--version", "--llama-server-url", "http://127.0.0.1:8081"],
+        ["--version", "--llama-server-grammar", "auto"],
+        [
+            "--run-eval",
+            str(tmp_path / "tasks.json"),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(tmp_path / "out.json"),
+            "--llama-server-url",
+            "http://127.0.0.1:8081",
+            "--dtype",
+            "float16",
+        ],
+        [
+            "--run-eval",
+            str(tmp_path / "tasks.json"),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(tmp_path / "out.json"),
+            "--llama-server-url",
+            "http://127.0.0.1:8081",
+            "--lora",
+            str(tmp_path / "adapter.safetensors"),
+        ],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(bad_argv)
+        assert exc.value.code == 2
+        capsys.readouterr()
+
+
+def test_cli_run_eval_with_llama_server_url_and_auto_grammar(
+    tmp_path, tokenizer, monkeypatch, capsys
+) -> None:
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.eval.runner as runner_mod
+    from neural_compiler.cli import main
+    from neural_compiler.eval import (
+        export_task_cohort,
+        load_case_results,
+        load_tasks,
+        validate_references,
+    )
+
+    tasks_file = tmp_path / "tasks.json"
+    export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=0)
+    with tasks_file.open(encoding="utf-8") as handle:
+        loaded_tasks = load_tasks(handle)
+    assert len(loaded_tasks) == 1
+
+    # Mock tokenizer loader so no PyTorch model or HF Hub access happens.
+    monkeypatch.setattr(
+        eval_pkg,
+        "load_local_tokenizer",
+        lambda ref, **kw: tokenizer,
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "load_local_tokenizer",
+        lambda ref, **kw: tokenizer,
+    )
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(method: str, path: str, payload: dict[str, Any] | None):
+        assert path == "/v1/completions" and payload is not None
+        seen_payloads.append(dict(payload))
+        final_text = "Final answer: 1, 2"
+        ids = tokenizer.encode(final_text, add_special_tokens=False)
+        return 200, {
+            "id_slot": 0,
+            "choices": [
+                {
+                    "text": final_text,
+                    "tokens": ids,
+                    "finish_reason": "stop",
+                }
+            ],
+            "timings": {
+                "prompt_n": len(payload["prompt"]),
+                "prompt_ms": 10.0,
+                "predicted_n": len(ids) + 1,
+                "predicted_ms": 4.0,
+                "cache_n": 16 if len(seen_payloads) > 1 else 0,
+            },
+        }
+
+    out_cases = tmp_path / "cases.json"
+    with _MockLlamaServer(handler) as mock:
+        rc = main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(out_cases),
+                "--llama-server-url",
+                mock.base_url,
+                "--llama-server-grammar",
+                "auto",
+                "--current-best-langs",
+                "python,c,dsl",
+                "--prompt-mode",
+                "router_plan",
+                "--loop-breaker",
+                "--max-generated-tokens",
+                "64",
+                "--max-calls",
+                "1",
+                "--wall-seconds",
+                "30",
+            ]
+        )
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert "llama_server_timings" in report
+    timings = report["llama_server_timings"]
+    assert timings["turns"] == 3
+    assert timings["total_prompt_ms"] == pytest.approx(30.0)
+    assert timings["cache_hit_turns"] == 2
+
+    with out_cases.open(encoding="utf-8") as handle:
+        saved = load_case_results(handle)
+    assert len(saved) == 3
+    ref_check = validate_references(loaded_tasks, saved)
+    assert ref_check["records"] == 3
+    assert ref_check["answer_checks"] == 3
+
+    # Verify non-destructive defaults and path-scoped GBNF grammar forwarding:
+    # Request 0: no_tool (unconstrained, no stop); Request 1: python_tool; Request 2: current_best (router_plan + dsl).
+    assert len(seen_payloads) == 3
+    for payload in seen_payloads:
+        assert payload["repeat_penalty"] == 1.0
+        assert payload["min_p"] == 0.0
+        assert payload["cache_prompt"] is True
+    assert "grammar" not in seen_payloads[0]
+    assert "stop" not in seen_payloads[0]
+    assert "grammar" in seen_payloads[1]
+    assert "dsl-program" not in seen_payloads[1]["grammar"]
+    assert "plan-line" in seen_payloads[1]["grammar"]
+    assert seen_payloads[1]["stop"] == ["</tool_call>"]
+    assert "grammar" in seen_payloads[2]
+    assert "dsl-program" in seen_payloads[2]["grammar"]
+    assert "plan-line" in seen_payloads[2]["grammar"]
+    assert seen_payloads[2]["stop"] == ["</tool_call>"]
+
+
+def test_cli_llama_server_custom_gbnf_file_and_colab_port_8080_guard(
+    tmp_path, tokenizer, monkeypatch, capsys
+) -> None:
+    import neural_compiler.eval as eval_pkg
+    import neural_compiler.eval.runner as runner_mod
+    from neural_compiler.cli import main
+    from neural_compiler.eval import export_task_cohort
+
+    tasks_file = tmp_path / "tasks.json"
+    export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=0)
+
+    # 1. Colab port 8080 fails closed before any network call.
+    monkeypatch.setenv("COLAB_GPU", "L4")
+    with pytest.raises(ValueError, match="8080.*Colab"):
+        main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(tmp_path / "blocked.json"),
+                "--llama-server-url",
+                "http://127.0.0.1:8080",
+            ]
+        )
+    monkeypatch.delenv("COLAB_GPU", raising=False)
+
+    # 2. Custom .gbnf file is validated and forwarded to tool-enabled paths only.
+    custom_grammar = 'root ::= "Final answer: " [0-9]+\n'
+    custom_path = tmp_path / "custom.gbnf"
+    custom_path.write_text(custom_grammar, encoding="utf-8")
+
+    monkeypatch.setattr(eval_pkg, "load_local_tokenizer", lambda ref, **kw: tokenizer)
+    monkeypatch.setattr(runner_mod, "load_local_tokenizer", lambda ref, **kw: tokenizer)
+    seen_grammars: list[str | None] = []
+
+    def handler(method: str, path: str, payload: dict[str, Any] | None):
+        assert payload is not None
+        seen_grammars.append(payload.get("grammar"))
+        ids = tokenizer.encode("Final answer: 1", add_special_tokens=False)
+        return 200, {
+            "choices": [{"text": "Final answer: 1", "tokens": ids, "finish_reason": "stop"}],
+            "timings": {"prompt_n": 10, "prompt_ms": 1.0},
+        }
+
+    with _MockLlamaServer(handler) as mock:
+        rc = main(
+            [
+                "--run-eval",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(tmp_path / "custom_out.json"),
+                "--llama-server-url",
+                mock.base_url,
+                "--llama-server-grammar",
+                str(custom_path),
+                "--max-generated-tokens",
+                "8",
+                "--max-calls",
+                "1",
+                "--wall-seconds",
+                "30",
+            ]
+        )
+    assert rc == 0
+    capsys.readouterr()
+    assert seen_grammars == [None, custom_grammar, custom_grammar]
+

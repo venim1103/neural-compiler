@@ -13,6 +13,11 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
+from neural_compiler.bridge.llama_server import (
+    LlamaServerClient,
+    LlamaServerSession,
+    make_llama_server_session_factory,
+)
 from neural_compiler.bridge.native import (
     ALL_LANGUAGES,
     BridgePolicy,
@@ -20,7 +25,7 @@ from neural_compiler.bridge.native import (
     execute_program,
 )
 from neural_compiler.bridge.protocol import _validate_allowed_languages
-from neural_compiler.bridge.session import LiveSession
+from neural_compiler.bridge.session import LiveSession, SamplingConfig
 
 from .families import generate_matched_suite
 from .harness import (
@@ -127,6 +132,24 @@ def _ensure_chat_eos_tokens(
         gen_config.eos_token_id = merged[0] if len(merged) == 1 else merged
 
 
+def load_local_tokenizer(
+    model_path: str | Path,
+    *,
+    local_files_only: bool = True,
+) -> PreTrainedTokenizerBase:
+    """Load a tokenizer with `trust_remote_code=False` and offline-first defaults."""
+    model_ref = str(model_path).strip()
+    if not model_ref:
+        raise ValueError("model_path must not be empty")
+    if type(local_files_only) is not bool:
+        raise ValueError("local_files_only must be a boolean")
+    return AutoTokenizer.from_pretrained(
+        model_ref,
+        local_files_only=local_files_only,
+        trust_remote_code=False,
+    )
+
+
 def load_local_causal_lm(
     model_path: str | Path,
     *,
@@ -154,10 +177,9 @@ def load_local_causal_lm(
         raise ValueError("local_files_only must be a boolean")
     if type(merge_adapter) is not bool:
         raise ValueError("merge_adapter must be a boolean")
-    tokenizer = AutoTokenizer.from_pretrained(
+    tokenizer = load_local_tokenizer(
         model_ref,
         local_files_only=local_files_only,
-        trust_remote_code=False,
     )
     load_kwargs: dict[str, object] = {
         "dtype": _DTYPE_MAP[dtype],
@@ -575,6 +597,201 @@ def run_matched_model(
             tokenizer,
             make_factory(best_processor),
             sync,
+            budgets=budgets,
+            executor=best_exec,
+            tool_description=current_best_tool_description,
+            allowed_languages=best_languages,
+            language_executor=best_lang_exec,  # type: ignore[arg-type]
+            prompt_mode=resolved_prompt_mode,
+            transcript_sink=transcript_sink,
+            loop_breaker=loop_breaker,
+        ),
+    }
+    if resumed_index:
+        runners = {
+            path: _ResumedHarness(runner, resumed_index)  # type: ignore[misc]
+            for path, runner in runners.items()
+        }
+    return run_matched(tasks, runners, on_result=on_result)
+
+
+def run_matched_llama_server(
+    tasks: Sequence[Task],
+    tokenizer: PreTrainedTokenizerBase,
+    client: LlamaServerClient,
+    *,
+    budgets: Budgets = Budgets(),
+    python_policy: BridgePolicy = BridgePolicy(),
+    current_best_language: Language = "python",
+    current_best_languages: Sequence[Language] | None = None,
+    current_best_policy: BridgePolicy | None = None,
+    current_best_tool_description: str | None = None,
+    python_executor: Executor | None = None,
+    current_best_executor: Executor | None = None,
+    current_best_language_executor: Callable[[Language, str, float], object]
+    | None = None,
+    sampling: SamplingConfig | None = None,
+    tool_grammar: str | None = None,
+    current_best_grammar: str | None = None,
+    prompt_mode: PromptMode = "neutral",
+    transcript_sink: Callable[[dict[str, object]], None] | None = None,
+    loop_breaker: bool = False,
+    reuse_no_tool_cases: Sequence[CaseResult] | None = None,
+    reuse_python_cases: Sequence[CaseResult] | None = None,
+    resume_cases: Sequence[CaseResult] | None = None,
+    on_result: Callable[[CaseResult], None] | None = None,
+    on_session: Callable[[LlamaServerSession], None] | None = None,
+) -> tuple[CaseResult, ...]:
+    """Run matched `no_tool`, `python_tool`, and `current_best` paths via `llama-server`.
+
+    Mirrors `run_matched_model` without loading a local PyTorch model. Optional
+    `tool_grammar` / `current_best_grammar` GBNF strings apply only to
+    tool-enabled paths (`no_tool` remains unconstrained).
+    """
+    if not tasks:
+        raise ValueError("Matched llama-server evaluation requires at least one task")
+    if not isinstance(client, LlamaServerClient):
+        raise TypeError("client must be a LlamaServerClient instance")
+    if not isinstance(budgets, Budgets):
+        raise TypeError("budgets must be a Budgets instance")
+    if not isinstance(python_policy, BridgePolicy):
+        raise TypeError("python_policy must be a BridgePolicy instance")
+    if current_best_language not in ALL_LANGUAGES:
+        raise ValueError(f"Unsupported execution language: {current_best_language!r}")
+    if sampling is not None and not isinstance(sampling, SamplingConfig):
+        raise TypeError("sampling must be a SamplingConfig instance or None")
+    if tool_grammar is not None and (
+        not isinstance(tool_grammar, str) or not tool_grammar.strip()
+    ):
+        raise ValueError("tool_grammar must be a non-empty GBNF string or None")
+    if current_best_grammar is not None and (
+        not isinstance(current_best_grammar, str) or not current_best_grammar.strip()
+    ):
+        raise ValueError("current_best_grammar must be a non-empty GBNF string or None")
+    if transcript_sink is not None and not callable(transcript_sink):
+        raise ValueError("transcript_sink must be callable or None")
+    if on_result is not None and not callable(on_result):
+        raise ValueError("on_result must be callable or None")
+    if on_session is not None and not callable(on_session):
+        raise ValueError("on_session must be callable or None")
+    if type(loop_breaker) is not bool:
+        raise ValueError("loop_breaker must be a boolean")
+    resolved_prompt_mode = _validate_prompt_mode(prompt_mode)
+    reused_no_tool_index = (
+        None
+        if reuse_no_tool_cases is None
+        else _index_reusable_no_tool_cases(tasks, reuse_no_tool_cases, budgets)
+    )
+    reused_python_index = (
+        None
+        if reuse_python_cases is None
+        else _index_reusable_python_cases(tasks, reuse_python_cases, budgets)
+    )
+    resumed_index = (
+        None
+        if resume_cases is None
+        else _index_resumed_cases(
+            tasks,
+            resume_cases,
+            budgets,
+            reused_no_tool_index=reused_no_tool_index,
+            reused_python_index=reused_python_index,
+        )
+    )
+    best_languages = (
+        (current_best_language,)
+        if current_best_languages is None
+        else _validate_allowed_languages(current_best_languages)
+    )
+    best_policy = (
+        python_policy if current_best_policy is None else current_best_policy
+    )
+    if not isinstance(best_policy, BridgePolicy):
+        raise TypeError("current_best_policy must be a BridgePolicy instance")
+
+    py_exec = (
+        _policy_executor("python", python_policy)
+        if python_executor is None
+        else python_executor
+    )
+    best_exec = (
+        _policy_executor(best_languages[0], best_policy)
+        if current_best_executor is None
+        else current_best_executor
+    )
+    best_lang_exec = current_best_language_executor
+    if best_lang_exec is None and len(best_languages) > 1:
+        if current_best_executor is not None:
+            raise ValueError(
+                "Multi-tier current_best_languages requires "
+                "current_best_language_executor instead of current_best_executor"
+            )
+        best_lang_exec = _policy_language_executor(best_policy)
+
+    best_grammar = (
+        tool_grammar if current_best_grammar is None else current_best_grammar
+    )
+    noop_sync = lambda: None  # noqa: E731
+
+    no_tool_factory = make_llama_server_session_factory(
+        client,
+        tokenizer,
+        sampling=sampling,
+        grammar=None,
+        stop_sequences=(),
+        on_session=on_session,
+    )
+    python_factory = make_llama_server_session_factory(
+        client,
+        tokenizer,
+        sampling=sampling,
+        grammar=tool_grammar,
+        stop_sequences=("</tool_call>",),
+        on_session=on_session,
+    )
+    best_factory = make_llama_server_session_factory(
+        client,
+        tokenizer,
+        sampling=sampling,
+        grammar=best_grammar,
+        stop_sequences=("</tool_call>",),
+        on_session=on_session,
+    )
+
+    no_tool_runner: EvaluationHarness = (
+        _ReusedPathHarness("no_tool", budgets, reused_no_tool_index, transcript_sink)  # type: ignore[assignment]
+        if reused_no_tool_index is not None
+        else EvaluationHarness(
+            tokenizer,
+            no_tool_factory,
+            noop_sync,
+            budgets=budgets,
+            executor=py_exec,
+            prompt_mode=resolved_prompt_mode,
+            transcript_sink=transcript_sink,
+        )
+    )
+    python_runner: EvaluationHarness = (
+        _ReusedPathHarness("python_tool", budgets, reused_python_index, transcript_sink)  # type: ignore[assignment]
+        if reused_python_index is not None
+        else EvaluationHarness(
+            tokenizer,
+            python_factory,
+            noop_sync,
+            budgets=budgets,
+            executor=py_exec,
+            prompt_mode=resolved_prompt_mode,
+            transcript_sink=transcript_sink,
+            loop_breaker=loop_breaker,
+        )
+    )
+    runners: dict[EvalPath, EvaluationHarness] = {
+        "no_tool": no_tool_runner,
+        "python_tool": python_runner,
+        "current_best": EvaluationHarness(
+            tokenizer,
+            best_factory,
+            noop_sync,
             budgets=budgets,
             executor=best_exec,
             tool_description=current_best_tool_description,

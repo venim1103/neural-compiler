@@ -65,6 +65,97 @@ def _write_json_atomic(path: Path, payload: object) -> None:
         raise
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _resolve_llama_server_grammars(
+    spec: str | None,
+    *,
+    best_languages: tuple[str, ...],
+    constrain_tool_syntax: bool,
+    constrain_dsl_grammar: bool,
+    prompt_mode: str,
+) -> tuple[str | None, str | None]:
+    from neural_compiler.ir import export_tool_call_gbnf, validate_gbnf_syntax
+
+    allow_plan_prefix = prompt_mode == "router_plan"
+    if spec is None:
+        if not (constrain_tool_syntax or constrain_dsl_grammar):
+            return None, None
+        tool_gbnf = (
+            export_tool_call_gbnf(
+                allowed_languages=("python",),
+                constrain_dsl=False,
+                allow_plan_prefix=allow_plan_prefix,
+                allow_final_answer=True,
+            )
+            if constrain_tool_syntax
+            else None
+        )
+        best_gbnf = (
+            export_tool_call_gbnf(
+                allowed_languages=best_languages,  # type: ignore[arg-type]
+                constrain_dsl=constrain_dsl_grammar,
+                allow_plan_prefix=allow_plan_prefix,
+                allow_final_answer=True,
+            )
+            if (constrain_tool_syntax or (constrain_dsl_grammar and "dsl" in best_languages))
+            else None
+        )
+        return tool_gbnf, best_gbnf
+    if spec in ("auto", "tool_call"):
+        tool_gbnf = export_tool_call_gbnf(
+            allowed_languages=("python",),
+            constrain_dsl=False,
+            allow_plan_prefix=allow_plan_prefix,
+            allow_final_answer=True,
+        )
+        best_gbnf = export_tool_call_gbnf(
+            allowed_languages=best_languages,  # type: ignore[arg-type]
+            constrain_dsl=(
+                constrain_dsl_grammar or (spec == "auto" and "dsl" in best_languages)
+            ),
+            allow_plan_prefix=allow_plan_prefix,
+            allow_final_answer=True,
+        )
+        return tool_gbnf, best_gbnf
+    if spec == "dsl":
+        if "dsl" not in best_languages:
+            raise ValueError(
+                "--llama-server-grammar dsl requires 'dsl' in --current-best-lang/--current-best-langs"
+            )
+        tool_gbnf = export_tool_call_gbnf(
+            allowed_languages=("python",),
+            constrain_dsl=False,
+            allow_plan_prefix=allow_plan_prefix,
+            allow_final_answer=True,
+        )
+        best_gbnf = export_tool_call_gbnf(
+            allowed_languages=best_languages,  # type: ignore[arg-type]
+            constrain_dsl=True,
+            allow_plan_prefix=allow_plan_prefix,
+            allow_final_answer=True,
+        )
+        return tool_gbnf, best_gbnf
+    grammar_path = Path(spec)
+    if not grammar_path.is_file():
+        raise FileNotFoundError(
+            f"--llama-server-grammar file not found: {grammar_path}"
+        )
+    custom_grammar = grammar_path.read_text(encoding="utf-8")
+    validate_gbnf_syntax(custom_grammar)
+    return custom_grammar, custom_grammar
+
+
 def _write_case_results_atomic(path: Path, results: object) -> None:
     from neural_compiler.eval import dump_case_results
 
@@ -275,6 +366,20 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-download",
         action="store_true",
         help="Allow HuggingFace Hub downloads with --run-eval (default: local cache only)",
+    )
+    parser.add_argument(
+        "--llama-server-url",
+        type=str,
+        default=None,
+        metavar="URL",
+        help="OpenAI-compatible llama-server base URL for --run-eval (e.g. `http://127.0.0.1:8081`; enforces Colab port 8081 safety)",
+    )
+    parser.add_argument(
+        "--llama-server-grammar",
+        type=str,
+        default=None,
+        metavar="SPEC",
+        help="GBNF grammar for tool-enabled paths with --llama-server-url: `auto`, `tool_call`, `dsl`, or path to a `.gbnf` file",
     )
     parser.add_argument(
         "--current-best-lang",
@@ -673,6 +778,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Export a deterministic schema-v1 synthetic task cohort JSON file",
     )
     action.add_argument(
+        "--export-gbnf",
+        choices=("dsl", "tool_call"),
+        default=None,
+        metavar="KIND",
+        help="Export a validated llama.cpp GBNF grammar (`dsl` or `tool_call`) to stdout or --output",
+    )
+    action.add_argument(
         "--run-eval",
         type=Path,
         metavar="FILE",
@@ -754,9 +866,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--seed requires --export-tasks, --collect-trajectories, --train-sft, --train-grpo, or --train-online-grpo"
         )
-    if args.output is not None and not (model_action or merge_action):
+    if args.output is not None and not (
+        model_action or merge_action or args.export_gbnf is not None
+    ):
         parser.error(
-            "--output requires --run-eval, --collect-trajectories, --train-sft, --train-grpo, --train-online-grpo, --merge-eval-shards, or --merge-trajectories"
+            "--output requires --run-eval, --collect-trajectories, --train-sft, --train-grpo, --train-online-grpo, --merge-eval-shards, --merge-trajectories, or --export-gbnf"
         )
     for flag, value in (
         ("--model", args.model),
@@ -829,9 +943,25 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--reuse-python-cases requires --run-eval")
     if args.checkpoint is not None and args.run_eval is None:
         parser.error("--checkpoint requires --run-eval")
-    if args.languages is not None and not rollout_action:
+    if args.llama_server_url is not None and args.run_eval is None:
+        parser.error("--llama-server-url requires --run-eval")
+    if args.llama_server_grammar is not None and args.llama_server_url is None:
+        parser.error("--llama-server-grammar requires --llama-server-url")
+    if args.llama_server_url is not None:
+        for flag, value in (
+            ("--dtype", args.dtype),
+            ("--device-map", args.device_map),
+            ("--lora", args.lora),
+        ):
+            if value is not None:
+                parser.error(f"{flag} cannot be combined with --llama-server-url")
+        if args.no_merge_lora:
+            parser.error("--no-merge-lora cannot be combined with --llama-server-url")
+    if args.languages is not None and not (
+        rollout_action or args.export_gbnf == "tool_call"
+    ):
         parser.error(
-            "--languages requires --collect-trajectories or --train-online-grpo"
+            "--languages requires --collect-trajectories, --train-online-grpo, or --export-gbnf tool_call"
         )
     if args.constrain_tool_syntax and not (args.run_eval or rollout_action):
         parser.error(
@@ -841,17 +971,21 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "--constrain-tool-syntax cannot be combined with --path no_tool"
         )
-    if args.constrain_dsl_grammar and not (args.run_eval or rollout_action):
+    if args.constrain_dsl_grammar and not (
+        args.run_eval or rollout_action or args.export_gbnf == "tool_call"
+    ):
         parser.error(
-            "--constrain-dsl-grammar requires --run-eval, --collect-trajectories, or --train-online-grpo"
+            "--constrain-dsl-grammar requires --run-eval, --collect-trajectories, --train-online-grpo, or --export-gbnf tool_call"
         )
     if args.constrain_dsl_grammar and args.path == "no_tool":
         parser.error(
             "--constrain-dsl-grammar cannot be combined with --path no_tool"
         )
-    if args.prompt_mode is not None and not (args.run_eval or rollout_action):
+    if args.prompt_mode is not None and not (
+        args.run_eval or rollout_action or args.export_gbnf == "tool_call"
+    ):
         parser.error(
-            "--prompt-mode requires --run-eval, --collect-trajectories, or --train-online-grpo"
+            "--prompt-mode requires --run-eval, --collect-trajectories, --train-online-grpo, or --export-gbnf tool_call"
         )
     if args.loop_breaker and not (args.run_eval or rollout_action):
         parser.error(
@@ -885,8 +1019,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--timeout-recovery-only cannot be combined with --sft-only")
     if args.require_tool_call and not args.sft_only:
         parser.error("--require-tool-call requires --sft-only")
-    if args.force_language is not None and args.collect_trajectories is None:
-        parser.error("--force-language requires --collect-trajectories")
+    if args.force_language is not None and not (
+        args.collect_trajectories is not None or args.export_gbnf == "tool_call"
+    ):
+        parser.error(
+            "--force-language requires --collect-trajectories or --export-gbnf tool_call"
+        )
     if args.force_language is not None and args.path == "no_tool":
         parser.error("--force-language cannot be combined with --path no_tool")
     if args.retry_language is not None:
@@ -1010,15 +1148,73 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(summary, allow_nan=False))
         return 0
+    if args.export_gbnf is not None:
+        from neural_compiler.bridge.protocol import _validate_allowed_languages
+        from neural_compiler.ir import (
+            export_dsl_gbnf,
+            export_tool_call_gbnf,
+            validate_gbnf_syntax,
+        )
+
+        if args.export_gbnf == "dsl":
+            grammar = export_dsl_gbnf()
+        else:
+            allowed_langs = (
+                ("python",)
+                if args.languages is None
+                else _validate_allowed_languages(
+                    tuple(part.strip() for part in args.languages.split(","))  # type: ignore[arg-type]
+                )
+            )
+            grammar = export_tool_call_gbnf(
+                allowed_languages=allowed_langs,
+                forced_language=args.force_language,  # type: ignore[arg-type]
+                constrain_dsl=args.constrain_dsl_grammar,
+                allow_plan_prefix=(args.prompt_mode == "router_plan"),
+                allow_final_answer=True,
+            )
+        rules = validate_gbnf_syntax(grammar)
+        if args.output is not None:
+            if args.output.exists() and args.output.is_dir():
+                raise ValueError(
+                    f"--output must be a file path, not a directory: {args.output}"
+                )
+            if not args.output.parent.is_dir():
+                raise FileNotFoundError(
+                    f"Output directory does not exist: {args.output.parent}"
+                )
+            _write_text_atomic(args.output, grammar)
+            print(
+                json.dumps(
+                    {
+                        "kind": args.export_gbnf,
+                        "output": str(args.output),
+                        "rules": len(rules),
+                        "bytes": len(grammar.encode("utf-8")),
+                    },
+                    allow_nan=False,
+                )
+            )
+        else:
+            sys.stdout.write(grammar)
+        return 0
     if args.run_eval is not None:
-        from neural_compiler.bridge import BridgePolicy
+        from neural_compiler.bridge import (
+            BridgePolicy,
+            LlamaServerClient,
+            LlamaServerConfig,
+            LlamaServerSession,
+            summarize_llama_server_timings,
+        )
         from neural_compiler.eval import (
             Budgets,
             CaseResult,
             load_case_results,
             load_local_causal_lm,
+            load_local_tokenizer,
             load_tasks,
             matched_report,
+            run_matched_llama_server,
             run_matched_model,
             validate_references,
         )
@@ -1152,14 +1348,6 @@ def main(argv: list[str] | None = None) -> int:
                 reused_no_tool_index=reused_no_tool_index,
                 reused_python_index=reused_python_index,
             )
-        tokenizer, model = load_local_causal_lm(
-            args.model,
-            device_map=args.device_map,
-            dtype="auto" if args.dtype is None else args.dtype,
-            local_files_only=not args.allow_download,
-            lora_path=args.lora,
-            merge_adapter=not args.no_merge_lora,
-        )
         from neural_compiler.bridge.protocol import _validate_allowed_languages
 
         if args.current_best_langs is not None:
@@ -1170,18 +1358,54 @@ def main(argv: list[str] | None = None) -> int:
             best_languages = (
                 "python" if args.current_best_lang is None else args.current_best_lang,
             )
-        tool_constraint = _build_logit_constraint(
-            tokenizer,
-            allowed_languages=("python",),
-            constrain_tool_syntax=args.constrain_tool_syntax,
-            constrain_dsl_grammar=False,
+        effective_prompt_mode = (
+            "neutral" if args.prompt_mode is None else args.prompt_mode
         )
-        best_constraint = _build_logit_constraint(
-            tokenizer,
-            allowed_languages=best_languages,
-            constrain_tool_syntax=args.constrain_tool_syntax,
-            constrain_dsl_grammar=args.constrain_dsl_grammar,
-        )
+        llama_client: LlamaServerClient | None = None
+        llama_tool_grammar: str | None = None
+        llama_best_grammar: str | None = None
+        model = None
+        tool_constraint = None
+        best_constraint = None
+        if args.llama_server_url is not None:
+            llama_client = LlamaServerClient(
+                LlamaServerConfig(
+                    base_url=args.llama_server_url,
+                    model=args.model,
+                )
+            )
+            llama_tool_grammar, llama_best_grammar = _resolve_llama_server_grammars(
+                args.llama_server_grammar,
+                best_languages=best_languages,
+                constrain_tool_syntax=args.constrain_tool_syntax,
+                constrain_dsl_grammar=args.constrain_dsl_grammar,
+                prompt_mode=effective_prompt_mode,
+            )
+            tokenizer = load_local_tokenizer(
+                args.model,
+                local_files_only=not args.allow_download,
+            )
+        else:
+            tokenizer, model = load_local_causal_lm(
+                args.model,
+                device_map=args.device_map,
+                dtype="auto" if args.dtype is None else args.dtype,
+                local_files_only=not args.allow_download,
+                lora_path=args.lora,
+                merge_adapter=not args.no_merge_lora,
+            )
+            tool_constraint = _build_logit_constraint(
+                tokenizer,
+                allowed_languages=("python",),
+                constrain_tool_syntax=args.constrain_tool_syntax,
+                constrain_dsl_grammar=False,
+            )
+            best_constraint = _build_logit_constraint(
+                tokenizer,
+                allowed_languages=best_languages,
+                constrain_tool_syntax=args.constrain_tool_syntax,
+                constrain_dsl_grammar=args.constrain_dsl_grammar,
+            )
         checkpoint_results: list[CaseResult] = list(resumed_cases or ())
         checkpoint_keys: set[tuple[str, str]] = {
             (case.case_id, case.path) for case in checkpoint_results
@@ -1264,31 +1488,63 @@ def main(argv: list[str] | None = None) -> int:
                         transcript_handle.flush()
 
                     transcript_sink = _write_transcript
-            results = run_matched_model(
-                tasks,
-                tokenizer,
-                model,
-                budgets=budgets,
-                python_policy=policy,
-                current_best_language=best_languages[0],
-                current_best_languages=(
-                    best_languages if args.current_best_langs is not None else None
-                ),
-                tool_logit_processor=tool_constraint,
-                current_best_logit_processor=best_constraint,
-                prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
-                transcript_sink=transcript_sink,
-                loop_breaker=args.loop_breaker,
-                reuse_no_tool_cases=reused_no_tool_cases,
-                reuse_python_cases=reused_python_cases,
-                resume_cases=resumed_cases,
-                on_result=_on_eval_result if args.checkpoint is not None else None,
-            )
+            llama_sessions: list[LlamaServerSession] = []
+            if llama_client is not None:
+                results = run_matched_llama_server(
+                    tasks,
+                    tokenizer,
+                    llama_client,
+                    budgets=budgets,
+                    python_policy=policy,
+                    current_best_language=best_languages[0],
+                    current_best_languages=(
+                        best_languages if args.current_best_langs is not None else None
+                    ),
+                    tool_grammar=llama_tool_grammar,
+                    current_best_grammar=llama_best_grammar,
+                    prompt_mode=effective_prompt_mode,
+                    transcript_sink=transcript_sink,
+                    loop_breaker=args.loop_breaker,
+                    reuse_no_tool_cases=reused_no_tool_cases,
+                    reuse_python_cases=reused_python_cases,
+                    resume_cases=resumed_cases,
+                    on_result=_on_eval_result if args.checkpoint is not None else None,
+                    on_session=llama_sessions.append,
+                )
+            else:
+                assert model is not None
+                results = run_matched_model(
+                    tasks,
+                    tokenizer,
+                    model,
+                    budgets=budgets,
+                    python_policy=policy,
+                    current_best_language=best_languages[0],
+                    current_best_languages=(
+                        best_languages if args.current_best_langs is not None else None
+                    ),
+                    tool_logit_processor=tool_constraint,
+                    current_best_logit_processor=best_constraint,
+                    prompt_mode=effective_prompt_mode,
+                    transcript_sink=transcript_sink,
+                    loop_breaker=args.loop_breaker,
+                    reuse_no_tool_cases=reused_no_tool_cases,
+                    reuse_python_cases=reused_python_cases,
+                    resume_cases=resumed_cases,
+                    on_result=_on_eval_result if args.checkpoint is not None else None,
+                )
         _write_case_results_atomic(args.output, results)
         if args.checkpoint is not None:
             args.checkpoint.unlink(missing_ok=True)
         report = matched_report(results)
         report["reference_validation"] = validate_references(tasks, results)
+        if llama_client is not None:
+            all_timings = [
+                timing
+                for session in llama_sessions
+                for timing in session.turn_timings
+            ]
+            report["llama_server_timings"] = summarize_llama_server_timings(all_timings)
         print(json.dumps(report, allow_nan=False))
         return 0
     if args.collect_trajectories is not None:
