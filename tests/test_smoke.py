@@ -527,6 +527,8 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--stages" in help_proc.stdout
     assert "--gradient-checkpointing" in help_proc.stdout
     assert "--loop-breaker" in help_proc.stdout
+    assert "--llama-server-url" in help_proc.stdout
+    assert "--llama-server-grammar" in help_proc.stdout
 
     # 2. --dry-run prints all expected CLI stages and stays offline by default.
     run_dir = tmp_path / "dry_run"
@@ -589,6 +591,8 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--eval-report" in out
     assert "--allow-download" not in out
     assert "--loop-breaker" not in out
+    assert "--llama-server-url" not in out
+    assert "--llama-server-grammar" not in out
     assert not run_dir.exists()
 
     # 3. Unknown stage or option fails cleanly with exit code 2.
@@ -1366,6 +1370,119 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert len(cli_stage_lines) >= 7
     for line in cli_stage_lines:
         assert "--loop-breaker" in line, f"Missing --loop-breaker in: {line}"
+
+    # 8. Opt-in --llama-server-url / --llama-server-grammar argument guards and eval-stage passthrough.
+    bad_grammar_no_url = subprocess.run(
+        [bash, str(script), "--dry-run", "--llama-server-grammar", "auto"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert bad_grammar_no_url.returncode == 2
+    assert "--llama-server-grammar requires --llama-server-url" in bad_grammar_no_url.stderr
+
+    bad_server_url = subprocess.run(
+        [bash, str(script), "--dry-run", "--llama-server-url", "ftp://127.0.0.1:8081"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert bad_server_url.returncode == 2
+    assert "invalid --llama-server-url" in bad_server_url.stderr
+
+    missing_grammar_file = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--run-dir",
+            str(tmp_path / "missing_gbnf"),
+            "--llama-server-url",
+            "http://127.0.0.1:8081",
+            "--llama-server-grammar",
+            str(tmp_path / "does_not_exist.gbnf"),
+            "--stages",
+            "baseline",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert missing_grammar_file.returncode == 2
+    assert "--llama-server-grammar file not found" in missing_grammar_file.stderr
+
+    llama_eval_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--llama-server-url",
+            "http://127.0.0.1:8081",
+            "--llama-server-grammar",
+            "auto",
+            "--stages",
+            "baseline,collect,sft,sft_eval,sft_router_probe,grpo,eval,dsl_eval,dsl_eval_constrained,router_eval",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert llama_eval_dry.returncode == 0, llama_eval_dry.stderr
+    llama_eval_lines = [
+        line for line in llama_eval_dry.stdout.splitlines() if "--run-eval" in line
+    ]
+    assert len(llama_eval_lines) == 6
+    for line in llama_eval_lines:
+        tokens = shlex.split(line)
+        assert tokens[tokens.index("--llama-server-url") + 1] == "http://127.0.0.1:8081"
+        assert tokens[tokens.index("--llama-server-grammar") + 1] == "auto"
+        assert "--dtype" not in tokens, f"Unexpected --dtype with --llama-server-url: {line}"
+        assert "--device-map" not in tokens, f"Unexpected --device-map with --llama-server-url: {line}"
+        assert "--lora" not in tokens, f"Unexpected --lora with --llama-server-url: {line}"
+
+    llama_non_eval_lines = [
+        line
+        for line in llama_eval_dry.stdout.splitlines()
+        if any(
+            flag in line
+            for flag in ("--collect-trajectories", "--train-sft", "--train-online-grpo")
+        )
+    ]
+    assert len(llama_non_eval_lines) == 4
+    for line in llama_non_eval_lines:
+        tokens = shlex.split(line)
+        assert "--llama-server-url" not in tokens
+        assert "--llama-server-grammar" not in tokens
+        assert "--dtype" in tokens
+        assert "--device-map" in tokens
+
+    llama_url_only_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--llama-server-url",
+            "http://127.0.0.1:8081",
+            "--stages",
+            "baseline,router_eval",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert llama_url_only_dry.returncode == 0, llama_url_only_dry.stderr
+    url_only_lines = [
+        line for line in llama_url_only_dry.stdout.splitlines() if "--run-eval" in line
+    ]
+    assert len(url_only_lines) == 2
+    for line in url_only_lines:
+        tokens = shlex.split(line)
+        assert tokens[tokens.index("--llama-server-url") + 1] == "http://127.0.0.1:8081"
+        assert "--llama-server-grammar" not in tokens
 
 
 def test_kaggle_notebook_structure_syntax_and_script_references() -> None:

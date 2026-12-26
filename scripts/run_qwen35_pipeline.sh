@@ -91,6 +91,8 @@ GRADIENT_CHECKPOINTING=1
 CONSTRAIN_TOOL_SYNTAX=0
 CONSTRAIN_DSL_GRAMMAR=0
 LOOP_BREAKER=0
+LLAMA_SERVER_URL=""
+LLAMA_SERVER_GRAMMAR=""
 ALLOW_DOWNLOAD=0
 SETUP_COLAB=0
 DRY_RUN=0
@@ -146,6 +148,8 @@ Cohort & budget options:
   --constrain-tool-syntax       Enable ToolCallSyntaxConstraint during baseline/collect/grpo/eval
   --constrain-dsl-grammar       Enable DslGrammarConstraint during dsl collect/grpo/eval stages
   --loop-breaker                Opt-in: inject loop-breaker hints on duplicate tool calls/failures (default: off)
+  --llama-server-url URL        Optional OpenAI-compatible llama-server URL for eval stages (e.g. http://127.0.0.1:8081)
+  --llama-server-grammar SPEC   Optional GBNF grammar for eval stages with --llama-server-url (auto|tool_call|dsl|FILE)
 
 Training options:
   --num-rollouts N              Rollouts per task for collect & online GRPO (default: 4)
@@ -264,6 +268,8 @@ while [[ $# -gt 0 ]]; do
         --constrain-tool-syntax) CONSTRAIN_TOOL_SYNTAX=1; shift ;;
         --constrain-dsl-grammar) CONSTRAIN_DSL_GRAMMAR=1; shift ;;
         --loop-breaker) LOOP_BREAKER=1; shift ;;
+        --llama-server-url) require_value "$1" "$#"; LLAMA_SERVER_URL="$2"; shift 2 ;;
+        --llama-server-grammar) require_value "$1" "$#"; LLAMA_SERVER_GRAMMAR="$2"; shift 2 ;;
         --no-gradient-checkpointing) GRADIENT_CHECKPOINTING=0; shift ;;
         --setup-colab) SETUP_COLAB=1; shift ;;
         --resume) RESUME=1; shift ;;
@@ -372,6 +378,25 @@ fi
 
 if [[ "$DRY_RUN" -eq 0 && -n "$REUSE_NO_TOOL_CASES" && ! -f "$REUSE_NO_TOOL_CASES" ]]; then
     printf 'Error: --reuse-no-tool-cases file not found: %s\n' "$REUSE_NO_TOOL_CASES" >&2
+    exit 2
+fi
+
+if [[ -n "$LLAMA_SERVER_GRAMMAR" && -z "$LLAMA_SERVER_URL" ]]; then
+    printf 'Error: --llama-server-grammar requires --llama-server-url\n' >&2
+    exit 2
+fi
+
+if [[ -n "$LLAMA_SERVER_URL" && ! "$LLAMA_SERVER_URL" =~ ^https?://[^[:space:]/]+ ]]; then
+    printf 'Error: invalid --llama-server-url %s (expected http:// or https:// URL)\n' "$LLAMA_SERVER_URL" >&2
+    exit 2
+fi
+
+if [[ "$DRY_RUN" -eq 0 && -n "$LLAMA_SERVER_GRAMMAR" \
+    && "$LLAMA_SERVER_GRAMMAR" != "auto" \
+    && "$LLAMA_SERVER_GRAMMAR" != "tool_call" \
+    && "$LLAMA_SERVER_GRAMMAR" != "dsl" \
+    && ! -f "$LLAMA_SERVER_GRAMMAR" ]]; then
+    printf 'Error: --llama-server-grammar file not found: %s (expected auto, tool_call, dsl, or existing .gbnf file)\n' "$LLAMA_SERVER_GRAMMAR" >&2
     exit 2
 fi
 
@@ -799,6 +824,18 @@ if [[ "$ALLOW_DOWNLOAD" -eq 1 ]]; then
     COMMON_MODEL_FLAGS+=(--allow-download)
 fi
 
+if [[ -n "$LLAMA_SERVER_URL" ]]; then
+    EVAL_MODEL_FLAGS=(--model "$MODEL" --llama-server-url "$LLAMA_SERVER_URL")
+    if [[ -n "$LLAMA_SERVER_GRAMMAR" ]]; then
+        EVAL_MODEL_FLAGS+=(--llama-server-grammar "$LLAMA_SERVER_GRAMMAR")
+    fi
+    if [[ "$ALLOW_DOWNLOAD" -eq 1 ]]; then
+        EVAL_MODEL_FLAGS+=(--allow-download)
+    fi
+else
+    EVAL_MODEL_FLAGS=("${COMMON_MODEL_FLAGS[@]}")
+fi
+
 COMMON_BUDGET_FLAGS=(
     --max-generated-tokens "$MAX_GENERATED_TOKENS"
     --max-calls "$MAX_CALLS"
@@ -905,7 +942,7 @@ if stage_enabled preflight; then
         printf '[dry-run] %q -m neural_compiler.cli --sandbox %q --run-python <probe.py>\n' "$PYTHON_BIN" "$SANDBOX"
         printf '[dry-run] %q -m neural_compiler.cli --sandbox %q --run-dsl <probe.dsl>\n' "$PYTHON_BIN" "$SANDBOX"
     else
-        "$PYTHON_BIN" - "$MANIFEST_PATH" "$REPO_ROOT" "$MODEL" "$DTYPE" "$DEVICE_MAP" "$SANDBOX" "$NUM_WORKERS" <<'PY'
+        "$PYTHON_BIN" - "$MANIFEST_PATH" "$REPO_ROOT" "$MODEL" "$DTYPE" "$DEVICE_MAP" "$SANDBOX" "$NUM_WORKERS" "$LLAMA_SERVER_URL" "$LLAMA_SERVER_GRAMMAR" <<'PY'
 import json
 import platform
 import shutil
@@ -913,7 +950,17 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-manifest_path, repo_root, model_ref, dtype, device_map, sandbox_mode, num_workers = sys.argv[1:8]
+(
+    manifest_path,
+    repo_root,
+    model_ref,
+    dtype,
+    device_map,
+    sandbox_mode,
+    num_workers,
+    llama_server_url,
+    llama_server_grammar,
+) = sys.argv[1:10]
 import torch
 import transformers
 import neural_compiler
@@ -953,6 +1000,8 @@ manifest = {
     "device_map": device_map,
     "sandbox": sandbox_mode,
     "num_workers": int(num_workers),
+    "llama_server_url": llama_server_url or None,
+    "llama_server_grammar": llama_server_grammar or None,
 }
 with open(manifest_path, "w", encoding="utf-8") as handle:
     json.dump(manifest, handle, indent=2, sort_keys=True)
@@ -1025,7 +1074,7 @@ if stage_enabled baseline; then
             "$BASELINE_CHECKPOINT" \
             "$BASELINE_TRANSCRIPTS" \
             --run-eval "$EVAL_TASKS" \
-            "${COMMON_MODEL_FLAGS[@]}" \
+            "${EVAL_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
             "${REUSE_NO_TOOL_FLAGS[@]+"${REUSE_NO_TOOL_FLAGS[@]}"}" \
@@ -1260,9 +1309,13 @@ if stage_enabled sft_eval; then
         printf 'Skipping sft_eval (--resume): %s already exists.\n' "$SFT_EVAL_CASES"
         STAGE_STATUS="skipped"
     else
-        SFT_EVAL_LORA_PATH="$SFT_LORA"
-        if [[ -n "$INIT_LORA" && ! -s "$SFT_LORA" ]]; then
-            SFT_EVAL_LORA_PATH="$INIT_LORA"
+        SFT_EVAL_LORA_FLAGS=()
+        if [[ -z "$LLAMA_SERVER_URL" ]]; then
+            SFT_EVAL_LORA_PATH="$SFT_LORA"
+            if [[ -n "$INIT_LORA" && ! -s "$SFT_LORA" ]]; then
+                SFT_EVAL_LORA_PATH="$INIT_LORA"
+            fi
+            SFT_EVAL_LORA_FLAGS+=(--lora "$SFT_EVAL_LORA_PATH")
         fi
         run_sharded_eval \
             "${LOG_DIR}/sft_eval_report.json" \
@@ -1270,11 +1323,11 @@ if stage_enabled sft_eval; then
             "$SFT_EVAL_CHECKPOINT" \
             "$SFT_EVAL_TRANSCRIPTS" \
             --run-eval "$EVAL_TASKS" \
-            "${COMMON_MODEL_FLAGS[@]}" \
+            "${EVAL_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
             "${REUSE_NO_TOOL_FLAGS[@]+"${REUSE_NO_TOOL_FLAGS[@]}"}" \
-            --lora "$SFT_EVAL_LORA_PATH" \
+            "${SFT_EVAL_LORA_FLAGS[@]+"${SFT_EVAL_LORA_FLAGS[@]}"}" \
             --current-best-lang "$BASELINE_BEST_LANG" \
             --compiler "$C_COMPILER"
     fi
@@ -1437,9 +1490,13 @@ if stage_enabled eval; then
         printf 'Skipping eval (--resume): %s already exists.\n' "$GRPO_CASES"
         STAGE_STATUS="skipped"
     else
-        EVAL_LORA_PATH="$GRPO_LORA"
-        if [[ -n "$INIT_LORA" && ! -s "$GRPO_LORA" ]]; then
-            EVAL_LORA_PATH="$INIT_LORA"
+        EVAL_LORA_FLAGS=()
+        if [[ -z "$LLAMA_SERVER_URL" ]]; then
+            EVAL_LORA_PATH="$GRPO_LORA"
+            if [[ -n "$INIT_LORA" && ! -s "$GRPO_LORA" ]]; then
+                EVAL_LORA_PATH="$INIT_LORA"
+            fi
+            EVAL_LORA_FLAGS+=(--lora "$EVAL_LORA_PATH")
         fi
         run_sharded_eval \
             "${LOG_DIR}/grpo_eval_report.json" \
@@ -1447,11 +1504,11 @@ if stage_enabled eval; then
             "$GRPO_CHECKPOINT" \
             "$GRPO_TRANSCRIPTS" \
             --run-eval "$EVAL_TASKS" \
-            "${COMMON_MODEL_FLAGS[@]}" \
+            "${EVAL_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
             "${REUSE_NO_TOOL_FLAGS[@]+"${REUSE_NO_TOOL_FLAGS[@]}"}" \
-            --lora "$EVAL_LORA_PATH" \
+            "${EVAL_LORA_FLAGS[@]+"${EVAL_LORA_FLAGS[@]}"}" \
             --current-best-lang "$BASELINE_BEST_LANG" \
             --compiler "$C_COMPILER"
     fi
@@ -1467,10 +1524,12 @@ if stage_enabled dsl_eval; then
         STAGE_STATUS="skipped"
     else
         DSL_LORA_FLAGS=()
-        if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
-            DSL_LORA_FLAGS+=(--lora "$GRPO_LORA")
-        elif [[ -n "$INIT_LORA" ]]; then
-            DSL_LORA_FLAGS+=(--lora "$INIT_LORA")
+        if [[ -z "$LLAMA_SERVER_URL" ]]; then
+            if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
+                DSL_LORA_FLAGS+=(--lora "$GRPO_LORA")
+            elif [[ -n "$INIT_LORA" ]]; then
+                DSL_LORA_FLAGS+=(--lora "$INIT_LORA")
+            fi
         fi
         DSL_REUSE_FLAGS=()
         if [[ -s "$GRPO_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled eval; }; then
@@ -1488,7 +1547,7 @@ if stage_enabled dsl_eval; then
             "$DSL_EVAL_CHECKPOINT" \
             "$DSL_EVAL_TRANSCRIPTS" \
             --run-eval "$EVAL_TASKS" \
-            "${COMMON_MODEL_FLAGS[@]}" \
+            "${EVAL_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${DSL_LORA_FLAGS[@]+"${DSL_LORA_FLAGS[@]}"}" \
             "${DSL_REUSE_FLAGS[@]+"${DSL_REUSE_FLAGS[@]}"}" \
@@ -1508,10 +1567,12 @@ if stage_enabled dsl_eval_constrained; then
         STAGE_STATUS="skipped"
     else
         DSL_CONSTR_LORA_FLAGS=()
-        if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
-            DSL_CONSTR_LORA_FLAGS+=(--lora "$GRPO_LORA")
-        elif [[ -n "$INIT_LORA" ]]; then
-            DSL_CONSTR_LORA_FLAGS+=(--lora "$INIT_LORA")
+        if [[ -z "$LLAMA_SERVER_URL" ]]; then
+            if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
+                DSL_CONSTR_LORA_FLAGS+=(--lora "$GRPO_LORA")
+            elif [[ -n "$INIT_LORA" ]]; then
+                DSL_CONSTR_LORA_FLAGS+=(--lora "$INIT_LORA")
+            fi
         fi
         DSL_CONSTR_REUSE_FLAGS=()
         if [[ -s "$GRPO_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled eval; }; then
@@ -1527,7 +1588,7 @@ if stage_enabled dsl_eval_constrained; then
             "$DSL_CONSTRAINED_CHECKPOINT" \
             "$DSL_CONSTRAINED_TRANSCRIPTS" \
             --run-eval "$EVAL_TASKS" \
-            "${COMMON_MODEL_FLAGS[@]}" \
+            "${EVAL_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${DSL_CONSTR_LORA_FLAGS[@]+"${DSL_CONSTR_LORA_FLAGS[@]}"}" \
             "${DSL_CONSTR_REUSE_FLAGS[@]+"${DSL_CONSTR_REUSE_FLAGS[@]}"}" \
@@ -1547,10 +1608,12 @@ if stage_enabled router_eval; then
         STAGE_STATUS="skipped"
     else
         ROUTER_LORA_FLAGS=()
-        if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
-            ROUTER_LORA_FLAGS+=(--lora "$GRPO_LORA")
-        elif [[ -n "$INIT_LORA" ]]; then
-            ROUTER_LORA_FLAGS+=(--lora "$INIT_LORA")
+        if [[ -z "$LLAMA_SERVER_URL" ]]; then
+            if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$GRPO_LORA" ]]; then
+                ROUTER_LORA_FLAGS+=(--lora "$GRPO_LORA")
+            elif [[ -n "$INIT_LORA" ]]; then
+                ROUTER_LORA_FLAGS+=(--lora "$INIT_LORA")
+            fi
         fi
         ROUTER_REUSE_FLAGS=()
         if [[ -s "$GRPO_CASES" ]] || { [[ "$DRY_RUN" -eq 1 ]] && stage_enabled eval; }; then
@@ -1570,7 +1633,7 @@ if stage_enabled router_eval; then
             "$ROUTER_EVAL_CHECKPOINT" \
             "$ROUTER_EVAL_TRANSCRIPTS" \
             --run-eval "$EVAL_TASKS" \
-            "${COMMON_MODEL_FLAGS[@]}" \
+            "${EVAL_MODEL_FLAGS[@]}" \
             "${COMMON_BUDGET_FLAGS[@]}" \
             "${ROUTER_LORA_FLAGS[@]+"${ROUTER_LORA_FLAGS[@]}"}" \
             "${ROUTER_REUSE_FLAGS[@]+"${ROUTER_REUSE_FLAGS[@]}"}" \
