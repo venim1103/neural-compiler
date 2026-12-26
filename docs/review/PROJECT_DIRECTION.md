@@ -1366,6 +1366,99 @@ across `core,prime_sum_sieve,divisor_sum_prefix` and `120` unseen eval tasks acr
     C routing generalizes OOD to unseen compute-bound tasks like `totient_sum`) and pre-warm the
     jailed `wasmtime` DSL executor so DSL is no longer penalized by `148 ms` cold-start overhead.
 
+### 2026-12-26: P5 `llama-server` serving backend, GBNF exporter, and evaluation workflow
+
+Implemented the offline-verified P5 `llama.cpp` (`llama-server`) OpenAI-compatible serving backend,
+GBNF grammar exporter, CLI/pipeline passthrough, and runner-notebook toggles (`84ef28f`, `9fc4eba`,
+`d4f1362`, `329930d`; verified green across Python 3.10/3.12 Ruff, Pytest, Shellcheck, Whitepaper
+Numerical Audit, Offline Smoke, and zero-skip Linux `cgroup2` containment CI in Runs
+[`#51865325642`][ci-p5-backend-2026-12-26], [`#51872856447`][ci-p5-cli-2026-12-26],
+[`#51874155075`][ci-p5-pipeline-2026-12-26], and [`#51875229942`][ci-p5-notebooks-2026-12-26]):
+
+- **Server launch & Colab port-8081 safety ([llama_server.py][p5-llama-server]):**
+  - `DEFAULT_LLAMA_SERVER_HOST = "127.0.0.1"`, `DEFAULT_LLAMA_SERVER_PORT = 8081`, and
+    `COLAB_RESERVED_PORTS = {8080}`. `is_colab_environment()`, `select_safe_llama_server_port()`,
+    and `validate_llama_server_url()` fail closed when a loopback URL or launch command binds port
+    `8080` under Google Colab (`COLAB_RELEASE_TAG`, `COLAB_GPU`, `COLAB_TPU_ADDR`,
+    `COLAB_BACKEND_VERSION`) unless `allow_colab_port_8080=True`, preventing collisions with
+    Colab's internal Jupyter/kernel proxy. Loopback HTTP requests bypass system HTTP proxies.
+  - `build_llama_server_command(model_path, ...)` generates the validated launch vector (default
+    port `8081`, `--ctx-size 8192`, `--n-gpu-layers -1`, `--parallel 1`, optional `--alias`, and
+    `--jinja --chat-template-file` when a custom template is supplied):
+    ```bash
+    llama-server \
+      --model /path/to/qwen35-4b-merged.gguf \
+      --host 127.0.0.1 \
+      --port 8081 \
+      --ctx-size 8192 \
+      --n-gpu-layers -1 \
+      --parallel 1
+    ```
+- **Non-destructive serving contract & timings telemetry ([llama_server.py][p5-llama-server]):**
+  - `LlamaServerConfig` defaults to `repeat_penalty = 1.0`, `min_p = 0.0`, `cache_prompt = True`,
+    `slot_id = 0` (`id_slot: 0` for prefix/hybrid-state reuse across tool turns),
+    `use_token_ids = True`, and `return_tokens = True`.
+  - `LlamaServerClient` targets `GET /health`, `POST /v1/completions`, and
+    `POST /v1/chat/completions` (`chat_template_kwargs: {"enable_thinking": false}` by default),
+    parsing `timings` (`prompt_ms`, `prompt_n`, `prompt_per_second`, `predicted_ms`,
+    `predicted_n`, `predicted_per_second`, `cache_n`, plus client `wall_ms` and
+    `prompt_cache_hit`) into `LlamaServerTimings` and aggregating across turns via
+    `summarize_llama_server_timings()` without imputing missing samples.
+  - `LlamaServerSession` and `make_llama_server_session_factory()` implement the `DecodeSession`
+    protocol (`decode_until` + `inject`) directly for `EvaluationHarness`, tracking exact token
+    prefixes across tool responses and reconstructing stripped `</tool_call>` or EOS boundaries.
+- **GBNF grammar exporter & `--export-gbnf` CLI ([gbnf.py][p5-gbnf], [cli.py][p5-cli]):**
+  - `export_dsl_gbnf()` emits a right-recursive `llama.cpp` GBNF grammar matching R1 typed surface
+    DSL (`DSL_INTRINSICS`, integer-only `//` division with no single `/` or float literals, 1D
+    integer lists, loops, optional `def`/`return`).
+  - `export_tool_call_gbnf()` emits Qwen native `<tool_call>` + optional `Plan: ...`
+    (`prompt_mode="router_plan"`) + optional `Final answer: ...` grammars, binding `dsl`
+    `<parameter=code>` spans to `dsl-program` when `constrain_dsl=True` while keeping non-DSL
+    tiers on delimiter-safe `generic-code`. `validate_gbnf_syntax()` verifies `root` presence,
+    unique rules, balanced delimiters, zero undefined non-terminals, and zero direct
+    left-recursion offline.
+  - CLI export (`--export-gbnf dsl|tool_call`) validates before writing to stdout or atomically to
+    `--output` (printing a JSON metadata summary when `--output` is supplied):
+    ```bash
+    neural-compiler --export-gbnf dsl
+    neural-compiler --export-gbnf tool_call \
+      --languages python,c,dsl --constrain-dsl-grammar --prompt-mode router_plan \
+      --output .runs/router.gbnf
+    ```
+- **`--llama-server-url` evaluation workflow ([runner.py][p5-runner], [cli.py][p5-cli], [run_qwen35_pipeline.sh][p5-pipeline], [colab_qwen35_runner.ipynb][p5-colab-nb], [kaggle_qwen35_runner.ipynb][p5-kaggle-nb]):**
+  - `run_matched_llama_server()` and `neural-compiler --run-eval ... --llama-server-url URL`
+    load only the local tokenizer (`load_local_tokenizer`, no PyTorch weights), keep `no_tool`
+    unconstrained (`stop_sequences=()`), and apply `--llama-server-grammar` (`auto`, `tool_call`,
+    `dsl`, or a validated `.gbnf` file path; or synthesized from `--constrain-tool-syntax` /
+    `--constrain-dsl-grammar`) to `python_tool` and `current_best` only.
+  - Stdout JSON reports include `llama_server_timings` alongside schema-v1 `CaseResult` files and
+    `reference_validation`. PyTorch-only flags (`--dtype`, `--device-map`, `--lora`,
+    `--no-merge-lora`) are rejected with `--llama-server-url`; LoRA adapters must be merged and
+    converted to GGUF before serving via `llama-server`.
+  - `scripts/run_qwen35_pipeline.sh` forwards `--llama-server-url` and `--llama-server-grammar` to
+    all 6 `--run-eval` stages (`baseline`, `sft_eval`, `eval`, `dsl_eval`,
+    `dsl_eval_constrained`, `router_eval`), automatically omitting `--dtype`, `--device-map`, and
+    `--lora` on those stages while recording the server settings in `run_manifest.json`. Both
+    runner notebooks expose opt-in `LLAMA_SERVER_URL = ""` and `LLAMA_SERVER_GRAMMAR = ""`
+    configuration toggles.
+- **Evidence limit:** All P5 serving, GBNF, CLI, pipeline, and notebook contracts are verified
+  offline via an in-process HTTP mock ([test_llama_server.py][p5-tests]). Live GPU `llama-server`
+  throughput, prefix-cache hit rate, and accuracy parity on `Qwen/Qwen3.5-4B` GGUF remain an open
+  hardware qualification gate.
+
+[ci-p5-backend-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51865325642
+[ci-p5-cli-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51872856447
+[ci-p5-pipeline-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51874155075
+[ci-p5-notebooks-2026-12-26]: https://github.com/venim1103/neural-compiler/actions/runs/51875229942
+[p5-llama-server]: ../../src/neural_compiler/bridge/llama_server.py
+[p5-gbnf]: ../../src/neural_compiler/ir/gbnf.py
+[p5-runner]: ../../src/neural_compiler/eval/runner.py
+[p5-cli]: ../../src/neural_compiler/cli.py
+[p5-pipeline]: ../../scripts/run_qwen35_pipeline.sh
+[p5-colab-nb]: ../../notebooks/colab_qwen35_runner.ipynb
+[p5-kaggle-nb]: ../../notebooks/kaggle_qwen35_runner.ipynb
+[p5-tests]: ../../tests/test_llama_server.py
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints

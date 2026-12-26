@@ -341,3 +341,66 @@ python scripts/benchmark_serving.py \
 neural-compiler --serving-report .runs/serving_cases.json \
   --eval-tasks .runs/serving_tasks.json
 ```
+
+### P5 `llama-server` Serving & GBNF Export Workflow
+
+For `llama.cpp` serving integration, [`bridge/llama_server.py`][llama-server-module] and [`ir/gbnf.py`][gbnf-module] provide an OpenAI-compatible client/session adapter (`repeat_penalty=1.0`, `min_p=0.0`, `cache_prompt=True`, `id_slot=0`, and `timings.prompt_ms` / `cache_n` telemetry) plus offline-validated GBNF grammar export.
+
+**1. Launch `llama-server` on port `8081`:**
+
+Bind loopback port `8081` rather than `8080` so Google Colab runs do not collide with Colab's internal proxy (the client and `build_llama_server_command` fail closed on loopback port `8080` under Colab unless explicitly overridden). Merge any LoRA adapter into the GGUF model before serving:
+
+```bash
+llama-server \
+  --model /path/to/qwen35-4b-merged.gguf \
+  --host 127.0.0.1 \
+  --port 8081 \
+  --ctx-size 8192 \
+  --n-gpu-layers -1 \
+  --parallel 1
+```
+
+**2. Export and validate GBNF grammars (`--export-gbnf`):**
+
+```bash
+# Standalone R1 typed surface DSL grammar (writes GBNF to stdout)
+neural-compiler --export-gbnf dsl
+
+# Multi-tier Qwen <tool_call> grammar with router_plan prefix + DSL code constraint
+neural-compiler --export-gbnf tool_call \
+  --languages python,c,dsl \
+  --constrain-dsl-grammar \
+  --prompt-mode router_plan \
+  --output .runs/router.gbnf
+```
+
+For `tool_call` exports, optional `--force-language` restricts emission to a single declared language. Passing `--output FILE` writes the validated grammar atomically and prints a JSON summary (`kind`, `output`, `rules`, `bytes`).
+
+**3. Evaluate against `llama-server` (`--llama-server-url`):**
+
+`--run-eval` with `--llama-server-url` loads only the local tokenizer (no PyTorch model weights), leaves `no_tool` unconstrained, applies `--llama-server-grammar` (`auto`, `tool_call`, `dsl`, or a `.gbnf` file path) to tool-enabled paths only, and appends `llama_server_timings` to the stdout JSON report:
+
+```bash
+# Direct CLI evaluation (PyTorch-only flags --dtype/--device-map/--lora are not used here)
+neural-compiler --run-eval .runs/eval_tasks.json \
+  --model Qwen/Qwen3.5-4B \
+  --llama-server-url http://127.0.0.1:8081 \
+  --llama-server-grammar auto \
+  --current-best-langs python,c,dsl \
+  --prompt-mode router_plan \
+  --output .runs/llama_router_cases.json
+
+# Or via the pipeline runner (passthrough applies to eval stages only; preview with --dry-run)
+bash scripts/run_qwen35_pipeline.sh \
+  --dry-run \
+  --llama-server-url http://127.0.0.1:8081 \
+  --llama-server-grammar auto \
+  --stages baseline,router_eval,summary
+```
+
+Both [`notebooks/colab_qwen35_runner.ipynb`][colab-nb] and [`notebooks/kaggle_qwen35_runner.ipynb`][kaggle-nb] also expose optional `LLAMA_SERVER_URL` and `LLAMA_SERVER_GRAMMAR` config toggles (empty by default). This backend is offline-tested against a local HTTP mock; live GPU `llama-server` qualification on `Qwen/Qwen3.5-4B` GGUF remains an open hardware gate.
+
+[llama-server-module]: ./src/neural_compiler/bridge/llama_server.py
+[gbnf-module]: ./src/neural_compiler/ir/gbnf.py
+[colab-nb]: ./notebooks/colab_qwen35_runner.ipynb
+[kaggle-nb]: ./notebooks/kaggle_qwen35_runner.ipynb
