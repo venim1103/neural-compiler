@@ -1588,12 +1588,17 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         "CONSTRAIN_DSL_GRAMMAR = False",
         "LOOP_BREAKER = False",
         "loop_breaker={LOOP_BREAKER}",
+        'LLAMA_SERVER_URL = ""',
+        'LLAMA_SERVER_GRAMMAR = ""',
+        "llama_server=",
         'PIPELINE_STAGES = ""',
         "dsl_eval_constrained",
         "router_eval",
         "--router-languages",
         "--constrain-dsl-grammar",
         "--loop-breaker",
+        "--llama-server-url",
+        "--llama-server-grammar",
         "--gate-efficiency-on-correct",
         "replay_dsl_constrained.json",
         "replay_router_eval.json",
@@ -1718,6 +1723,9 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         "CONSTRAIN_DSL_GRAMMAR = False",
         "LOOP_BREAKER = False",
         "loop_breaker={LOOP_BREAKER}",
+        'LLAMA_SERVER_URL = ""',
+        'LLAMA_SERVER_GRAMMAR = ""',
+        "llama_server=",
         'PIPELINE_STAGES = ""',
         "--dev-families",
         "--eval-families",
@@ -1744,6 +1752,8 @@ def test_colab_notebook_structure_syntax_and_script_references() -> None:
         "--gate-efficiency-on-correct",
         "--constrain-dsl-grammar",
         "--loop-breaker",
+        "--llama-server-url",
+        "--llama-server-grammar",
         "sft_router_probe",
         "dsl_eval_constrained",
         "router_eval",
@@ -1886,6 +1896,104 @@ def test_notebooks_default_loop_breaker_off_and_forward_flag_when_enabled(
         )
     ]
     assert len(gated_forwards) == 1
+
+
+@pytest.mark.parametrize(
+    "notebook_name",
+    ("colab_qwen35_runner.ipynb", "kaggle_qwen35_runner.ipynb"),
+)
+def test_notebooks_default_llama_server_empty_and_forward_flags_when_set(
+    notebook_name: str,
+) -> None:
+    import ast
+
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / notebook_name
+    notebook = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = [
+        "".join(cell["source"])
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "code"
+    ]
+
+    # Cell 1 (config) must define LLAMA_SERVER_URL = "" and LLAMA_SERVER_GRAMMAR = "".
+    config_tree = ast.parse(code_cells[0], filename=f"{notebook_name}#config")
+    for var_name in ("LLAMA_SERVER_URL", "LLAMA_SERVER_GRAMMAR"):
+        assigns = [
+            node.value
+            for node in config_tree.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == var_name
+                for target in node.targets
+            )
+        ]
+        assert len(assigns) == 1, f"Expected single assignment to {var_name}"
+        assert isinstance(assigns[0], ast.Constant)
+        assert assigns[0].value == ""
+
+    # Pipeline runner cell must omit both flags from the unconditional list and
+    # forward each via `if <VAR>.strip(): pipeline_cmd.extend([<flag>, <VAR>.strip()])`.
+    pipeline_cells = [src for src in code_cells if "pipeline_cmd = [" in src]
+    assert len(pipeline_cells) == 1
+    pipeline_tree = ast.parse(pipeline_cells[0], filename=f"{notebook_name}#pipeline")
+
+    init_assigns = [
+        node
+        for node in pipeline_tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "pipeline_cmd"
+            for target in node.targets
+        )
+    ]
+    assert len(init_assigns) == 1
+    assert isinstance(init_assigns[0].value, ast.List)
+    unconditional_args = [
+        elt.value
+        for elt in init_assigns[0].value.elts
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+    ]
+    assert "--llama-server-url" not in unconditional_args
+    assert "--llama-server-grammar" not in unconditional_args
+
+    def _is_strip_call(expr: ast.expr, var_name: str) -> bool:
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and isinstance(expr.func.value, ast.Name)
+            and expr.func.value.id == var_name
+            and expr.func.attr == "strip"
+            and not expr.args
+            and not expr.keywords
+        )
+
+    for var_name, flag in (
+        ("LLAMA_SERVER_URL", "--llama-server-url"),
+        ("LLAMA_SERVER_GRAMMAR", "--llama-server-grammar"),
+    ):
+        gated_forwards = [
+            node
+            for node in pipeline_tree.body
+            if isinstance(node, ast.If)
+            and _is_strip_call(node.test, var_name)
+            and any(
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+                and isinstance(stmt.value.func.value, ast.Name)
+                and stmt.value.func.value.id == "pipeline_cmd"
+                and stmt.value.func.attr == "extend"
+                and len(stmt.value.args) == 1
+                and isinstance(stmt.value.args[0], ast.List)
+                and len(stmt.value.args[0].elts) == 2
+                and isinstance(stmt.value.args[0].elts[0], ast.Constant)
+                and stmt.value.args[0].elts[0].value == flag
+                and _is_strip_call(stmt.value.args[0].elts[1], var_name)
+                for stmt in node.body
+            )
+        ]
+        assert len(gated_forwards) == 1, f"Missing gated forward for {flag}"
+
 
 
 
