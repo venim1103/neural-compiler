@@ -896,6 +896,36 @@ def test_cli_train_online_grpo_round_trip_and_guards(
         (["--tasks-per-iter", "2"], "--tasks-per-iter requires --train-online-grpo"),
         (["--rollout-log", str(log_file)], "--rollout-log requires --train-online-grpo"),
         (
+            ["--max-wall-hours", "11.5"],
+            "--max-wall-hours requires --train-online-grpo",
+        ),
+        (
+            [
+                "--train-online-grpo",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(out_adapter),
+                "--max-wall-hours",
+                "0",
+            ],
+            "--max-wall-hours must be a finite positive number",
+        ),
+        (
+            [
+                "--train-online-grpo",
+                str(tasks_file),
+                "--model",
+                "/fake/qwen",
+                "--output",
+                str(out_adapter),
+                "--max-wall-hours",
+                "-1.5",
+            ],
+            "--max-wall-hours must be a finite positive number",
+        ),
+        (
             ["--train-online-grpo", str(tasks_file), "--output", str(out_adapter)],
             "--train-online-grpo requires --model",
         ),
@@ -912,6 +942,122 @@ def test_cli_train_online_grpo_round_trip_and_guards(
             main(argv)
         assert exc.value.code == 2
         assert expected in capsys.readouterr().err
+
+
+def test_run_online_grpo_max_wall_hours_clean_stop_and_cli_passthrough(
+    tokenizer, hybrid_model, tmp_path: Path, monkeypatch, capsys
+):
+    import neural_compiler.eval as eval_pkg
+    from neural_compiler.bridge import ExecutionResult, SamplingConfig
+    from neural_compiler.eval import Budgets, generate_family_tasks
+
+    # 1. Config validation rejects non-positive, non-finite, and boolean values.
+    for bad in (0, 0.0, -1.5, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="max_wall_hours"):
+            OnlineGRPOConfig(max_wall_hours=bad)  # type: ignore[arg-type]
+
+    # 2. Deterministic clock stops cleanly after iteration 1 of 3 with atomic checkpoint saved.
+    tasks = generate_family_tasks("gcd_lcm_pair", count=2, seed=5)
+    model = copy.deepcopy(hybrid_model).eval()
+    out_adapter = tmp_path / "wall_stop.safetensors"
+    rollout_log = tmp_path / "wall_stop_rollouts.jsonl"
+
+    ticks = iter([1000.0, 1000.0 + 3600.0])  # start=1000s, after iter 1=+1.0h >= 0.5h
+
+    cfg = OnlineGRPOConfig(
+        iterations=3,
+        tasks_per_iter=1,
+        num_rollouts=2,
+        sampling=SamplingConfig(temperature=0.8, top_p=0.95, top_k=16, seed=19),
+        budgets=Budgets(
+            generated_tokens=4,
+            turn_tokens=4,
+            calls=1,
+            wall_seconds=30.0,
+            execution_seconds=5.0,
+        ),
+        train=TrainConfig(
+            epochs=1,
+            batch_size=2,
+            grad_accum_steps=1,
+            learning_rate=1e-2,
+            seed=3,
+            lora=LoRAConfig(rank=4, alpha=8.0),
+        ),
+        grpo=GRPOConfig(clip_eps=0.2, kl_beta=0.0),
+        max_wall_hours=0.5,
+    )
+
+    summary = run_online_grpo(
+        tasks,
+        tokenizer,
+        model,
+        cfg,
+        executor=lambda code, timeout=20: ExecutionResult("ok", "42\n", "", 0),
+        output_path=out_adapter,
+        rollout_log_path=rollout_log,
+        clock=lambda: next(ticks),
+    )
+    assert summary.iterations == 1
+    assert len(summary.history) == 1
+    assert summary.total_rollouts == 2
+    assert summary.stopped_early is True
+    assert summary.stop_reason is not None
+    assert "max_wall_hours (0.5h)" in summary.stop_reason
+    assert "1/3" in summary.stop_reason
+    assert not model.training
+    assert out_adapter.is_file()
+    assert rollout_log.is_file()
+    with rollout_log.open(encoding="utf-8") as handle:
+        assert len(load_trajectories(handle)) == 2
+    reloaded = copy.deepcopy(hybrid_model).eval()
+    assert load_lora_weights(reloaded, out_adapter, inject_if_needed=True) == cfg.train.lora
+
+    # 3. CLI passes --max-wall-hours through to OnlineGRPOConfig and exits 0 on clean stop.
+    tasks_file = tmp_path / "wall_tasks.json"
+    cli_adapter = tmp_path / "cli_wall_stop.safetensors"
+    export_task_cohort(tasks_file, families=("gcd_lcm_pair",), per_family=1, seed=4)
+    monkeypatch.setattr(
+        eval_pkg,
+        "load_local_causal_lm",
+        lambda ref, **kw: (tokenizer, copy.deepcopy(hybrid_model).eval()),
+    )
+    rc = main(
+        [
+            "--train-online-grpo",
+            str(tasks_file),
+            "--model",
+            "/fake/qwen",
+            "--output",
+            str(cli_adapter),
+            "--iterations",
+            "3",
+            "--tasks-per-iter",
+            "1",
+            "--num-rollouts",
+            "1",
+            "--max-generated-tokens",
+            "4",
+            "--max-calls",
+            "1",
+            "--wall-seconds",
+            "30",
+            "--lora-rank",
+            "4",
+            "--lora-alpha",
+            "8",
+            "--max-wall-hours",
+            "0.000001",
+            "--seed",
+            "9",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["iterations"] == 1
+    assert payload["stopped_early"] is True
+    assert payload["stop_reason"] is not None
+    assert cli_adapter.is_file()
 
 
 def test_lora_trains_in_float32_over_bfloat16_base_and_merges_cleanly(hybrid_model):

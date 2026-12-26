@@ -93,6 +93,7 @@ CONSTRAIN_DSL_GRAMMAR=0
 LOOP_BREAKER=0
 LLAMA_SERVER_URL=""
 LLAMA_SERVER_GRAMMAR=""
+MAX_WALL_HOURS=""
 ALLOW_DOWNLOAD=0
 SETUP_COLAB=0
 DRY_RUN=0
@@ -150,6 +151,7 @@ Cohort & budget options:
   --loop-breaker                Opt-in: inject loop-breaker hints on duplicate tool calls/failures (default: off)
   --llama-server-url URL        Optional OpenAI-compatible llama-server URL for eval stages (e.g. http://127.0.0.1:8081)
   --llama-server-grammar SPEC   Optional GBNF grammar for eval stages with --llama-server-url (auto|tool_call|dsl|FILE)
+  --max-wall-hours HOURS        Optional wall-clock budget (hours); stop cleanly (exit 0) before new heavy stages or GRPO iterations
 
 Training options:
   --num-rollouts N              Rollouts per task for collect & online GRPO (default: 4)
@@ -270,6 +272,7 @@ while [[ $# -gt 0 ]]; do
         --loop-breaker) LOOP_BREAKER=1; shift ;;
         --llama-server-url) require_value "$1" "$#"; LLAMA_SERVER_URL="$2"; shift 2 ;;
         --llama-server-grammar) require_value "$1" "$#"; LLAMA_SERVER_GRAMMAR="$2"; shift 2 ;;
+        --max-wall-hours) require_value "$1" "$#"; MAX_WALL_HOURS="$2"; shift 2 ;;
         --no-gradient-checkpointing) GRADIENT_CHECKPOINTING=0; shift ;;
         --setup-colab) SETUP_COLAB=1; shift ;;
         --resume) RESUME=1; shift ;;
@@ -398,6 +401,13 @@ if [[ "$DRY_RUN" -eq 0 && -n "$LLAMA_SERVER_GRAMMAR" \
     && ! -f "$LLAMA_SERVER_GRAMMAR" ]]; then
     printf 'Error: --llama-server-grammar file not found: %s (expected auto, tool_call, dsl, or existing .gbnf file)\n' "$LLAMA_SERVER_GRAMMAR" >&2
     exit 2
+fi
+
+if [[ -n "$MAX_WALL_HOURS" ]]; then
+    if [[ ! "$MAX_WALL_HOURS" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]] || ! "$PYTHON_BIN" -c 'import math, sys; v = float(sys.argv[1]); sys.exit(0 if math.isfinite(v) and v > 0.0 else 1)' "$MAX_WALL_HOURS"; then
+        printf 'Error: unsupported --max-wall-hours %s (must be a finite positive number)\n' "$MAX_WALL_HOURS" >&2
+        exit 2
+    fi
 fi
 
 if [[ -z "$SFT_LANGUAGES" || "$SFT_LANGUAGES" == ,* || "$SFT_LANGUAGES" == *, || "$SFT_LANGUAGES" == *,,* ]]; then
@@ -532,6 +542,82 @@ log_section() {
 
 STAGE_START_EPOCH=0
 STAGE_START_UTC=""
+PIPELINE_START_EPOCH="$("$PYTHON_BIN" -c 'import math, os, time
+raw = os.environ.get("NEURAL_COMPILER_PIPELINE_START_EPOCH", "").strip()
+now = time.time()
+val = now
+if raw:
+    try:
+        parsed = float(raw)
+        if math.isfinite(parsed) and 0.0 < parsed <= now:
+            val = parsed
+    except ValueError:
+        pass
+print(f"{val:.6f}")')"
+WALL_STOP_TRIGGERED=0
+
+record_wall_stop() {
+    local next_stage="$1"
+    local reason="$2"
+    if [[ "$WALL_STOP_TRIGGERED" -eq 1 ]]; then
+        return 0
+    fi
+    WALL_STOP_TRIGGERED=1
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        return 0
+    fi
+    "$PYTHON_BIN" - "$WALL_STOP_FILE" "$PIPELINE_START_EPOCH" "$MAX_WALL_HOURS" "$next_stage" "$reason" <<'PY'
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+
+path, start_s, budget_h, next_stage, reason = sys.argv[1:6]
+elapsed_s = max(0.0, time.time() - float(start_s))
+payload = {
+    "schema_version": 1,
+    "stopped_utc": datetime.now(timezone.utc).isoformat(),
+    "max_wall_hours": float(budget_h),
+    "elapsed_seconds": round(elapsed_s, 2),
+    "elapsed_hours": round(elapsed_s / 3600.0, 4),
+    "next_stage": next_stage,
+    "reason": reason,
+}
+tmp_path = f"{path}.tmp"
+with open(tmp_path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+os.replace(tmp_path, path)
+print(
+    f"[wall-guard] Clean stop recorded: elapsed={elapsed_s / 3600.0:.2f}h / "
+    f"{float(budget_h):g}h before stage={next_stage} ({reason})"
+)
+PY
+}
+
+check_wall_budget() {
+    local next_stage="$1"
+    if [[ "$DRY_RUN" -eq 1 || -z "$MAX_WALL_HOURS" ]]; then
+        return 0
+    fi
+    if [[ "$WALL_STOP_TRIGGERED" -eq 1 ]]; then
+        return 1
+    fi
+    if ! "$PYTHON_BIN" - "$PIPELINE_START_EPOCH" "$MAX_WALL_HOURS" <<'PY'
+import sys
+import time
+
+elapsed = max(0.0, time.time() - float(sys.argv[1]))
+budget_s = float(sys.argv[2]) * 3600.0
+sys.exit(0 if elapsed < budget_s else 1)
+PY
+    then
+        record_wall_stop "$next_stage" "max_wall_hours (${MAX_WALL_HOURS}h) reached before stage ${next_stage}"
+        return 1
+    fi
+    return 0
+}
 
 stage_timer_start() {
     STAGE_START_EPOCH="$(date -u +%s)"
@@ -913,9 +999,11 @@ ROUTER_EVAL_CHECKPOINT="${RUN_DIR}/router_eval_cases.checkpoint.json"
 ROUTER_EVAL_TRANSCRIPTS="${RUN_DIR}/router_eval_transcripts.json"
 LOG_DIR="${RUN_DIR}/logs"
 STAGE_TIMINGS_FILE="${LOG_DIR}/stage_timings.json"
+WALL_STOP_FILE="${LOG_DIR}/wall_clock_stop.json"
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
     mkdir -p "$RUN_DIR" "$LOG_DIR"
+    rm -f "$WALL_STOP_FILE"
 else
     printf '[dry-run] mkdir -p %q %q\n' "$RUN_DIR" "$LOG_DIR"
 fi
@@ -942,7 +1030,7 @@ if stage_enabled preflight; then
         printf '[dry-run] %q -m neural_compiler.cli --sandbox %q --run-python <probe.py>\n' "$PYTHON_BIN" "$SANDBOX"
         printf '[dry-run] %q -m neural_compiler.cli --sandbox %q --run-dsl <probe.dsl>\n' "$PYTHON_BIN" "$SANDBOX"
     else
-        "$PYTHON_BIN" - "$MANIFEST_PATH" "$REPO_ROOT" "$MODEL" "$DTYPE" "$DEVICE_MAP" "$SANDBOX" "$NUM_WORKERS" "$LLAMA_SERVER_URL" "$LLAMA_SERVER_GRAMMAR" <<'PY'
+        "$PYTHON_BIN" - "$MANIFEST_PATH" "$REPO_ROOT" "$MODEL" "$DTYPE" "$DEVICE_MAP" "$SANDBOX" "$NUM_WORKERS" "$LLAMA_SERVER_URL" "$LLAMA_SERVER_GRAMMAR" "$MAX_WALL_HOURS" <<'PY'
 import json
 import platform
 import shutil
@@ -960,7 +1048,8 @@ from datetime import datetime, timezone
     num_workers,
     llama_server_url,
     llama_server_grammar,
-) = sys.argv[1:10]
+    max_wall_hours,
+) = sys.argv[1:11]
 import torch
 import transformers
 import neural_compiler
@@ -1002,6 +1091,7 @@ manifest = {
     "num_workers": int(num_workers),
     "llama_server_url": llama_server_url or None,
     "llama_server_grammar": llama_server_grammar or None,
+    "max_wall_hours": float(max_wall_hours) if max_wall_hours else None,
 }
 with open(manifest_path, "w", encoding="utf-8") as handle:
     json.dump(manifest, handle, indent=2, sort_keys=True)
@@ -1067,6 +1157,9 @@ if stage_enabled baseline; then
     if [[ "$RESUME" -eq 1 && -s "$BASELINE_CASES" ]]; then
         printf 'Skipping baseline (--resume): %s already exists.\n' "$BASELINE_CASES"
         STAGE_STATUS="skipped"
+    elif ! check_wall_budget baseline; then
+        printf 'Skipping baseline (--max-wall-hours): wall-clock budget reached.\n'
+        STAGE_STATUS="stopped_wall_limit"
     else
         run_sharded_eval \
             "${LOG_DIR}/baseline_report.json" \
@@ -1095,6 +1188,9 @@ if stage_enabled collect; then
     if [[ "$RESUME" -eq 1 && -s "$SFT_TRAJ" ]]; then
         printf 'Skipping collect (--resume): %s already exists.\n' "$SFT_TRAJ"
         STAGE_STATUS="skipped"
+    elif ! check_wall_budget collect; then
+        printf 'Skipping collect (--max-wall-hours): wall-clock budget reached.\n'
+        STAGE_STATUS="stopped_wall_limit"
     elif [[ ${#SFT_LANG_LIST[@]} -eq 1 ]]; then
         SFT_SINGLE_LANG="${SFT_LANG_LIST[0]}"
         SFT_COLLECT_LANG_FLAGS=()
@@ -1131,6 +1227,7 @@ if stage_enabled collect; then
         SFT_LANG_OUTS=()
         SFT_N_LANGS="${#SFT_LANG_LIST[@]}"
         SFT_LANG_IDX=0
+        COLLECT_WALL_STOPPED=0
         for sft_lang in "${SFT_LANG_LIST[@]}"; do
             lang_out="${SFT_TRAJ%.jsonl}.${sft_lang}.jsonl"
             SFT_LANG_OUTS+=("$lang_out")
@@ -1156,6 +1253,11 @@ if stage_enabled collect; then
             fi
             if [[ "$RESUME" -eq 1 && "$DRY_RUN" -eq 0 && -s "$lang_out" ]]; then
                 printf 'Skipping collect (%s, --resume): %s already exists.\n' "$sft_lang" "$lang_out"
+            elif ! check_wall_budget "collect:${sft_lang}"; then
+                printf 'Stopping collect before %s leg (--max-wall-hours); completed language shards preserved for --resume.\n' "$sft_lang"
+                COLLECT_WALL_STOPPED=1
+                STAGE_STATUS="stopped_wall_limit"
+                break
             else
                 if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
                     rm -f "$lang_out"
@@ -1187,7 +1289,9 @@ if stage_enabled collect; then
         elif [[ "$ROUTER_SFT" -eq 1 ]]; then
             SFT_MERGE_TOPK_FLAGS+=(--top-k-per-case 1)
         fi
-        if [[ "$COLLECT_TIMEOUT_RECOVERY" -eq 1 ]]; then
+        if [[ "$COLLECT_WALL_STOPPED" -eq 1 ]]; then
+            true
+        elif [[ "$COLLECT_TIMEOUT_RECOVERY" -eq 1 ]]; then
             SFT_BEST_TRAJ="${SFT_TRAJ%.jsonl}.best.jsonl"
             SFT_RECOVERY_TRAJ="${SFT_TRAJ%.jsonl}.timeout_recovery.jsonl"
             RECOVERY_FAMILY_FLAGS=()
@@ -1201,6 +1305,10 @@ if stage_enabled collect; then
                 --output "$SFT_BEST_TRAJ"
             if [[ "$RESUME" -eq 1 && "$DRY_RUN" -eq 0 && -f "$SFT_RECOVERY_TRAJ" && -s "${LOG_DIR}/collect_sft_timeout_recovery.json" ]]; then
                 printf 'Skipping timeout recovery collect (--resume): %s already exists.\n' "$SFT_RECOVERY_TRAJ"
+            elif ! check_wall_budget "collect:timeout_recovery"; then
+                printf 'Stopping collect before timeout recovery (--max-wall-hours); completed language shards preserved for --resume.\n'
+                COLLECT_WALL_STOPPED=1
+                STAGE_STATUS="stopped_wall_limit"
             else
                 if [[ "$RESUME" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
                     rm -f "$SFT_RECOVERY_TRAJ"
@@ -1230,12 +1338,14 @@ if stage_enabled collect; then
                     --timeout-recovery-only \
                     --top-k-per-case 1
             fi
-            run_cli_logged "${LOG_DIR}/collect_sft.json" \
-                --merge-trajectories "$SFT_BEST_TRAJ" "$SFT_RECOVERY_TRAJ" \
-                --eval-tasks "$DEV_TASKS" \
-                --output "$SFT_TRAJ"
-            if [[ "$DRY_RUN" -eq 0 ]]; then
-                rm -f "${SFT_LANG_OUTS[@]}" "$SFT_BEST_TRAJ" "$SFT_RECOVERY_TRAJ"
+            if [[ "$COLLECT_WALL_STOPPED" -eq 0 ]]; then
+                run_cli_logged "${LOG_DIR}/collect_sft.json" \
+                    --merge-trajectories "$SFT_BEST_TRAJ" "$SFT_RECOVERY_TRAJ" \
+                    --eval-tasks "$DEV_TASKS" \
+                    --output "$SFT_TRAJ"
+                if [[ "$DRY_RUN" -eq 0 ]]; then
+                    rm -f "${SFT_LANG_OUTS[@]}" "$SFT_BEST_TRAJ" "$SFT_RECOVERY_TRAJ"
+                fi
             fi
         else
             run_cli_logged "${LOG_DIR}/collect_sft.json" \
@@ -1258,6 +1368,9 @@ if stage_enabled sft; then
     if [[ "$RESUME" -eq 1 && -s "$SFT_LORA" ]]; then
         printf 'Skipping sft (--resume): %s already exists.\n' "$SFT_LORA"
         STAGE_STATUS="skipped"
+    elif ! check_wall_budget sft; then
+        printf 'Skipping sft (--max-wall-hours): wall-clock budget reached.\n'
+        STAGE_STATUS="stopped_wall_limit"
     else
         if [[ "$DRY_RUN" -eq 0 && ! -s "$SFT_TRAJ" ]]; then
             printf 'Error: %s is missing or empty (zero verified SFT trajectories collected).\n' "$SFT_TRAJ" >&2
@@ -1308,6 +1421,9 @@ if stage_enabled sft_eval; then
     if [[ "$RESUME" -eq 1 && -s "$SFT_EVAL_CASES" ]]; then
         printf 'Skipping sft_eval (--resume): %s already exists.\n' "$SFT_EVAL_CASES"
         STAGE_STATUS="skipped"
+    elif ! check_wall_budget sft_eval; then
+        printf 'Skipping sft_eval (--max-wall-hours): wall-clock budget reached.\n'
+        STAGE_STATUS="stopped_wall_limit"
     else
         SFT_EVAL_LORA_FLAGS=()
         if [[ -z "$LLAMA_SERVER_URL" ]]; then
@@ -1341,6 +1457,9 @@ if stage_enabled sft_router_probe; then
     if [[ "$RESUME" -eq 1 && -s "$SFT_ROUTER_PROBE_TRAJ" && -s "${LOG_DIR}/sft_router_probe.json" ]]; then
         printf 'Skipping sft_router_probe (--resume): %s already exists.\n' "$SFT_ROUTER_PROBE_TRAJ"
         STAGE_STATUS="skipped"
+    elif ! check_wall_budget sft_router_probe; then
+        printf 'Skipping sft_router_probe (--max-wall-hours): wall-clock budget reached.\n'
+        STAGE_STATUS="stopped_wall_limit"
     else
         SFT_PROBE_LORA_FLAGS=()
         if [[ "$DRY_RUN" -eq 1 ]] || [[ -s "$SFT_LORA" ]]; then
@@ -1372,7 +1491,7 @@ if stage_enabled sft_router_probe; then
             --top-p "$TOP_P" \
             --seed "$TRAIN_SEED"
     fi
-    if [[ "$DRY_RUN" -eq 0 && -s "${LOG_DIR}/sft_router_probe.json" ]]; then
+    if [[ "$DRY_RUN" -eq 0 && "$STAGE_STATUS" != "stopped_wall_limit" && -s "${LOG_DIR}/sft_router_probe.json" ]]; then
         PROBE_GATE_RC=0
         "$PYTHON_BIN" - "${LOG_DIR}/sft_router_probe.json" "$SFT_ROUTER_PROBE_TRAJ" "$REQUIRE_MULTITIER_SFT" <<'PY' || PROBE_GATE_RC=$?
 import json
@@ -1438,6 +1557,9 @@ if stage_enabled grpo; then
     if [[ "$RESUME" -eq 1 && -s "$GRPO_LORA" ]]; then
         printf 'Skipping grpo (--resume): %s already exists.\n' "$GRPO_LORA"
         STAGE_STATUS="skipped"
+    elif ! check_wall_budget grpo; then
+        printf 'Skipping grpo (--max-wall-hours): wall-clock budget reached.\n'
+        STAGE_STATUS="stopped_wall_limit"
     else
         GRPO_LORA_FLAGS=()
         if [[ -n "$INIT_LORA" ]]; then
@@ -1449,6 +1571,23 @@ if stage_enabled grpo; then
         if [[ "$GRPO_LANGUAGES" != "python" ]]; then
             GRPO_PATH_FLAGS+=(--path current_best)
         fi
+        GRPO_WALL_FLAGS=()
+        if [[ -n "$MAX_WALL_HOURS" ]]; then
+            if [[ "$DRY_RUN" -eq 1 ]]; then
+                GRPO_WALL_FLAGS+=(--max-wall-hours "$MAX_WALL_HOURS")
+            else
+                GRPO_REMAINING_HOURS="$("$PYTHON_BIN" - "$PIPELINE_START_EPOCH" "$MAX_WALL_HOURS" <<'PY'
+import sys
+import time
+
+elapsed = max(0.0, time.time() - float(sys.argv[1]))
+rem_h = max(0.0001, (float(sys.argv[2]) * 3600.0 - elapsed) / 3600.0)
+print(f"{rem_h:.4f}")
+PY
+                )"
+                GRPO_WALL_FLAGS+=(--max-wall-hours "$GRPO_REMAINING_HOURS")
+            fi
+        fi
         run_cli_logged "${LOG_DIR}/train_online_grpo.json" \
             --train-online-grpo "$DEV_TASKS" \
             "${COMMON_MODEL_FLAGS[@]}" \
@@ -1457,6 +1596,7 @@ if stage_enabled grpo; then
             "${CONSTRAIN_FLAGS[@]+"${CONSTRAIN_FLAGS[@]}"}" \
             "${GRPO_LORA_FLAGS[@]+"${GRPO_LORA_FLAGS[@]}"}" \
             "${GRPO_PATH_FLAGS[@]+"${GRPO_PATH_FLAGS[@]}"}" \
+            "${GRPO_WALL_FLAGS[@]+"${GRPO_WALL_FLAGS[@]}"}" \
             --languages "$GRPO_LANGUAGES" \
             --compiler "$C_COMPILER" \
             --length-penalty "$LENGTH_PENALTY" \
@@ -1478,6 +1618,25 @@ if stage_enabled grpo; then
             --seed "$TRAIN_SEED" \
             --rollout-log "$GRPO_ROLLOUTS" \
             --output "$GRPO_LORA"
+        if [[ "$DRY_RUN" -eq 0 && -s "${LOG_DIR}/train_online_grpo.json" ]]; then
+            GRPO_STOP_REASON="$("$PYTHON_BIN" - "${LOG_DIR}/train_online_grpo.json" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(0)
+if data.get("stopped_early"):
+    print(data.get("stop_reason") or "online GRPO stopped early at max_wall_hours")
+PY
+            )"
+            if [[ -n "$GRPO_STOP_REASON" ]]; then
+                STAGE_STATUS="stopped_wall_limit"
+                record_wall_stop "eval" "$GRPO_STOP_REASON"
+            fi
+        fi
     fi
     stage_timer_end grpo "$STAGE_STATUS"
 fi
@@ -1489,6 +1648,9 @@ if stage_enabled eval; then
     if [[ "$RESUME" -eq 1 && -s "$GRPO_CASES" ]]; then
         printf 'Skipping eval (--resume): %s already exists.\n' "$GRPO_CASES"
         STAGE_STATUS="skipped"
+    elif ! check_wall_budget eval; then
+        printf 'Skipping eval (--max-wall-hours): wall-clock budget reached.\n'
+        STAGE_STATUS="stopped_wall_limit"
     else
         EVAL_LORA_FLAGS=()
         if [[ -z "$LLAMA_SERVER_URL" ]]; then
@@ -1522,6 +1684,9 @@ if stage_enabled dsl_eval; then
     if [[ "$RESUME" -eq 1 && -s "$DSL_EVAL_CASES" ]]; then
         printf 'Skipping dsl_eval (--resume): %s already exists.\n' "$DSL_EVAL_CASES"
         STAGE_STATUS="skipped"
+    elif ! check_wall_budget dsl_eval; then
+        printf 'Skipping dsl_eval (--max-wall-hours): wall-clock budget reached.\n'
+        STAGE_STATUS="stopped_wall_limit"
     else
         DSL_LORA_FLAGS=()
         if [[ -z "$LLAMA_SERVER_URL" ]]; then
@@ -1565,6 +1730,9 @@ if stage_enabled dsl_eval_constrained; then
     if [[ "$RESUME" -eq 1 && -s "$DSL_CONSTRAINED_CASES" ]]; then
         printf 'Skipping dsl_eval_constrained (--resume): %s already exists.\n' "$DSL_CONSTRAINED_CASES"
         STAGE_STATUS="skipped"
+    elif ! check_wall_budget dsl_eval_constrained; then
+        printf 'Skipping dsl_eval_constrained (--max-wall-hours): wall-clock budget reached.\n'
+        STAGE_STATUS="stopped_wall_limit"
     else
         DSL_CONSTR_LORA_FLAGS=()
         if [[ -z "$LLAMA_SERVER_URL" ]]; then
@@ -1606,6 +1774,9 @@ if stage_enabled router_eval; then
     if [[ "$RESUME" -eq 1 && -s "$ROUTER_EVAL_CASES" ]]; then
         printf 'Skipping router_eval (--resume): %s already exists.\n' "$ROUTER_EVAL_CASES"
         STAGE_STATUS="skipped"
+    elif ! check_wall_budget router_eval; then
+        printf 'Skipping router_eval (--max-wall-hours): wall-clock budget reached.\n'
+        STAGE_STATUS="stopped_wall_limit"
     else
         ROUTER_LORA_FLAGS=()
         if [[ -z "$LLAMA_SERVER_URL" ]]; then
@@ -1675,4 +1846,8 @@ if stage_enabled summary; then
     stage_timer_end summary ok
 fi
 
-printf '\nPipeline finished. Artifacts saved under: %s\n' "$RUN_DIR"
+if [[ "$WALL_STOP_TRIGGERED" -eq 1 ]]; then
+    printf '\nPipeline stopped cleanly at --max-wall-hours %sh guard (exit 0). Artifacts saved under: %s\n' "$MAX_WALL_HOURS" "$RUN_DIR"
+else
+    printf '\nPipeline finished. Artifacts saved under: %s\n' "$RUN_DIR"
+fi

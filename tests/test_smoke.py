@@ -529,6 +529,7 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--loop-breaker" in help_proc.stdout
     assert "--llama-server-url" in help_proc.stdout
     assert "--llama-server-grammar" in help_proc.stdout
+    assert "--max-wall-hours" in help_proc.stdout
 
     # 2. --dry-run prints all expected CLI stages and stays offline by default.
     run_dir = tmp_path / "dry_run"
@@ -593,6 +594,7 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert "--loop-breaker" not in out
     assert "--llama-server-url" not in out
     assert "--llama-server-grammar" not in out
+    assert "--max-wall-hours" not in out
     assert not run_dir.exists()
 
     # 3. Unknown stage or option fails cleanly with exit code 2.
@@ -1484,6 +1486,94 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
         assert tokens[tokens.index("--llama-server-url") + 1] == "http://127.0.0.1:8081"
         assert "--llama-server-grammar" not in tokens
 
+    # 9. Opt-in --max-wall-hours validation, GRPO dry-run forwarding, and live CPU clean stop (exit 0).
+    for bad_hours in ("0", "-1.5", "abc"):
+        bad_wall = subprocess.run(
+            [bash, str(script), "--dry-run", "--max-wall-hours", bad_hours],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert bad_wall.returncode == 2
+        assert "unsupported --max-wall-hours" in bad_wall.stderr
+
+    wall_dry = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--dry-run",
+            "--max-wall-hours",
+            "11.5",
+            "--stages",
+            "baseline,collect,sft,grpo,eval,summary",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert wall_dry.returncode == 0, wall_dry.stderr
+    grpo_wall_lines = [
+        line for line in wall_dry.stdout.splitlines() if "--train-online-grpo" in line
+    ]
+    assert len(grpo_wall_lines) == 1
+    grpo_wall_tokens = shlex.split(grpo_wall_lines[0])
+    assert grpo_wall_tokens[grpo_wall_tokens.index("--max-wall-hours") + 1] == "11.5"
+    non_grpo_wall_lines = [
+        line
+        for line in wall_dry.stdout.splitlines()
+        if "--max-wall-hours" in line and "--train-online-grpo" not in line
+    ]
+    assert non_grpo_wall_lines == []
+
+    # Live CPU execution: backdated NEURAL_COMPILER_PIPELINE_START_EPOCH makes the wall guard
+    # deterministic; cohorts finishes, budget trips before baseline (never loads model),
+    # records logs/wall_clock_stop.json + stage_timings.json, runs offline summary, and exits 0.
+    import time
+
+    wall_run_dir = tmp_path / "wall_stop_live"
+    wall_env = dict(env)
+    wall_env["NEURAL_COMPILER_PIPELINE_START_EPOCH"] = f"{time.time() - 120.0:.6f}"
+    wall_live = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--run-dir",
+            str(wall_run_dir),
+            "--model",
+            "/nonexistent/local/model",
+            "--per-family",
+            "1",
+            "--max-wall-hours",
+            "0.01",
+            "--stages",
+            "cohorts,baseline,eval,summary",
+        ],
+        capture_output=True,
+        text=True,
+        env=wall_env,
+        check=False,
+    )
+    assert wall_live.returncode == 0, wall_live.stderr
+    assert "Pipeline stopped cleanly at --max-wall-hours 0.01h guard (exit 0)" in wall_live.stdout
+    assert (wall_run_dir / "dev_tasks.json").is_file()
+    assert (wall_run_dir / "eval_tasks.json").is_file()
+    wall_stop_json = wall_run_dir / "logs" / "wall_clock_stop.json"
+    assert wall_stop_json.is_file()
+    wall_stop_data = json.loads(wall_stop_json.read_text(encoding="utf-8"))
+    assert wall_stop_data["schema_version"] == 1
+    assert wall_stop_data["next_stage"] == "baseline"
+    assert wall_stop_data["max_wall_hours"] == pytest.approx(0.01)
+    assert wall_stop_data["elapsed_seconds"] >= 100.0
+    timings_data = json.loads(
+        (wall_run_dir / "logs" / "stage_timings.json").read_text(encoding="utf-8")
+    )
+    assert timings_data["stages"]["cohorts"]["status"] == "ok"
+    assert timings_data["stages"]["baseline"]["status"] == "stopped_wall_limit"
+    assert timings_data["stages"]["eval"]["status"] == "stopped_wall_limit"
+    assert timings_data["stages"]["summary"]["status"] == "ok"
+
 
 def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
     import ast
@@ -1592,6 +1682,13 @@ def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
         'LLAMA_SERVER_GRAMMAR = ""',
         "llama_server=",
         'PIPELINE_STAGES = ""',
+        "MAX_WALL_HOURS = 11.5",
+        "NOTEBOOK_START_EPOCH",
+        "NEURAL_COMPILER_PIPELINE_START_EPOCH",
+        "max_wall={MAX_WALL_HOURS}h",
+        "--max-wall-hours",
+        "wall_clock_stop.json",
+        "[wall-stop]",
         "dsl_eval_constrained",
         "router_eval",
         "--router-languages",
@@ -1995,5 +2092,81 @@ def test_notebooks_default_llama_server_empty_and_forward_flags_when_set(
         assert len(gated_forwards) == 1, f"Missing gated forward for {flag}"
 
 
+def test_kaggle_notebook_defaults_max_wall_hours_11_5_and_wires_clean_stop() -> None:
+    import ast
 
+    nb_path = (
+        Path(__file__).resolve().parents[1]
+        / "notebooks"
+        / "kaggle_qwen35_runner.ipynb"
+    )
+    notebook = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = [
+        "".join(cell["source"])
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "code"
+    ]
+
+    # Cell 1 (config) must define MAX_WALL_HOURS = 11.5 and NOTEBOOK_START_EPOCH.
+    config_tree = ast.parse(code_cells[0], filename="kaggle#config")
+    assigns = [
+        node.value
+        for node in config_tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "MAX_WALL_HOURS"
+            for target in node.targets
+        )
+    ]
+    assert len(assigns) == 1
+    assert isinstance(assigns[0], ast.Constant)
+    assert assigns[0].value == pytest.approx(11.5)
+    assert "NOTEBOOK_START_EPOCH" in code_cells[0]
+    assert "NEURAL_COMPILER_PIPELINE_START_EPOCH" in code_cells[0]
+
+    # Cell 5 (pipeline) must gate --max-wall-hours behind `if MAX_WALL_HOURS > 0.0:`.
+    pipeline_cells = [src for src in code_cells if "pipeline_cmd = [" in src]
+    assert len(pipeline_cells) == 1
+    pipeline_tree = ast.parse(pipeline_cells[0], filename="kaggle#pipeline")
+    gated = [
+        node
+        for node in pipeline_tree.body
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Name)
+        and node.test.left.id == "MAX_WALL_HOURS"
+        and len(node.test.ops) == 1
+        and isinstance(node.test.ops[0], ast.Gt)
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Constant)
+        and node.test.comparators[0].value == 0.0
+        and any(
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Attribute)
+            and isinstance(stmt.value.func.value, ast.Name)
+            and stmt.value.func.value.id == "pipeline_cmd"
+            and stmt.value.func.attr == "extend"
+            and len(stmt.value.args) == 1
+            and isinstance(stmt.value.args[0], ast.List)
+            and len(stmt.value.args[0].elts) == 2
+            and isinstance(stmt.value.args[0].elts[0], ast.Constant)
+            and stmt.value.args[0].elts[0].value == "--max-wall-hours"
+            for stmt in node.body
+        )
+    ]
+    assert len(gated) == 1
+
+    # Cell 6 (serving benchmark) must skip when wall_clock_stop.json exists or wall budget elapsed.
+    serving_cells = [src for src in code_cells if "benchmark_serving.py" in src]
+    assert len(serving_cells) == 1
+    assert "wall_clock_stop.json" in serving_cells[0]
+    assert "Skipping serving benchmark because Cell 5 stopped cleanly" in serving_cells[0]
+    assert "NOTEBOOK_START_EPOCH" in serving_cells[0]
+
+    # Cell 7 (artifacts/push) must report wall_clock_stop.json and tag [wall-stop] without failing.
+    artifact_cells = [src for src in code_cells if "push_results_to_github" in src]
+    assert len(artifact_cells) == 1
+    assert "wall_clock_stop.json" in artifact_cells[0]
+    assert "[wall-stop]" in artifact_cells[0]
 

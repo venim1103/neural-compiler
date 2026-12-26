@@ -715,6 +715,13 @@ def main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="Optional JSONL path to save collected rollouts during --train-online-grpo",
     )
+    parser.add_argument(
+        "--max-wall-hours",
+        type=float,
+        default=None,
+        metavar="HOURS",
+        help="Optional wall-clock budget in hours for --train-online-grpo; stops cleanly after a completed iteration when elapsed >= budget",
+    )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--version", action="store_true", help="Print package version")
     action.add_argument(
@@ -1093,9 +1100,14 @@ def main(argv: list[str] | None = None) -> int:
         ("--iterations", args.iterations),
         ("--tasks-per-iter", args.tasks_per_iter),
         ("--rollout-log", args.rollout_log),
+        ("--max-wall-hours", args.max_wall_hours),
     ):
         if value is not None and args.train_online_grpo is None:
             parser.error(f"{flag} requires --train-online-grpo")
+    if args.max_wall_hours is not None and (
+        not math.isfinite(args.max_wall_hours) or args.max_wall_hours <= 0.0
+    ):
+        parser.error("--max-wall-hours must be a finite positive number")
     for name, action_val in (
         ("--run-eval", args.run_eval),
         ("--collect-trajectories", args.collect_trajectories),
@@ -1917,6 +1929,7 @@ def main(argv: list[str] | None = None) -> int:
             grpo=grpo_cfg,
             prompt_mode="neutral" if args.prompt_mode is None else args.prompt_mode,
             loop_breaker=args.loop_breaker,
+            max_wall_hours=args.max_wall_hours,
         )
         from neural_compiler.bridge.protocol import _validate_allowed_languages
 

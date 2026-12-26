@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import os
 import random
+import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -59,6 +62,7 @@ class OnlineGRPOConfig:
     grpo: GRPOConfig = GRPOConfig()
     prompt_mode: PromptMode = "neutral"
     loop_breaker: bool = False
+    max_wall_hours: float | None = None
 
     def __post_init__(self) -> None:
         if type(self.iterations) is not int or self.iterations <= 0:
@@ -84,6 +88,15 @@ class OnlineGRPOConfig:
         _validate_prompt_mode(self.prompt_mode)
         if type(self.loop_breaker) is not bool:
             raise ValueError("loop_breaker must be a boolean")
+        if self.max_wall_hours is not None and (
+            isinstance(self.max_wall_hours, bool)
+            or not isinstance(self.max_wall_hours, (int, float))
+            or not math.isfinite(self.max_wall_hours)
+            or self.max_wall_hours <= 0.0
+        ):
+            raise ValueError(
+                "max_wall_hours must be a finite positive number or None"
+            )
 
 
 @dataclass(frozen=True)
@@ -120,6 +133,8 @@ class OnlineGRPOSummary:
     output_path: str | None = None
     rollout_log_path: str | None = None
     reward_config: dict[str, float | bool] = field(default_factory=dict)
+    stopped_early: bool = False
+    stop_reason: str | None = None
 
 
 def _select_iteration_tasks(
@@ -168,6 +183,7 @@ def run_online_grpo(
     output_path: Path | str | None = None,
     rollout_log_path: Path | str | None = None,
     synchronize: Callable[[], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> OnlineGRPOSummary:
     """Run bounded online GRPO: collect live rollouts, score via bridge, update LoRA."""
     if not tasks:
@@ -178,6 +194,8 @@ def run_online_grpo(
         raise TypeError("policy must be a BridgePolicy instance")
     if logit_processor is not None and not callable(logit_processor):
         raise ValueError("logit_processor must be callable or None")
+    if not callable(clock):
+        raise ValueError("clock must be callable")
     languages = _validate_allowed_languages(allowed_languages)
 
     adapter_dest = _preflight_output(output_path)
@@ -209,6 +227,14 @@ def run_online_grpo(
     total_active_tokens = 0
     saved_adapter: str | None = None
     saved_log: str | None = None
+    start_wall = float(clock())
+    max_wall_seconds = (
+        None
+        if config.max_wall_hours is None
+        else float(config.max_wall_hours) * 3600.0
+    )
+    stopped_early = False
+    stop_reason: str | None = None
 
     try:
         if resolved_ref is not None:
@@ -339,11 +365,26 @@ def run_online_grpo(
             if adapter_dest is not None and active_lora_cfg is not None:
                 _save_lora_atomic(model, adapter_dest, active_lora_cfg)
                 saved_adapter = str(adapter_dest)
+            if max_wall_seconds is not None and iteration + 1 < config.iterations:
+                elapsed_wall = max(0.0, float(clock()) - start_wall)
+                if elapsed_wall >= max_wall_seconds:
+                    stopped_early = True
+                    stop_reason = (
+                        f"max_wall_hours ({config.max_wall_hours:g}h) reached after "
+                        f"iteration {iteration + 1}/{config.iterations} "
+                        f"({elapsed_wall / 3600.0:.2f}h elapsed)"
+                    )
+                    print(
+                        f"[wall-guard] Stopping online GRPO cleanly: {stop_reason}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    break
     finally:
         model.eval()
 
     return OnlineGRPOSummary(
-        iterations=config.iterations,
+        iterations=len(history),
         total_rollouts=total_rollouts,
         total_steps=total_steps,
         total_active_tokens=total_active_tokens,
@@ -356,6 +397,8 @@ def run_online_grpo(
         output_path=saved_adapter,
         rollout_log_path=saved_log,
         reward_config=asdict(config.reward),
+        stopped_early=stopped_early,
+        stop_reason=stop_reason,
     )
 
 
