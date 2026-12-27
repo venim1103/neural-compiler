@@ -1,0 +1,97 @@
+{
+  "order": [
+    "preflight",
+    "cohorts",
+    "collect",
+    "sft",
+    "sft_eval",
+    "sft_router_probe",
+    "baseline",
+    "grpo",
+    "eval",
+    "dsl_eval",
+    "summary"
+  ],
+  "schema_version": 1,
+  "stages": {
+    "baseline": {
+      "elapsed_minutes": 123.72,
+      "elapsed_seconds": 7423,
+      "finished_utc": "2026-12-26T23:02:14Z",
+      "started_utc": "2026-12-26T20:58:31Z",
+      "status": "ok"
+    },
+    "cohorts": {
+      "elapsed_minutes": 0.0,
+      "elapsed_seconds": 0,
+      "finished_utc": "2026-12-26T20:58:30Z",
+      "started_utc": "2026-12-26T20:58:30Z",
+      "status": "skipped"
+    },
+    "collect": {
+      "elapsed_minutes": 0.0,
+      "elapsed_seconds": 0,
+      "finished_utc": "2026-12-26T23:02:14Z",
+      "started_utc": "2026-12-26T23:02:14Z",
+      "status": "skipped"
+    },
+    "dsl_eval": {
+      "elapsed_minutes": 34.63,
+      "elapsed_seconds": 2078,
+      "finished_utc": "2026-12-27T04:10:42Z",
+      "started_utc": "2026-12-27T03:36:04Z",
+      "status": "ok"
+    },
+    "eval": {
+      "elapsed_minutes": 123.07,
+      "elapsed_seconds": 7384,
+      "finished_utc": "2026-12-27T03:36:04Z",
+      "started_utc": "2026-12-27T01:33:00Z",
+      "status": "ok"
+    },
+    "grpo": {
+      "elapsed_minutes": 150.77,
+      "elapsed_seconds": 9046,
+      "finished_utc": "2026-12-27T01:33:00Z",
+      "started_utc": "2026-12-26T23:02:14Z",
+      "status": "ok"
+    },
+    "preflight": {
+      "elapsed_minutes": 0.37,
+      "elapsed_seconds": 22,
+      "finished_utc": "2026-12-26T20:58:03Z",
+      "started_utc": "2026-12-26T20:57:41Z",
+      "status": "ok"
+    },
+    "sft": {
+      "elapsed_minutes": 0.0,
+      "elapsed_seconds": 0,
+      "finished_utc": "2026-12-26T23:02:14Z",
+      "started_utc": "2026-12-26T23:02:14Z",
+      "status": "skipped"
+    },
+    "sft_eval": {
+      "elapsed_minutes": 66.12,
+      "elapsed_seconds": 3967,
+      "finished_utc": "2026-12-26T06:33:56Z",
+      "started_utc": "2026-12-26T05:27:49Z",
+      "status": "ok"
+    },
+    "sft_router_probe": {
+      "elapsed_minutes": 12.08,
+      "elapsed_seconds": 725,
+      "finished_utc": "2026-12-26T06:46:01Z",
+      "started_utc": "2026-12-26T06:33:56Z",
+      "status": "ok"
+    },
+    "summary": {
+      "elapsed_minutes": 0.6,
+      "elapsed_seconds": 36,
+      "finished_utc": "2026-12-27T04:11:18Z",
+      "started_utc": "2026-12-27T04:10:42Z",
+      "status": "ok"
+    }
+  },
+  "total_minutes": 511.35,
+  "total_seconds": 30681
+}

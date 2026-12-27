@@ -1,0 +1,8 @@
+{
+  "completed": true,
+  "completed_iterations": 4,
+  "schema_version": 1,
+  "stop_reason": null,
+  "stopped_early": false,
+  "target_iterations": 4
+}

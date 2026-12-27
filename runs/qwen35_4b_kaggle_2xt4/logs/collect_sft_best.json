@@ -1,0 +1,1 @@
+{"output": "/kaggle/working/neural-compiler-runs/qwen35_4b_kaggle_2xt4_v6_ood_router_recovery/sft_trajectories.best.jsonl", "shards": 3, "tasks": 176, "saved": 168, "correct": 168, "mean_reward": 0.879374829837494, "calls_by_language": {"python": 110, "c": 69, "dsl": 13}}
