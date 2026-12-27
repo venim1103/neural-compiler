@@ -1031,7 +1031,20 @@ if stage_enabled preflight; then
         printf '[dry-run] %q -m neural_compiler.cli --sandbox %q --run-python <probe.py>\n' "$PYTHON_BIN" "$SANDBOX"
         printf '[dry-run] %q -m neural_compiler.cli --sandbox %q --run-dsl <probe.dsl>\n' "$PYTHON_BIN" "$SANDBOX"
     else
-        "$PYTHON_BIN" - "$MANIFEST_PATH" "$REPO_ROOT" "$MODEL" "$DTYPE" "$DEVICE_MAP" "$SANDBOX" "$NUM_WORKERS" "$LLAMA_SERVER_URL" "$LLAMA_SERVER_GRAMMAR" "$MAX_WALL_HOURS" <<'PY'
+        "$PYTHON_BIN" - \
+            "$MANIFEST_PATH" \
+            "$REPO_ROOT" \
+            "$MODEL" \
+            "$DTYPE" \
+            "$DEVICE_MAP" \
+            "$SANDBOX" \
+            "$NUM_WORKERS" \
+            "$LLAMA_SERVER_URL" \
+            "$LLAMA_SERVER_GRAMMAR" \
+            "$MAX_WALL_HOURS" \
+            "$PROMPT_MODE" \
+            "$LOOP_BREAKER" \
+            "$CONSTRAIN_DSL_GRAMMAR" <<'PY'
 import json
 import platform
 import shutil
@@ -1050,7 +1063,10 @@ from datetime import datetime, timezone
     llama_server_url,
     llama_server_grammar,
     max_wall_hours,
-) = sys.argv[1:11]
+    prompt_mode,
+    loop_breaker,
+    constrain_dsl_grammar,
+) = sys.argv[1:14]
 import torch
 import transformers
 import neural_compiler
@@ -1090,6 +1106,9 @@ manifest = {
     "device_map": device_map,
     "sandbox": sandbox_mode,
     "num_workers": int(num_workers),
+    "prompt_mode": prompt_mode,
+    "loop_breaker": loop_breaker == "1",
+    "constrain_dsl_grammar": constrain_dsl_grammar == "1",
     "llama_server_url": llama_server_url or None,
     "llama_server_grammar": llama_server_grammar or None,
     "max_wall_hours": float(max_wall_hours) if max_wall_hours else None,

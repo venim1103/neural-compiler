@@ -1690,6 +1690,85 @@ def test_gpu_pipeline_script_dry_run_cohorts_and_argument_guards(tmp_path: Path)
     assert timings_orphan["stages"]["grpo"]["status"] == "stopped_wall_limit"
 
 
+def test_gpu_pipeline_preflight_writes_manifest_observability_fields(
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash unavailable on runner")
+    if importlib.util.find_spec("wasmtime") is None:
+        pytest.skip("wasmtime unavailable for live preflight probe")
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "run_qwen35_pipeline.sh"
+    env = {**os.environ, "PYTHON_BIN": sys.executable}
+
+    # 1. Default flags -> prompt_mode="neutral", loop_breaker=False, constrain_dsl_grammar=False.
+    default_dir = tmp_path / "preflight_default"
+    default_proc = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--run-dir",
+            str(default_dir),
+            "--model",
+            "/nonexistent/local/model",
+            "--sandbox",
+            "container",
+            "--stages",
+            "preflight",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert default_proc.returncode == 0, default_proc.stderr
+    default_manifest = json.loads(
+        (default_dir / "run_manifest.json").read_text(encoding="utf-8")
+    )
+    assert default_manifest["prompt_mode"] == "neutral"
+    assert default_manifest["loop_breaker"] is False
+    assert default_manifest["constrain_dsl_grammar"] is False
+
+    # 2. Explicit overrides -> prompt_mode="router", loop_breaker=True, constrain_dsl_grammar=True.
+    override_dir = tmp_path / "preflight_overrides"
+    override_proc = subprocess.run(
+        [
+            bash,
+            str(script),
+            "--run-dir",
+            str(override_dir),
+            "--model",
+            "/nonexistent/local/model",
+            "--sandbox",
+            "container",
+            "--prompt-mode",
+            "router",
+            "--loop-breaker",
+            "--constrain-dsl-grammar",
+            "--stages",
+            "preflight",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert override_proc.returncode == 0, override_proc.stderr
+    override_manifest = json.loads(
+        (override_dir / "run_manifest.json").read_text(encoding="utf-8")
+    )
+    assert override_manifest["prompt_mode"] == "router"
+    assert override_manifest["loop_breaker"] is True
+    assert override_manifest["constrain_dsl_grammar"] is True
+
+
 def test_kaggle_notebook_structure_syntax_and_script_references() -> None:
     import ast
 
