@@ -1570,6 +1570,92 @@ Linux `cgroup2` containment CI in Runs [`#51939591425`][ci-wall-guard-2026-12-26
 [resilience-train-tests]: ../../tests/test_training.py
 [resilience-smoke-tests]: ../../tests/test_smoke.py
 
+### 2026-12-27: Kaggle `2× T4` resumed SFT + 4-iteration DSL GRPO and serving results (`f0a7b8b`)
+
+Completed a full Kaggle `2× Tesla T4` run (`runs/qwen35_4b_kaggle_2xt4`, `60` unzipped artifacts
+auto-pushed cleanly to [`origin/kaggle-results` @ `f0a7b8b`][kaggle-res-f0a7b8b] with no
+`[wall-stop]` or `[partial]` tag; `git_sha: b4044a5`, `Qwen/Qwen3.5-4B`, `float16`,
+`--sandbox container`, `gcc` + `tcc`, `num_workers = 2`, Python `3.13.16`, PyTorch `2.11.0+cu130`,
+Transformers `5.20.2`; `0` protocol or sandbox errors across all evaluation reports):
+
+- **Run provenance & configuration note:**
+  - Resumed Stages 0–4c (`cohorts`, `collect`, `sft` skipped in `0.0 m`, plus carried-over
+    `sft_eval` [`66.12 m`] and `sft_router_probe` [`12.08 m`]) from the 11-family
+    `v6_ood_router_recovery` cohort and routing-token-weighted SFT checkpoint (`176` dev tasks
+    across `11` families × `16`, `120` unseen eval tasks across `6` disjoint OOD families × `20`;
+    `0` overlap across `case_ids`, `families`, and `evaluation_prompt_overlap_ids`).
+  - The resumed session (`2026-12-26T20:57:41Z` → `2026-12-27T04:11:18Z`, `~7h 14m` pipeline
+    wall time: `baseline` `123.72 m`, `grpo` `150.77 m`, `eval` `123.07 m`, `dsl_eval` `34.63 m`,
+    `summary` `0.60 m`) executed under the default **`compiler` / `dsl`** profile
+    (`RUN_NAME = "qwen35_4b_kaggle_2xt4"`, `max_wall_hours: null`, `llama_server_url: null`,
+    `reward_config: {length_penalty_per_token: 0.0, execution_penalty_per_second: 0.0,
+    gate_efficiency_on_correct: false}`) and did **not** run `router_eval` or
+    `dsl_eval_constrained`.
+- **Resumed SFT & 4-iteration online DSL GRPO summary:**
+  - Resumed SFT collect (`collect_sft.json`): `175/176` saved/correct, `mean_reward = 0.8626`,
+    `calls_by_language: {"python": 117, "c": 79, "dsl": 13}`.
+  - Resumed routing-token-weighted LoRA SFT (`train_sft.json`): `175` records, `3` epochs,
+    `33` steps, `128,331` active tokens, `routing_token_weight = 25.0`, `606` routing tokens;
+    total loss `0.31420 → 0.19602`, routing-token NLL `2.2823 → 1.0392` (step 32 min `0.2864`).
+  - Resumed post-SFT stratified probe (`sft_router_probe.json`, `44` dev tasks, `4`/family):
+    `36/44` correct (`81.8%`), `mean_reward = 0.6471`, `calls_by_language: {"python": 47,
+    "c": 14}` (`c` active on `divisor_count_prefix` `7`, `mobius_sum` `6`, `divisor_sum_prefix`
+    `1`; `0` `dsl` calls).
+  - Online GRPO (`train_online_grpo.json` + `grpo_lora.safetensors.state.json`): `4` iterations ×
+    `8` tasks × `4` rollouts = `128` rollouts (`16` steps, `68,858` active tokens, `0` skipped
+    updates, `353` tool calls — `100%` `dsl`: `90 / 98 / 81 / 84`). Mean reward progressed
+    **`0.4531 → 0.2281 → 0.5656 → 0.5797`** (`18/32 → 11/32 → 21/32 → 21/32` correct, `71/128`
+    total), `mean_kl` `4.25e-5 → 1.97e-3`. Completion sentinel verified live:
+    `{schema_version: 1, completed: true, completed_iterations: 4, target_iterations: 4,
+    stopped_early: false, stop_reason: null}`.
+- **Held-out unseen eval (`n=120`, 6 disjoint OOD families, offline reference-verified):**
+  - **Baseline (`baseline_report.json`):** `no_tool` **14.2%** (`17/120`, `[9.0%, 21.5%]`,
+    `433.52 s/corr`, `100` `budget_exhausted`, `3` `wrong_answer`); `python_tool` **95.8%**
+    (`115/120`, `[90.6%, 98.2%]`, `26.24 s/corr`, `36,946` gen tokens, `146` calls, `651.36 s`
+    exec; `20/20` on 5 `held_out` families, `15/20` `totient_sum` at `93.35 s/corr`); forced `c`
+    **85.8%** (`103/120`, `[78.5%, 91.0%]`, `41.70 s/corr`, `163` calls; `20/20` `totient_sum`
+    at `26.49 s/corr`, `-40.21 s` p50 paired delta vs. `python_tool`, `11/20`
+    `continued_fraction`).
+  - **Resumed SFT (`sft_eval_report.json`):** `no_tool` **14.2%** (`17/120`, `446.36 s/corr`);
+    `python_tool` **88.3%** (`106/120`, `[81.4%, 92.9%]`, `33.78 s/corr`, `151` calls, `2`
+    timeouts; `totient_sum` dropped to `8/20` at `226.03 s/corr`); forced `c` **91.7%**
+    (`110/120`, `[85.3%, 95.4%]`, `38.66 s/corr`, `160` calls; `20/20` on `fibonacci_mod`,
+    `gcd_lcm_pair`, `polynomial_eval_mod`, and `totient_sum` [`27.96 s/corr`, `-70.58 s` p50
+    paired delta vs. `python_tool`], `18/20` `divisor_sum`, `12/20` `continued_fraction`).
+  - **4-iter DSL GRPO (`grpo_eval_report.json`):** `no_tool` **14.2%** (`17/120`, `434.74 s/corr`);
+    `python_tool` **91.7%** (`110/120`, `[85.3%, 95.4%]`, `28.92 s/corr`, `38,494` gen tokens,
+    `147` calls, `1` timeout; recovered `+4` vs. SFT with `totient_sum` `11/20` and
+    `fibonacci_mod` `19/20`); forced `c` **85.8%** (`103/120`, `[78.5%, 91.0%]`, `39.25 s/corr`,
+    `159` calls; `20/20` `totient_sum` [`26.63 s/corr`, `-49.29 s` p50 paired delta vs.
+    `python_tool`], `gcd_lcm_pair`, `polynomial_eval_mod`, `19/20` `fibonacci_mod`, `17/20`
+    `divisor_sum`, regressed on `continued_fraction` `12/20 → 7/20`).
+  - **Unconstrained forced `dsl` eval (`dsl_eval_report.json`):** **53.3%** (`64/120`,
+    `[44.4%, 62.0%]`, `60.09 s/corr`, `58,544` gen tokens, `300` `dsl` calls, `47.86 s` exec,
+    `31` `budget_exhausted`, `25` `wrong_answer`, `27` cases with duplicate loops):
+    `gcd_lcm_pair` **20/20** (`5.29 s/corr`), `polynomial_eval_mod` **19/20** (`28.55 s/corr`),
+    `divisor_sum` `8/20` (`11` `budget_exhausted`), `fibonacci_mod` `7/20` (`7` `budget_exhausted`,
+    `6` `wrong_answer`), `totient_sum` `7/20` (`13` `budget_exhausted`, `0` `wrong_answer`),
+    `continued_fraction` `3/20` (`17` `wrong_answer`).
+- **Serving continuation benchmark (`serving_summary.json`, `n=10` held-out tasks, `prompt_mode="compiler"`, GRPO LoRA, `cuda:0` Tesla T4, `omit_logits: true`, `30/30` reference-verified):**
+  - All three modes hit **10/10** (`100%`, `2,427` gen tokens, `539` injected tokens, `3,996`
+    prompt tokens, `python: 10`, `0` duplicate calls/loops):
+    - `live_pause_resume`: `161.78 s` (`16.18 s/corr`), `4,545` prefill tokens, `1.11 s` response
+      continuation (`104.3 ms` p50, `130.9 ms` p95).
+    - `prefix_cached_resubmission`: `161.54 s` (`16.15 s/corr`), `4,545` prefill tokens, `1.23 s`
+      response continuation (`116.0 ms` p50, `144.1 ms` p95), `10/10` cache hits (`139.9 MiB` /
+      `146,647,040 B` peak checkpoint, `0` evictions), **10/10 exact token history & exact logit
+      tensor matches vs. live (`max_abs_logit_diff = 0.0`)**.
+    - `full_reprefill_resubmission`: `167.01 s` (`16.70 s/corr`), `10,823` prefill tokens
+      (**$2.38\times$**), `6.73 s` response continuation (`707.4 ms` p50, `851.4 ms` p95 —
+      **$6.1\text{–}6.8\times$** slower p50 than prefix-cached/live), `10/10` exact token history
+      matches (`0/10` exact logit tensor matches, `max_abs_logit_diff = 0.11328125`).
+- **Remaining open hardware gates:** Live `v6` multi-tier OOD router GRPO + `router_eval` (with
+  `PROMPT_MODE = "router"`, `MAX_WALL_HOURS = 11.5`, `EXEC_PENALTY > 0`, and
+  `GATE_EFFICIENCY_ON_CORRECT = True`), grammar-constrained `dsl_eval_constrained` on GPU, and
+  live GPU `llama-server` P5 GGUF qualification remain open.
+
+[kaggle-res-f0a7b8b]: https://github.com/venim1103/neural-compiler/commit/f0a7b8b
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints
