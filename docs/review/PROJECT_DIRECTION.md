@@ -1656,6 +1656,124 @@ Transformers `5.20.2`; `0` protocol or sandbox errors across all evaluation repo
 
 [kaggle-res-f0a7b8b]: https://github.com/venim1103/neural-compiler/commit/f0a7b8b
 
+### 2026-12-27: Cross-run comparison (`v4`/`v4b`/`v5` vs. `f0a7b8b`), `v5` rollout/transcript audit, R1 DSL failure taxonomy, and landed diagnostics (`8d96455`, `81123f4`)
+
+Audited `origin/kaggle-results` transcripts and rollouts across all four Kaggle `2× T4` runs on
+the identical `n=120` disjoint OOD eval cohort (`6` families × `20`, `seed=1`, `0` dev/eval
+overlap) and landed two CI-verified diagnostic/observability updates on `main`:
+
+- **Cross-run comparison (`v4_router_full` [`3e716d2`], `v4b_router_penalized` [`fd20b00`],
+  `v5_router_weighted_sft` [`84c4541`], and `qwen35_4b_kaggle_2xt4` [`f0a7b8b` / `b4044a5`]):**
+  - **Forced DSL (`f0a7b8b` unconstrained vs. `v4` `dsl_constrained_report.json`):** Dedicated
+    4-iter DSL GRPO (`f0a7b8b`, `128` rollouts, 100% `dsl`, unconstrained on `b4044a5`) beat
+    `v4`'s router-trained grammar-constrained DSL eval (`3e716d2`, `11` DSL rollouts) by
+    **`+14/120` (`+11.7 pp`)** and **`-23.71 s/corr` (`-28.3%`)**: `64/120` (**53.3%**,
+    `60.09 s/corr`, `47.86 s` exec / `9.4 ms` p50, `20,483` injected tokens, `25` `wrong_answer` /
+    `31` `budget_exhausted`) vs. `50/120` (**41.7%**, `83.80 s/corr`, `126.43 s` exec / `154.7 ms`
+    p50, `30,504` injected tokens, `30` `wrong_answer` / `40` `budget_exhausted`). Per-family
+    gains came from `divisor_sum` (`1/20 → 8/20`), `totient_sum` (`4/20 → 7/20`),
+    `continued_fraction` (`0/20 → 3/20`), and `polynomial_eval_mod` (`18/20 → 19/20`), with
+    `gcd_lcm_pair` (`20/20`) and `fibonacci_mod` (`7/20`) flat. *(Confounded factors: `128` vs.
+    `11` DSL GRPO rollouts and unconstrained `b4044a5` vs. grammar-constrained `3e716d2`.)*
+  - **`python_tool`, forced `c`, and `router_eval`:** Across the router series, `python_tool`
+    rose `116/120` (`v4`) → `118/120` (`v4b`) → **`119/120`** (`v5`, `23.92 s/corr`) and
+    `router_eval` peaked on `v5` at **`111/120` (`92.5%`) / `13.91 s/corr`**—yet all three router
+    runs emitted **`100%` Python (`0` `c`, `0` `dsl`)** on OOD `router_eval` (`v4`: `146`, `v4b`:
+    `143`, `v5`: `125` Python calls). On `f0a7b8b`, the resumed 11-family `v6` SFT traded
+    `python_tool` accuracy (`115 → 106/120`, `totient_sum` `15 → 8/20`) for a new high on forced
+    `c` (**`110/120`**, `91.7%`), after which 4-iter DSL GRPO partially recovered `python_tool`
+    (`110/120`) while pulling forced `c` back to `103/120` (`continued_fraction` `12/20 → 7/20`).
+  - **Serving continuation invariance (`n=10`):** All four checkpoints achieved **`10/10`** across
+    all three modes (`10/10` Python) with **`10/10` exact token-history & exact logit-tensor
+    parity (`max_abs_logit_diff = 0.0`)** between `prefix_cached_resubmission` (`146.55–146.65 MB`
+    peak checkpoint, `10/10` hits, `110.3–116.7 ms` p50) and `live_pause_resume`
+    (`100.8–104.3 ms` p50), vs. `5.7–7.2×` slower p50 continuation and `2.33–2.38×` prefill tokens
+    on `full_reprefill_resubmission` (`0/10` exact logits, `max_abs_logit_diff = 0.0703–0.1484`).
+    GRPO length penalty compressed generated tokens (`v4b`: `2,165` vs. unpenalized `f0a7b8b`:
+    `2,427`, `-10.8%`).
+- **`v5_router_weighted_sft` transcript & rollout audit (isolating the OOD `totient_sum` speedup
+  and `0%` OOD C gap):**
+  - **OOD `totient_sum` speedup (`router_eval_transcripts.json`, `n=20`):** `v5` achieved its
+    `87.8%` execution-time drop (`554.31 s` → `67.39 s`; p50 `20.005 s` → `1.839 s`; `67.66` →
+    `15.23 s/corr`, `4.44×` wall speedup, `19/20` accuracy) **entirely inside Python** by
+    eliminating timeouts rather than routing to C. `python_tool` opened `20/20` cases with naive
+    $O(n\sqrt{n})$ trial division (`43` calls, `23` 20s CPU `returncode: -24` timeouts burning
+    `~460.2 s`, `11,201` gen tokens), whereas `v5` `router_eval` emitted a 1-call $O(n\log\log n)$
+    Python Euler sieve on `19/20` cases (only `s5046-15` timed out once on Call 1; `21` calls, `1`
+    timeout, `3,293` gen tokens). The same length-compression pressure also shifted `fibonacci_mod`
+    on `18/20` cases from `~461`-token matrix exponentiation to `~166`-token $O(n)$ loops
+    (`-10.24 s` p50 wall time) and `continued_fraction` from `fractions.Fraction` (`20/20` on
+    `python_tool`) to shorter manual integer loops (`14/20`, `6` `num, den = 1, 1` init bugs).
+  - **Why `28.7%` in-distribution C (`119/415` dev GRPO calls) did not transfer OOD
+    (`grpo_rollouts.jsonl` + `sft_router_probe.json`):**
+    - Even post-SFT (`sft_router_probe.json`), C was limited to `recurrence_prefix` (`c: 4, py: 1`),
+      `divisor_sum_prefix` (`c: 2, py: 3`), and `linear_congruence` (`c: 1, dsl: 3, py: 2`), while
+      `prime_sum_sieve`, `binomial_coefficient`, `harmonic_partial_sum`, and
+      `modular_exponentiation` were `4/4` Python (`0` C).
+    - Across **all 8 `prime_sum_sieve` groups (`48/48` rollouts)** in `grpo_rollouts.jsonl`, `v5`
+      emitted **`48/48` Python (`0` C, `0` DSL)** with $P(\text{python}) \in [94.7\%, 97.6\%]$
+      (`logprob` `-0.0245` to `-0.0544`). With zero C exploration on sieves, GRPO instead
+      contrasted slow trial-division/`sympy` runs clamped at the `0.5000` reward floor
+      (`4.43–19.35 s`) against fast Python sieves (`0.37–1.68 s`, `reward = 0.7039–0.8960`),
+      lifting repeated task `prime_sum_sieve-s5045-6` from `2/6` fast sieves (Iter 3) to `6/6`
+      (Iter 7) — directly explaining why `v5` generalized fast Python sieves (not C) to OOD
+      `totient_sum`.
+    - Across **all 8 Iteration 8 groups (lines `337–384`, `48` rollouts: `28` C, `20` Python, `0`
+      DSL; `47/48` correct):** clean 1-call C strongly beat Python on `divisor_sum_prefix`
+      (`0.7825–0.8786` [`0.194–0.992 s`] vs. `0.5000` [`4.393 s`], `+0.283` to `+0.379`, driving
+      $P(\text{c}) \in [69.2\%, 75.9\%]$, while C timeout/compile-retry rollouts fell to
+      `0.4500–0.5369`); C narrowly beat shorter Python on `recurrence_prefix` (`0.9482–0.9600`
+      [`0.010–0.012 s`] vs. `0.9501–0.9505` [`0.110–0.113 s`], `+0.0020` to `+0.0076`,
+      $P(\text{c}) \approx 70\%$); 1-call Python beat 3-call C on `linear_congruence`
+      (`0.9180–0.9462` vs. `0.6978`, `+0.220` to `+0.248`, $P(\text{py}) = 68.0\%$,
+      $P(\text{c}) = 12.8\%$); and `binomial_coefficient` ($P(\text{py}) = 98.3\%$) and
+      `harmonic_partial_sum` ($P(\text{py}) = 99.4\%$) stayed locked to Python.
+  - **Implication for true `v6` OOD router runs:** OOD C transfer on sieve/compute-bound tasks
+    requires dev sieve families whose SFT trajectories win in C (not Python), paired with
+    `PROMPT_MODE = "router"`, `EXEC_PENALTY > 0`, and `GATE_EFFICIENCY_ON_CORRECT = True`.
+- **`f0a7b8b` R1 DSL failure taxonomy (`dsl_eval_cases.json` & `dsl_eval_transcripts.json`, `56`
+  failures: `31` `budget_exhausted` + `25` `wrong_answer`; `0` compiler miscompilations):**
+  - `continued_fraction` (`3/20`, `17` `wrong_answer`, `0` `budget_exhausted`): `20/20` hit
+    multi-return helper error on Call 1, then failed on manual 2-int fraction arithmetic (`13`
+    swapped `a, b = b, a * xs[i] + b`, `3` missing reciprocal `num, den = a * den + num, den`,
+    `1` bad init `num, den = 1, 1`).
+  - `divisor_sum` (`8/20`, `11` `budget_exhausted`, `1` `wrong_answer`): `8` 4-call
+    `Dict → Tuple → List literal` compile cascades hitting the 1,024-token cap, `3` duplicate
+    `Dict` compile-error loops, `1` `*=` instead of `+=` (`s3028-15`).
+  - `fibonacci_mod` (`7/20`, `6` `wrong_answer`, `7` `budget_exhausted`): `6` $O(n)$ off-by-one
+    `range(n - 1)` + `print(a)` ($F_{n-1}$) when $n \in [2.9\text{M}, 26.6\text{M}]$ fit fuel;
+    `3` fuel-trap → bare `print(fibmod)` → 2D `mat_mul` cascades; `2` `def fibmod` shadows →
+    2D `mat_mul`; `1` fuel-trap + `def fibmod` + list literal; `1` unrolled `if` table (`0` calls).
+  - `totient_sum` (`7/20`, `13` `budget_exhausted`, `0` `wrong_answer`): `20/20` hit
+    $O(n\sqrt{n})$ fuel trap on Call 1 → `6` `def sieve_phi ... return phi` 5-call exhaustions
+    (after `list(range(n + 1))` → `ListComp` → scalar-return error), `5` exact-duplicate
+    $O(n\sqrt{n})$ fuel-trap loops, `1` double $O(n\sqrt{n})$ + `list(range)` + `ListComp` token
+    exhaustion, `1` comment-repetition degeneration (`s5046-17`).
+  - `polynomial_eval_mod` (`19/20`, `1` `wrong_answer`): `s2019-3` shifted every power of `x` via
+    `x1 = mulmod(x, x, MOD)`.
+- **Loop-breaker audit & landed fixes on `main`:**
+  - Confirmed `loop_breaker_triggers: 0` in `dsl_eval_report.json` despite `27` duplicate-loop
+    cases (`26` `duplicate_calls`, `46` `duplicate_failures`: `divisor_sum` `14`, `totient_sum`
+    `11`, `fibonacci_mod` `2`) was expected: [`EvaluationHarness.run()`][eval-harness-2026-12-27]
+    always records duplicate telemetry while hint injection (`--loop-breaker` / `LOOP_BREAKER`) is
+    opt-in and defaults to `False` across notebooks, pipeline script, and CLI.
+  - **`8d96455`** ([CI Run `#52123727125`][ci-dsl-diag-2026-12-27], all 3 jobs green): Sharpened
+    R1 DSL compiler diagnostics and WASM fuel-trap hints in [`src/neural_compiler/ir/dsl.py`][r1-dsl-src-2026-12-27]
+    (covered in [`tests/test_ir_dsl.py`][r1-dsl-tests-2026-12-27]) for `Dict`, `Tuple`, `ListComp`,
+    `list(range(...))`, `list()`, `range()`, helper returning a list, bare intrinsic references
+    (`print(fibmod)` → `fibmod(n, m)`), intrinsic shadowing (`_DSL_INTRINSIC_SIGNATURES`), and
+    `_DSL_FUEL_HINT` (`[0] * (n + 1)` sieve + `fibmod(n, m)`, `powmod(a, e, m)`).
+  - **`81123f4`** ([CI Run `#52131839509`][ci-manifest-obs-2026-12-27], all 3 jobs green): Added
+    `prompt_mode`, `loop_breaker`, and `constrain_dsl_grammar` to Stage 0 `run_manifest.json` in
+    [`scripts/run_qwen35_pipeline.sh`][p5-pipeline], verified by live `preflight` probes in
+    [`tests/test_smoke.py`][resilience-smoke-tests].
+
+[ci-dsl-diag-2026-12-27]: https://github.com/venim1103/neural-compiler/actions/runs/52123727125
+[ci-manifest-obs-2026-12-27]: https://github.com/venim1103/neural-compiler/actions/runs/52131839509
+[r1-dsl-src-2026-12-27]: ../../src/neural_compiler/ir/dsl.py
+[r1-dsl-tests-2026-12-27]: ../../tests/test_ir_dsl.py
+[eval-harness-2026-12-27]: ../../src/neural_compiler/eval/harness.py
+
 [direction-history-map]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md
 [direction-history-001]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-bounded-offline-evaluation-prerequisites
 [direction-history-002]: PROJECT_DIRECTION_HISTORY_2026-11-12_16.md#2026-11-12-exact-boundary-cpu-hybrid-checkpoints
