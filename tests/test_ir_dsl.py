@@ -498,6 +498,54 @@ def test_r1_dsl_1d_lists_checked_overflow_and_actionable_diagnostics() -> None:
         compile_dsl_to_wat("x = 5\nprint(*x)\n")
     with pytest.raises(DSLCompileError, match="cannot change type"):
         compile_dsl_to_wat("xs = [1, 2]\nxs = 5\nprint(xs)\n")
+    with pytest.raises(
+        DSLCompileError, match=r"Unsupported expression: Dict.*parallel 1D integer lists"
+    ):
+        compile_dsl_to_wat("factors = {}\nprint(0)\n")
+    with pytest.raises(
+        DSLCompileError, match=r"Unsupported expression: Tuple.*simultaneous scalar swaps"
+    ):
+        compile_dsl_to_wat("xs = []\nxs.append((1, 2))\nprint(0)\n")
+    with pytest.raises(
+        DSLCompileError, match=r"Unsupported expression: ListComp.*\[0\] \* \(n \+ 1\)"
+    ):
+        compile_dsl_to_wat("n = 5\nphi = [i for i in range(n + 1)]\nprint(sum(phi))\n")
+    with pytest.raises(
+        DSLCompileError, match=r"list\(range\(\.\.\.\)\) is not supported.*\[0\] \* \(n \+ 1\)"
+    ):
+        compile_dsl_to_wat("n = 5\nphi = list(range(n + 1))\nprint(sum(phi))\n")
+    with pytest.raises(DSLCompileError, match=r"list\(\) is not supported"):
+        compile_dsl_to_wat("xs = list()\nprint(0)\n")
+    with pytest.raises(
+        DSLCompileError, match=r"range\(\) can only be used as a for-loop iterator"
+    ):
+        compile_dsl_to_wat("r = range(5)\nprint(0)\n")
+    with pytest.raises(
+        DSLCompileError,
+        match=r"Helper function 'sieve_phi' cannot return a list.*allocate the list at top level",
+    ):
+        compile_dsl_to_wat(
+            "def sieve_phi(n):\n"
+            "    phi = [0] * (n + 1)\n"
+            "    return phi\n"
+            "print(sieve_phi(5))\n"
+        )
+    with pytest.raises(
+        DSLCompileError,
+        match=r"Helper function 'make_list' cannot return a list",
+    ):
+        compile_dsl_to_wat(
+            "def make_list(n):\n"
+            "    return [0] * n\n"
+            "print(make_list(5))\n"
+        )
+    with pytest.raises(
+        DSLCompileError,
+        match=r"Undefined variable: 'fibmod'.*fibmod\(n, m\)",
+    ):
+        compile_dsl_to_wat("print(fibmod)\n")
+    with pytest.raises(DSLCompileError, match=r"remove the def and call fibmod\(n, m\) directly"):
+        compile_dsl_to_wat("def fibmod(n, m):\n    return n % m\nprint(fibmod(5, 7))\n")
 
     # Scalar-only programs should not emit linear memory boilerplate.
     scalar_wat = compile_dsl_to_wat("powmod(2, 10, 1000)\n")
@@ -616,6 +664,9 @@ print(*seq)
     fuel_res = run_dsl("i = 0\nwhile 1:\n    i += 1\nprint(i)\n", fuel=50_000, timeout=10)
     assert fuel_res.status == "timeout", fuel_res
     assert "execution fuel" in fuel_res.stderr, fuel_res
+    assert "fibmod(n, m)" in fuel_res.stderr, fuel_res
+    assert "powmod(a, e, m)" in fuel_res.stderr, fuel_res
+    assert "[0] * (n + 1)" in fuel_res.stderr, fuel_res
 
     # Boundary non-overflowing powers (2**62 and (-2)**63 == INT64_MIN) succeed.
     pow_ok = run_dsl("print(2 ** 62, (-2) ** 63)\n", timeout=10)

@@ -36,23 +36,27 @@ _DSL_TRAP_HINT = (
     "or out-of-bounds list index."
 )
 _DSL_FUEL_HINT = (
-    "Hint: R1 DSL ran out of execution fuel — check for an infinite loop or use an "
-    "O(sqrt(n)) / O(log n) algorithm or built-in intrinsic (e.g., fibmod, powmod)."
+    "Hint: R1 DSL ran out of execution fuel — check for an infinite loop, use a "
+    "preallocated [0] * (n + 1) sieve for O(n log log n) prefix sums, or use an "
+    "O(sqrt(n)) / O(log n) algorithm or built-in intrinsic "
+    "(e.g., fibmod(n, m), powmod(a, e, m))."
 )
 
-DSL_INTRINSICS: tuple[str, ...] = (
-    "abs",
-    "min",
-    "max",
-    "gcd",
-    "lcm",
-    "powmod",
-    "mulmod",
-    "modinv",
-    "isqrt",
-    "comb",
-    "fibmod",
-)
+_DSL_INTRINSIC_SIGNATURES: dict[str, str] = {
+    "abs": "abs(x)",
+    "min": "min(a, b)",
+    "max": "max(a, b)",
+    "gcd": "gcd(a, b)",
+    "lcm": "lcm(a, b)",
+    "powmod": "powmod(a, e, m)",
+    "mulmod": "mulmod(a, b, m)",
+    "modinv": "modinv(a, m)",
+    "isqrt": "isqrt(n)",
+    "comb": "comb(n, k)",
+    "fibmod": "fibmod(n, m)",
+}
+
+DSL_INTRINSICS: tuple[str, ...] = tuple(_DSL_INTRINSIC_SIGNATURES)
 
 
 class DSLCompileError(ValueError):
@@ -733,6 +737,12 @@ class _FunctionCompiler:
             )
         if isinstance(node, ast.Name):
             if node.id not in self.defined_vars:
+                if node.id in _DSL_INTRINSIC_SIGNATURES:
+                    raise DSLCompileError(
+                        f"Undefined variable: {node.id!r} "
+                        f"(built-in intrinsic must be called as "
+                        f"{_DSL_INTRINSIC_SIGNATURES[node.id]})"
+                    )
                 raise DSLCompileError(f"Undefined variable: {node.id!r}")
             if node.id in self.list_vars:
                 raise DSLCompileError(
@@ -815,6 +825,26 @@ class _FunctionCompiler:
             )
         if isinstance(node, ast.Call):
             return self._emit_call(node)
+        if isinstance(node, ast.Dict):
+            raise DSLCompileError(
+                "Unsupported expression: Dict "
+                "(dicts are not supported in the R1 DSL; use parallel 1D integer lists "
+                "like ks = []; vs = [] or scalar variables/loops)"
+            )
+        if isinstance(node, ast.Tuple):
+            raise DSLCompileError(
+                "Unsupported expression: Tuple "
+                "(tuple values are not supported in the R1 DSL; use separate scalar "
+                "variables, parallel 1D integer lists, or simultaneous scalar swaps "
+                "like a, b = b, a)"
+            )
+        if isinstance(node, ast.ListComp):
+            raise DSLCompileError(
+                "Unsupported expression: ListComp "
+                "(list comprehensions are not supported in the R1 DSL; preallocate "
+                "xs = [0] * (n + 1) and fill it with a for loop, or use xs = [] and "
+                "xs.append(v))"
+            )
         raise DSLCompileError(f"Unsupported expression: {type(node).__name__}")
 
     def _emit_compare(self, node: ast.Compare) -> str:
@@ -889,6 +919,28 @@ class _FunctionCompiler:
                 raise DSLCompileError(f"{name}() expects a 1D integer list variable")
             helper = "__list_len" if name == "len" else "__list_sum"
             return f"(call {self._use_helper(helper)} (local.get ${arg.id}))"
+        if name == "list" and name not in self.user_funcs:
+            if (
+                len(node.args) == 1
+                and isinstance(node.args[0], ast.Call)
+                and isinstance(node.args[0].func, ast.Name)
+                and node.args[0].func.id == "range"
+            ):
+                raise DSLCompileError(
+                    "list(range(...)) is not supported in the R1 DSL; preallocate "
+                    "xs = [0] * (n + 1) and fill it with a for loop "
+                    "(e.g., for i in range(n + 1): xs[i] = i)"
+                )
+            raise DSLCompileError(
+                "list() is not supported in the R1 DSL; use a 1D list literal "
+                "(xs = [] or xs = [1, 2]) or preallocate xs = [0] * n with a for loop"
+            )
+        if name == "range" and name not in self.user_funcs:
+            raise DSLCompileError(
+                "range() can only be used as a for-loop iterator in the R1 DSL "
+                "(for i in range(...):); to build a list, preallocate xs = [0] * (n + 1) "
+                "and fill it with a for loop"
+            )
         args = [self._emit_expr(arg) for arg in node.args]
 
         fixed_intrinsics: dict[str, tuple[int, str]] = {
@@ -1059,6 +1111,12 @@ class _FunctionCompiler:
                     list_target = stmt.value.value
                 elif self.name == "solve" and self._is_list_expr(stmt.value):
                     list_target = stmt.value
+                elif self.name != "solve" and self._is_list_expr(stmt.value):
+                    raise DSLCompileError(
+                        f"Helper function {self.name!r} cannot return a list in the R1 DSL "
+                        "(helpers only return a single 64-bit integer); compute and return a "
+                        "scalar integer inside the helper, or allocate the list at top level"
+                    )
                 else:
                     list_target = None
 
@@ -1482,7 +1540,7 @@ def compile_dsl_to_wat(code: str) -> str:
         if fn.name in DSL_INTRINSICS:
             raise DSLCompileError(
                 f"Function {fn.name!r} shadows built-in DSL intrinsic; "
-                f"remove the def and call {fn.name}(...) directly"
+                f"remove the def and call {_DSL_INTRINSIC_SIGNATURES[fn.name]} directly"
             )
         user_funcs[fn.name] = len(fn.args.args)
     if user_funcs.get("solve") != 0:
